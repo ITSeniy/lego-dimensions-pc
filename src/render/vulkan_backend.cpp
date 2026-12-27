@@ -10707,6 +10707,7 @@ bool VulkanRenderer::UpdateTexture(u64 key, const TextureData& data) {
             return true;
         }
         g.textures[key] = old_tex;
+        ++g.tex_cache_gen;
         return false;
     }
     if (data.bytes > kStagingBytes) {

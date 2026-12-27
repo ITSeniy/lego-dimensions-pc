@@ -98,12 +98,12 @@ const wchar_t* const kRenderScales[] = {L"50", L"67", L"75", L"85", L"100", L"12
 // 1.9.1: taxa de quadros (antes so "60 FPS" ligado / desligado)
 const wchar_t* const kFpsModes[] = {L"30", L"60", L"livre", L"livre_sem_vsync"}; // livre = ate os Hz do monitor
 // 1.9.1: ampliacao quando o jogo e desenhado abaixo da area na tela (escala < 100% ou resolucao alvo maior)
-// FSR 1 = espacial; FSR 2 / 3 / 4 = temporais (AMD FFX API 4.1.2); xess = Intel XeSS 3.0.2 (Vulkan).
-const wchar_t* const kUpscalers[] = {L"off", L"fsr1", L"fsr2", L"fsr3", L"fsr4", L"xess"};
+// FSR 1 = espacial; FSR 3 / 4 = temporais (AMD FFX API 4.1.2); dlss = NVIDIA DLSS 4; xess = Intel XeSS 3.0.2 (Vulkan).
+const wchar_t* const kUpscalers[] = {L"off", L"fsr1", L"fsr3", L"fsr4", L"dlss", L"xess"};
 // 1.9.1: anti-aliasing (TAA = 16 posicoes de deslocamento por quadro + nitidez RCAS)
 // Filtro anisotropico das texturas (launcher.ini filtro_anisotropico; o jogo le direto): 0 = o que o jogo pede
 const wchar_t* const kAnisotropyLevels[] = {L"0", L"2", L"4", L"8", L"16"};
-const wchar_t* const kAntiAliasing[] = {L"off", L"taa", L"fsraa", L"fsraa4", L"xessaa", L"spatial"}; // fsraa = FSR 3; fsraa4 = FSR 4; xessaa = XeSS Native AA
+const wchar_t* const kAntiAliasing[] = {L"off", L"taa", L"fsraa", L"fsraa4", L"dlaa", L"xessaa", L"spatial"}; // fsraa = FSR 3; fsraa4 = FSR 4; dlaa = NVIDIA DLAA; xessaa = XeSS Native AA
 // 8K: ate 7680x4320 (o renderer escala os alvos da tela ate 4x o 1080p do jogo)
 const wchar_t* const kTargetResolutions[] = {L"auto", L"1280x720", L"1600x900", L"1920x1080", L"2560x1080", L"2560x1440", L"3440x1440",
                                              L"3840x2160", L"5120x2880", L"6144x3456", L"7680x4320"};
@@ -2848,21 +2848,21 @@ std::vector<Row> Rows() {
                         SaveSettings();
                     }});
     rows.push_back({kTabGraphics, RowKind::kChoice, L"Upscaler",
-                    ui::T(L"Com escala abaixo de 100% ou resolução alvo maior. FSR 4 (FFX 2.4 / 4.1.2) ou Intel XeSS 3.0.",
-                          L"With scale below 100% or higher target resolution. FSR 4 (FFX 2.4 / 4.1.2) or Intel XeSS 3.0."),
+                    ui::T(L"Com escala abaixo de 100% ou resolução alvo maior. FSR 3/4, NVIDIA DLSS 4 ou Intel XeSS 3.0.",
+                          L"With scale below 100% or higher target resolution. FSR 3/4, NVIDIA DLSS 4, or Intel XeSS 3.0."),
                     g_upscaler_value == L"off"    ? ui::T(L"Desligado (bilinear)", L"Off (bilinear)")
                     : g_upscaler_value == L"fsr1" ? std::wstring(L"AMD FSR 1.0")
-                    : g_upscaler_value == L"fsr2" ? std::wstring(L"AMD FSR 2")
                     : g_upscaler_value == L"fsr3" ? std::wstring(L"AMD FSR 3")
                     : g_upscaler_value == L"fsr4" ? ui::T(L"AMD FSR 4 (mais novo)", L"AMD FSR 4 (newest)")
+                    : g_upscaler_value == L"dlss" ? std::wstring(L"NVIDIA DLSS 4")
                                                   : std::wstring(L"Intel XeSS 3.0"),
                     [](int step) {
                         g_upscaler_value = Step(kUpscalers, g_upscaler_value, step, [](const wchar_t* r) { return std::wstring(r); });
                         SaveSettings();
                     }});
     rows.push_back({kTabGraphics, RowKind::kChoice, ui::T(L"Resolução alvo (upscale)", L"Target upscale resolution"),
-                    ui::T(L"Resolução final que o FSR 2-4 / XeSS entrega na tela (também alterável em L3+R3).",
-                          L"Final resolution targeted by FSR 2-4 / XeSS (also adjustable in L3+R3)."),
+                    ui::T(L"Resolução final que o FSR / DLSS / XeSS entrega na tela (também alterável em L3+R3).",
+                          L"Final resolution targeted by FSR / DLSS / XeSS (also adjustable in L3+R3)."),
                     g_target_res_value == L"auto" ? ui::T(L"Automática (Janela)", L"Auto (Window)") : g_target_res_value,
                     [](int step) {
                         g_target_res_value = Step(kTargetResolutions, g_target_res_value, step, [](const wchar_t* r) { return std::wstring(r); });
@@ -2882,11 +2882,12 @@ std::vector<Row> Rows() {
                           L"Off: distant scenery stays as sharp as what is up close."),
                     OnOff(g_opt_dof), toggle(g_opt_dof)});
     rows.push_back({kTabGraphics, RowKind::kChoice, L"Anti-aliasing",
-                    ui::T(L"TAA: leve. FSR 3/4 AA ou Intel XeSS AA: anti-aliasing temporal em escala nativa.",
-                          L"TAA: light. FSR 3/4 AA or Intel XeSS AA: temporal anti-aliasing at native scale."),
+                    ui::T(L"TAA: leve. FSR 3/4 AA, NVIDIA DLAA ou Intel XeSS AA: anti-aliasing temporal em escala nativa.",
+                          L"TAA: light. FSR 3/4 AA, NVIDIA DLAA, or Intel XeSS AA: temporal anti-aliasing at native scale."),
                     g_aa_value == L"taa"      ? std::wstring(L"TAA x16")
                     : g_aa_value == L"fsraa"  ? std::wstring(L"AMD FSR 3 AA")
                     : g_aa_value == L"fsraa4" ? ui::T(L"AMD FSR 4 AA (pesado)", L"AMD FSR 4 AA (heavy)")
+                    : g_aa_value == L"dlaa"   ? std::wstring(L"NVIDIA DLAA")
                     : g_aa_value == L"xessaa" ? std::wstring(L"Intel XeSS Native AA")
                     : g_aa_value == L"spatial" ? ui::T(L"AA espacial", L"Spatial AA")
                                               : ui::T(L"Desligado", L"Off"),
@@ -3791,6 +3792,9 @@ void LoadGraphicsSettings() {
         g_fps_value = L"60";
     }
     g_upscaler_value = ReadIni(L"upscaler", L"fsr1");
+    if (g_upscaler_value == L"fsr2") {
+        g_upscaler_value = L"fsr3";
+    }
     if (std::find(std::begin(kUpscalers), std::end(kUpscalers), g_upscaler_value) == std::end(kUpscalers)) {
         g_upscaler_value = L"fsr1";
     }
@@ -4430,7 +4434,7 @@ int RunTar(const std::wstring& args) { // o mesmo tar.exe do Windows que o insta
 // Baixa o zip portatil da ultima release e repoe so tools\python (nada do jogo, nada das configuracoes do usuario).
 void RepairPythonSilently() {
     PythonLog(L"tools\\python incompleto: repondo pela ultima release");
-    std::string repo = "vascon-es/lego-dimensions-pc";
+    std::string repo = "ITSeniy/lego-dimensions-pc";
     if (const char* custom = std::getenv("LD_REPO"); custom && *custom) repo = custom;
     std::string json;
     const std::wstring api = L"https://api.github.com/repos/" + std::wstring(repo.begin(), repo.end()) + L"/releases/latest";

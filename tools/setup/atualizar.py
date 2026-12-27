@@ -38,7 +38,7 @@ import urllib.request
 import zipfile
 
 ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), '..', '..'))
-REPO = os.environ.get('LD_REPO', 'vascon-es/lego-dimensions-pc')
+REPO = os.environ.get('LD_REPO', 'ITSeniy/lego-dimensions-pc')
 API = 'https://api.github.com/repos/%s/releases/latest' % REPO
 ASSET_SUFFIX = '_Portable.zip'  # 4.0: nome em ingles (ate a 3.1: _portatil.zip, ainda aceito abaixo)
 KEEP_IF_PRESENT = {

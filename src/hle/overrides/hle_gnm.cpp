@@ -3185,15 +3185,64 @@ inline bool IsPerspectiveMatrix(const float* m, float* out_l0, float* out_l1) {
 // TAA (1.9.1): depois da proporcao, o deslocamento do quadro (jx, jy em NDC) entra na projecao: x / y do recorte += j * w.
 // `camera`: e o buffer de camera do VS de um desenho com profundidade - a matriz (sem o deslocamento) vai para o TAA.
 // 4.0: so acha a matriz da camera (mesmo teste do PatchProjection) e anota, sem mudar nada (multiplayer: nomes).
-bool NoteCameraOnly(const u8* data, u32 bytes, u64 depth, float out_m[16]) {
+// Dominant 3D world perspective projection for the current frame (tracks near/far p22/p32 and HUD depth clear
+// so post-tonemap SDR HUD overlay draws — e.g. 3D hearts & portraits — skip temporal jitter, do not block
+// native-resolution UI separation, and allow ultrawide sub-scissor narrowing without clipping world 3D reticles).
+float g_frame_scene_p22 = 0.0f;
+float g_frame_scene_p32 = 0.0f;
+u32 g_frame_scene_proj_draws = 0;
+bool g_frame_scene_proj_valid = false;
+u64 g_frame_hud_depth_addr = 0;
+u32 g_frame_hud_depth_draws = 0;
+bool g_frame_hud_cleared = false;
+
+bool ClassifyHudCamera(const float* m, bool is_sdr_target, bool is_hdr_target) {
+    if (g_frame_hud_cleared && is_sdr_target) {
+        return true;
+    }
+    const bool diagonal_ui =
+        std::fabs(m[1]) + std::fabs(m[2]) + std::fabs(m[4]) + std::fabs(m[6]) + std::fabs(m[8]) + std::fabs(m[9]) <= 1e-4f &&
+        std::fabs(m[12]) + std::fabs(m[13]) <= 1e-4f;
+    if (diagonal_ui) {
+        return true;
+    }
+    const float ww = m[3] * m[3] + m[7] * m[7] + m[11] * m[11];
+    if (ww > 1e-4f) {
+        const float p22 = (m[2] * m[3] + m[6] * m[7] + m[10] * m[11]) / ww;
+        const float p32 = m[14] - m[15] * p22;
+        if (is_hdr_target || !is_sdr_target) {
+            if (g_frame_scene_proj_draws == 0 ||
+                (std::fabs(p32 - g_frame_scene_p32) < 0.01f && std::fabs(p22 - g_frame_scene_p22) < 0.0005f)) {
+                g_frame_scene_p22 = p22;
+                g_frame_scene_p32 = p32;
+                if (++g_frame_scene_proj_draws >= (is_hdr_target ? 4u : 16u)) {
+                    g_frame_scene_proj_valid = true;
+                }
+            } else if (!g_frame_scene_proj_valid) {
+                g_frame_scene_p22 = p22;
+                g_frame_scene_p32 = p32;
+                g_frame_scene_proj_draws = 1;
+            }
+        } else if (g_frame_scene_proj_valid &&
+                   (std::fabs(p32 - g_frame_scene_p32) > 0.02f || std::fabs(p22 - g_frame_scene_p22) > 0.001f)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool NoteCameraOnly(const u8* data, u32 bytes, u64 depth, bool is_sdr_target, bool is_hdr_target, float out_m[16]) {
     const float* f = reinterpret_cast<const float*>(data);
     for (u32 i = 0; i + 16 <= bytes / 4; i += 4) {
         const float* m = f + i;
         float l0 = 0.0f, l1 = 0.0f;
         if (!IsPerspectiveMatrix(m, &l0, &l1) || std::fabs(l0 / l1 - 0.5625f) > 0.004f) continue;
-        render::NoteSceneCamera(m, depth);
-        if (out_m) std::memcpy(out_m, m, 64);
-        return true;
+        const bool is_ui = ClassifyHudCamera(m, is_sdr_target, is_hdr_target);
+        if (!is_ui) {
+            render::NoteSceneCamera(m, depth);
+            if (out_m) std::memcpy(out_m, m, 64);
+        }
+        return !is_ui;
     }
     return false;
 }
@@ -3388,17 +3437,9 @@ struct PatchProjResult {
     bool is_ui_camera = false;
     bool keep_16x9 = false;
     bool narrowed_ui_proj = false;
+    bool world_camera = false;
     float proj_m[16]{};
 };
-
-// Tracks dominant 3D world projection (p22, p32) and HUD depth-clear per frame so ultrawide
-// horizontal sub-scissor narrowing applies to 3D HUD/UI cameras (e.g. dialog portrait frames)
-// without clipping world-space 3D targeting reticles rendered with the main scene camera.
-float g_uw_scene_p22 = 0.0f;
-float g_uw_scene_p32 = 0.0f;
-u32 g_uw_scene_proj_draws = 0;
-bool g_uw_scene_proj_valid = false;
-bool g_uw_hud_cleared = false;
 
 // Single-pass projection patcher: folds CoversWideScreenAt + CameraAttachedAt into the matrix scan
 // (evaluated only when an actual perspective matrix is found) and uses cached min/max bounds for the
@@ -3460,49 +3501,24 @@ PatchProjResult PatchProjection(u8* data, u32 bytes, float sx, float sy, float j
             i += 12;
             continue;
         }
-        const float l3 = m[3] * m[3] + m[7] * m[7] + m[11] * m[11];
-        const bool diagonal_ui =
-            std::fabs(m[1]) + std::fabs(m[2]) + std::fabs(m[4]) + std::fabs(m[6]) + std::fabs(m[8]) + std::fabs(m[9]) <= 1e-4f &&
-            std::fabs(m[12]) + std::fabs(m[13]) <= 1e-4f;
-        const float p22 = (m[2] * m[3] + m[6] * m[7] + m[10] * m[11]) / l3;
-        const float p32 = m[14] - m[15] * p22;
-        if (!diagonal_ui && !g_uw_hud_cleared && (is_hdr_target || !is_ldr_target)) {
-            if (g_uw_scene_proj_draws == 0 ||
-                (std::fabs(p32 - g_uw_scene_p32) < 0.01f && std::fabs(p22 - g_uw_scene_p22) < 0.0005f)) {
-                g_uw_scene_p22 = p22;
-                g_uw_scene_p32 = p32;
-                if (++g_uw_scene_proj_draws >= (is_hdr_target ? 4u : 16u)) {
-                    g_uw_scene_proj_valid = true;
-                }
-            } else if (!g_uw_scene_proj_valid) {
-                g_uw_scene_p22 = p22;
-                g_uw_scene_p32 = p32;
-                g_uw_scene_proj_draws = 1;
-            }
+        const bool is_ui_camera = ClassifyHudCamera(m, is_ldr_target, is_hdr_target);
+        if (!is_ui_camera) {
+            res.world_camera = true;
         }
-        bool is_hud_proj = false;
-        if ((g_uw_hud_cleared && is_ldr_target) || diagonal_ui) {
-            is_hud_proj = true;
-        } else if (g_uw_scene_proj_valid) {
-            const bool matches_world =
-                std::fabs(p32 - g_uw_scene_p32) < 0.01f && std::fabs(p22 - g_uw_scene_p22) < 0.0005f;
-            is_hud_proj = !matches_world;
-        } else {
-            is_hud_proj = !native;
-        }
+        const bool is_hud_proj = is_ui_camera || (!g_frame_scene_proj_valid && !native);
         for (u32 row = 0; !native && row < 4; ++row) {
             m[row * 4] *= sx;
             m[row * 4 + 1] *= sy;
         }
-        if (!proj_m_saved) {
+        if (!proj_m_saved && !is_ui_camera) {
             std::memcpy(res.proj_m, m, sizeof(res.proj_m));
             proj_m_saved = true;
         }
-        if (camera && depth) {
+        if (camera && depth && !is_ui_camera) {
             render::NoteSceneCamera(m, depth);
             camera = false; // so a primeira (vs_viewProj)
         }
-        if (jx != 0.0f || jy != 0.0f) {
+        if (!is_ui_camera && (jx != 0.0f || jy != 0.0f)) {
             for (u32 row = 0; row < 4; ++row) {
                 m[row * 4] += jx * m[row * 4 + 3];
                 m[row * 4 + 1] += jy * m[row * 4 + 3];
@@ -5079,6 +5095,20 @@ void SubmitDrawToVulkan(u32 opcode, const u32* body, u32 body_dwords) {
         ++stats.no_target;
         return;
     }
+    if (draw.has_depth && draw.depth.address && draw.depth.width >= 640 && draw.depth.height >= 360 &&
+        render::IsScreenTarget(draw.depth.width, draw.depth.height)) {
+        if (draw.color_count > 0 && !draw.clear_depth) {
+            if (g_frame_hud_depth_addr == 0) {
+                g_frame_hud_depth_addr = draw.depth.address;
+            }
+            if (draw.depth.address == g_frame_hud_depth_addr) {
+                ++g_frame_hud_depth_draws;
+            }
+        } else if (draw.color_count == 0 && draw.clear_depth && draw.depth.address == g_frame_hud_depth_addr &&
+                   g_frame_hud_depth_draws >= 20) {
+            g_frame_hud_cleared = true;
+        }
+    }
     stats.depth_only += draw.color_count == 0;
     // ---- viewport e scissor, em pixels do alvo ----
     float vp[6]; // xscale, xoffset, yscale, yoffset, zscale, zoffset
@@ -5695,8 +5725,8 @@ void SubmitDrawToVulkan(u32 opcode, const u32* body, u32 body_dwords) {
         draw.color_count >= 1 &&
         (draw.colors[0].format == render::GameDraw::kTargetRgba16F || draw.colors[0].format == render::GameDraw::kTargetR11G11B10F);
     if (draw.color_count == 0 && draw.clear_depth && draw.depth.address != 0 &&
-        render::IsScreenTarget(draw.depth.width, draw.depth.height) && g_uw_scene_proj_valid) {
-        g_uw_hud_cleared = true;
+        render::IsScreenTarget(draw.depth.width, draw.depth.height) && g_frame_scene_proj_valid) {
+        g_frame_hud_cleared = true;
     }
     bool draw_narrowed_proj = false;
     for (const auto& r : info->resources) {
@@ -5723,22 +5753,27 @@ void SubmitDrawToVulkan(u32 opcode, const u32* body, u32 body_dwords) {
             u32 cb_slot_idx = 0;
             if (allow_cb_cache && r.source != 3 && !unikitty_trail && have && address >= 0x10000 && bytes && bytes <= 262144) {
                 cb_slot_idx = static_cast<u32>(((address >> 4) ^ (address >> 14) ^ (bytes * 31u) ^ (projection_patch ? 0x400u : 0u) ^
-                                                (camera_only_res ? 0x200u : 0u)) & 2047u);
+                                                (camera_only_res ? 0x200u : 0u) ^ (g_frame_hud_cleared ? 0x100u : 0u)) & 2047u);
                 const CbCacheSlot& cs = g_cb_cache[cb_slot_idx];
                 if (cs.gen == g_submit_cb_gen && cs.address == address && cs.bytes == bytes &&
                     ((cs.flags & 1u) != 0) == projection_patch && ((cs.flags & 16u) != 0) == camera_only_res &&
+                    ((cs.flags & 128u) != 0) == g_frame_hud_cleared &&
                     cs.storage_offset != ~0ull) {
                     const bool is_affine_64 = (cs.flags & 2u) != 0;
                     const bool has_proj = (cs.flags & 4u) != 0;
                     const bool is_ui_cam = (cs.flags & 8u) != 0;
+                    const bool is_world_cam = (cs.flags & 64u) != 0;
                     if (is_affine_64) {
                         ui_world = cs.proj_m;
                         cb_hit = true;
                     } else if (!has_proj) {
                         cb_hit = true;
                     } else if (!is_ui_cam && !(aspect_sx < 1.0f && CameraAttachedAt(cs.proj_m, aspect_sx, ui_world))) {
-                        if (is_camera_res && draw.depth.address != 0) {
-                            render::NoteSceneCamera(cs.proj_m, draw.depth.address);
+                        if (is_world_cam) {
+                            draw.world_camera = true;
+                            if (is_camera_res && draw.depth.address != 0) {
+                                render::NoteSceneCamera(cs.proj_m, draw.depth.address);
+                            }
                         }
                         if (cs.flags & 32u) {
                             draw_narrowed_proj = true;
@@ -5810,10 +5845,15 @@ void SubmitDrawToVulkan(u32 opcode, const u32* body, u32 body_dwords) {
                         if (pinfo.narrowed_ui_proj) {
                             draw_narrowed_proj = true;
                         }
+                        if (pinfo.world_camera) {
+                            draw.world_camera = true;
+                        }
                     }
                 } else if (camera_only_res) {
-                    if (NoteCameraOnly(cb, static_cast<u32>(bytes), draw.depth.address, pinfo.proj_m)) {
+                    if (NoteCameraOnly(cb, static_cast<u32>(bytes), draw.depth.address, is_ldr_target, is_hdr_target, pinfo.proj_m)) {
                         pinfo.has_proj = true;
+                        pinfo.world_camera = true;
+                        draw.world_camera = true;
                     }
                 }
                 if (allow_cb_cache && !unikitty_trail && !pinfo.keep_16x9 && pending_cb_count < 24) {
@@ -5824,7 +5864,8 @@ void SubmitDrawToVulkan(u32 opcode, const u32* body, u32 body_dwords) {
                     pc.bytes = static_cast<u32>(bytes);
                     pc.flags = static_cast<u8>((projection_patch ? 1u : 0u) | (affine_world_64 ? 2u : 0u) |
                                                (pinfo.has_proj ? 4u : 0u) | (pinfo.is_ui_camera ? 8u : 0u) |
-                                               (camera_only_res ? 16u : 0u) | (pinfo.narrowed_ui_proj ? 32u : 0u));
+                                               (camera_only_res ? 16u : 0u) | (pinfo.narrowed_ui_proj ? 32u : 0u) |
+                                               (pinfo.world_camera ? 64u : 0u) | (g_frame_hud_cleared ? 128u : 0u));
                     if (affine_world_64) {
                         std::memcpy(pc.proj_m, cb, 64);
                     } else if (pinfo.has_proj) {
@@ -6051,7 +6092,8 @@ void SubmitDrawToVulkan(u32 opcode, const u32* body, u32 body_dwords) {
     // narrowed around screen center by aspect_sx, while the game's UI scissor rects are still computed in 16:9
     // target pixels. Narrow horizontal sub-scissors around the target center to match the narrowed UI geometry
     // (fixes clipped circular rings/frames around character portraits in dialog boxes).
-    if (aspect_sx < 0.999f && (text_narrowed || draw_narrowed_proj) && draw.color_count == 1 && !draw.clear_depth && !draw.clear_stencil) {
+    if (aspect_sx < 0.999f && (text_narrowed || (draw_narrowed_proj && !draw.world_camera)) && draw.color_count == 1 &&
+        !draw.clear_depth && !draw.clear_stencil) {
         const auto& c0 = draw.colors[0];
         const bool ldr_ui = c0.format == render::GameDraw::kTargetRgba8 || c0.format == render::GameDraw::kTargetRgba8Srgb;
         if (ldr_ui && render::IsScreenTarget(c0.width, c0.height) && draw.viewport[0] == 0.0f &&
@@ -7772,9 +7814,11 @@ void AdvanceFrameCounters() {
     ++g_cache_frame;
     InvalidateGeomSampleCache();
     ++g_texture_frame;
-    g_uw_scene_proj_valid = false;
-    g_uw_scene_proj_draws = 0;
-    g_uw_hud_cleared = false;
+    g_frame_scene_proj_valid = false;
+    g_frame_scene_proj_draws = 0;
+    g_frame_hud_depth_addr = 0;
+    g_frame_hud_depth_draws = 0;
+    g_frame_hud_cleared = false;
     g_tex_frame_ms = 0; // Fase 39: orcamento de texturas na hora, por frame
     g_tex_frame_new = 0;
     g_tex_frame_spike = false;

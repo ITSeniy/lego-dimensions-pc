@@ -196,12 +196,21 @@ def prewarm(args, start, end):
     o cache da AMD e por caminho do exe). Le "[PREWARM] progress aot A/B F pipelines P/Q": ate o pacote AOT terminar de
     carregar, 40% da faixa; depois, os pipelines. Sem saida por 10 min = travado (fecha). Falha aqui nao impede jogar:
     a tela de carregamento do jogo cria o que faltar."""
-    exe = os.path.join(ROOT, 'build', 'lego_dimensions.exe')
-    if not os.path.isfile(exe):
-        exe = os.path.join(ROOT, 'lego_dimensions.exe')
-    if not os.path.isfile(exe):
-        print(T('AVISO lego_dimensions.exe nao encontrado: pipelines ficam para a primeira abertura do jogo',
-                'WARNING lego_dimensions.exe not found: pipelines are left for the first game start'), flush=True)
+    if os.name == 'nt':
+        candidates = [
+            os.path.join(ROOT, 'build', 'lego_dimensions.exe'),
+            os.path.join(ROOT, 'lego_dimensions.exe'),
+        ]
+    else:
+        candidates = [
+            os.path.join(ROOT, 'build-linux', 'lego_dimensions'),
+            os.path.join(ROOT, 'build', 'lego_dimensions'),
+            os.path.join(ROOT, 'lego_dimensions'),
+        ]
+    exe = next((p for p in candidates if os.path.isfile(p)), '')
+    if not exe:
+        print(T('AVISO lego_dimensions nao encontrado: pipelines ficam para a primeira abertura do jogo',
+                'WARNING lego_dimensions not found: pipelines are left for the first game start'), flush=True)
         return
     label = T('criando os pipelines Vulkan no cache do driver', 'building the Vulkan pipelines into the driver cache')
     progress(start, label)

@@ -21,7 +21,9 @@
 #include <thread>
 #include <vector>
 
+#ifdef _WIN32
 #include <windows.h>
+#endif
 
 #include "pkg.h"
 
@@ -35,11 +37,24 @@ const char* T(const char* pt, const char* en) {
     return g_pt ? pt : en;
 }
 
+#ifdef _WIN32
 std::string Utf8(const std::wstring& text) {
     const int n = WideCharToMultiByte(CP_UTF8, 0, text.c_str(), static_cast<int>(text.size()), nullptr, 0, nullptr, nullptr);
     std::string out(n, '\0');
     WideCharToMultiByte(CP_UTF8, 0, text.c_str(), static_cast<int>(text.size()), out.data(), n, nullptr, nullptr);
     return out;
+}
+#else
+std::string Utf8(const fs::path& path) {
+    return path.string();
+}
+#endif
+std::string PathUtf8(const fs::path& path) {
+#ifdef _WIN32
+    return Utf8(path.wstring());
+#else
+    return path.string();
+#endif
 }
 
 void Line(const std::string& text) {
@@ -79,6 +94,7 @@ struct Package {
     u64 size = 0;
 };
 
+#ifdef _WIN32
 // Um PKG corrompido pode derrubar a extracao: o launcher recebe um ERRO em vez de ficar sem resposta
 LONG WINAPI CrashFilter(EXCEPTION_POINTERS* e) {
     char text[160];
@@ -88,40 +104,53 @@ LONG WINAPI CrashFilter(EXCEPTION_POINTERS* e) {
     Line(text);
     return EXCEPTION_EXECUTE_HANDLER;
 }
+#endif
 
 } // namespace
 
+#ifdef _WIN32
 int wmain(int argc, wchar_t** argv) {
     SetUnhandledExceptionFilter(CrashFilter);
+#else
+int main(int argc, char** argv) {
+#endif
     fs::path destination, dlcs;
     std::vector<fs::path> files;
     int requested_threads = std::clamp(static_cast<int>(std::thread::hardware_concurrency()), 1, 8);
     for (int i = 1; i < argc; i++) {
-        const std::wstring arg = argv[i];
-        if (arg == L"--destino" && i + 1 < argc) {
-            destination = argv[++i];
-        } else if (arg == L"--dlcs" && i + 1 < argc) {
-            dlcs = argv[++i];
-        } else if (arg == L"--lingua" && i + 1 < argc) {
-            g_pt = std::wstring(argv[++i]) == L"pt";
-        } else if (arg == L"--jobs") {
+#ifdef _WIN32
+        const std::string arg = Utf8(argv[i]);
+        auto next_path = [&]() -> fs::path { return fs::path(argv[++i]); };
+        auto next_str = [&]() -> std::string { return Utf8(argv[++i]); };
+#else
+        const std::string arg = argv[i];
+        auto next_path = [&]() -> fs::path { return fs::path(argv[++i]); };
+        auto next_str = [&]() -> std::string { return std::string(argv[++i]); };
+#endif
+        if (arg == "--destino" && i + 1 < argc) {
+            destination = next_path();
+        } else if (arg == "--dlcs" && i + 1 < argc) {
+            dlcs = next_path();
+        } else if (arg == "--lingua" && i + 1 < argc) {
+            g_pt = next_str() == "pt";
+        } else if (arg == "--jobs") {
             if (i + 1 >= argc) {
                 Line("ERROR --jobs requires a worker count from 1 to 8.");
                 return 2;
             }
-            const std::string text = Utf8(argv[++i]);
+            const std::string text = next_str();
             const auto parsed = std::from_chars(text.data(), text.data() + text.size(), requested_threads);
             if (parsed.ec != std::errc{} || parsed.ptr != text.data() + text.size() || requested_threads < 1 || requested_threads > 8) {
                 Line("ERROR --jobs requires a worker count from 1 to 8.");
                 return 2;
             }
         } else {
-            files.push_back(arg);
+            files.push_back(fs::path(argv[i]));
         }
     }
     if (destination.empty() || files.empty()) {
-        Line(T("ERRO uso: pkg_extractor.exe --destino PASTA [--dlcs PASTA] [--lingua pt|en] [--jobs 1..8] arquivo.pkg ...",
-               "ERRO usage: pkg_extractor.exe --destino FOLDER [--dlcs FOLDER] [--lingua pt|en] [--jobs 1..8] file.pkg ..."));
+        Line(T("ERRO uso: pkg_extractor --destino PASTA [--dlcs PASTA] [--lingua pt|en] [--jobs 1..8] arquivo.pkg ...",
+               "ERRO usage: pkg_extractor --destino FOLDER [--dlcs FOLDER] [--lingua pt|en] [--jobs 1..8] file.pkg ..."));
         return 2;
     }
 
@@ -131,14 +160,14 @@ int wmain(int argc, wchar_t** argv) {
     for (const fs::path& file : files) {
         std::error_code exists_ec;
         if (!fs::is_regular_file(file, exists_ec)) {
-            Line(std::string("ERRO ") + T("arquivo nao encontrado: ", "file not found: ") + Utf8(file.wstring()));
+            Line(std::string("ERRO ") + T("arquivo nao encontrado: ", "file not found: ") + PathUtf8(file));
             failures++;
             continue;
         }
         PKG pkg;
         std::string failreason;
         if (!pkg.Open(file, failreason)) {
-            Line(std::string("ERRO ") + Utf8(file.filename().wstring()) + ": " +
+            Line(std::string("ERRO ") + PathUtf8(file.filename()) + ": " +
                  (failreason.empty() ? T("nao e um PKG de PS4.", "not a PS4 PKG.") : failreason));
             failures++;
             continue;
@@ -152,14 +181,14 @@ int wmain(int argc, wchar_t** argv) {
             p.title = sfo["TITLE_ID"];
         }
         p.version = sfo.count("APP_VER") ? sfo["APP_VER"] : sfo.count("VERSION") ? sfo["VERSION"] : "";
-        p.name = sfo.count("TITLE") ? sfo["TITLE"] : Utf8(file.filename().wstring());
+        p.name = sfo.count("TITLE") ? sfo["TITLE"] : PathUtf8(file.filename());
         const std::string category = sfo.count("CATEGORY") ? sfo["CATEGORY"] : "";
         if (category == "ac") {
             p.kind = Kind::kDlc;
             const std::string content = sfo.count("CONTENT_ID") ? sfo["CONTENT_ID"] : "";
             const size_t a = content.find('-'), b = a == std::string::npos ? a : content.find('-', a + 1);
             if (b == std::string::npos || content.size() <= b + 1) {
-                Line(std::string("ERRO ") + Utf8(file.filename().wstring()) + T(": DLC sem CONTENT_ID no PARAM.SFO.", ": DLC without a CONTENT_ID in PARAM.SFO."));
+                Line(std::string("ERRO ") + PathUtf8(file.filename()) + T(": DLC sem CONTENT_ID no PARAM.SFO.", ": DLC without a CONTENT_ID in PARAM.SFO."));
                 failures++;
                 continue;
             }
@@ -200,8 +229,8 @@ int wmain(int argc, wchar_t** argv) {
 
         std::error_code ec;
         fs::create_directories(target, ec);
-        ULARGE_INTEGER free_bytes{};
-        if (GetDiskFreeSpaceExW(target.c_str(), &free_bytes, nullptr, nullptr) && free_bytes.QuadPart < p.size) {
+        const fs::space_info space = fs::space(target, ec);
+        if (!ec && space.available < p.size) {
             Line(std::string("ERRO ") + T("espaco insuficiente para ", "not enough disk space for ") + label + " (" +
                  std::to_string(p.size / (1024 * 1024)) + T(" MB necessarios).", " MB needed)."));
             failures++;
@@ -268,7 +297,7 @@ int wmain(int argc, wchar_t** argv) {
             failures++;
             continue;
         }
-        Line(std::string("EXTRAIDO ") + label + " -> " + Utf8(target.wstring()));
+        Line(std::string("EXTRAIDO ") + label + " -> " + PathUtf8(target));
         if (p.kind == Kind::kGame) {
             game_dir = target;
         } else if (p.kind == Kind::kPatch) {
@@ -279,13 +308,13 @@ int wmain(int argc, wchar_t** argv) {
     }
 
     if (game_dir) {
-        Line("JOGO " + Utf8(game_dir->wstring()));
+        Line("JOGO " + PathUtf8(*game_dir));
     }
     if (patch_dir) {
-        Line("ATUALIZACAO " + Utf8(patch_dir->wstring()));
+        Line("ATUALIZACAO " + PathUtf8(*patch_dir));
     }
     if (dlc_dir) {
-        Line("DLCS " + Utf8(dlc_dir->wstring()));
+        Line("DLCS " + PathUtf8(*dlc_dir));
     }
     Line(std::string("PROGRESSO 100 ") + (failures ? T("Extracao terminada com erros.", "Extraction finished with errors.")
                                                     : T("Extracao terminada.", "Extraction finished.")));

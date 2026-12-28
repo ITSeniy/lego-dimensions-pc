@@ -20,6 +20,7 @@ struct BigEndian {
     T raw;
 
     static T Swap(T v) {
+#ifdef _MSC_VER
         if constexpr (sizeof(T) == 2) {
             return static_cast<T>(_byteswap_ushort(static_cast<u16>(v)));
         } else if constexpr (sizeof(T) == 4) {
@@ -27,6 +28,15 @@ struct BigEndian {
         } else {
             return static_cast<T>(_byteswap_uint64(static_cast<u64>(v)));
         }
+#else
+        if constexpr (sizeof(T) == 2) {
+            return static_cast<T>(__builtin_bswap16(static_cast<u16>(v)));
+        } else if constexpr (sizeof(T) == 4) {
+            return static_cast<T>(__builtin_bswap32(static_cast<u32>(v)));
+        } else {
+            return static_cast<T>(__builtin_bswap64(static_cast<u64>(v)));
+        }
+#endif
     }
     operator T() const {
         return Swap(raw);

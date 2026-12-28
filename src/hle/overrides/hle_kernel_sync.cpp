@@ -7,7 +7,11 @@
 #include <mutex>
 #include <thread>
 
+#ifdef _WIN32
 #include <windows.h>
+#else
+#include <ctime>
+#endif
 
 #include "hle/overrides/hle_equeue.h"
 #include "hle/hle_perf.h"
@@ -412,9 +416,16 @@ u64 DateTimeToTicks(int y, int mo, int d, int h, int mi, int s, int us) {
 }
 
 s64 LocalOffsetMinutes() {
+#ifdef _WIN32
     TIME_ZONE_INFORMATION tz;
     const DWORD mode = GetTimeZoneInformation(&tz);
     return -(tz.Bias + (mode == TIME_ZONE_ID_DAYLIGHT ? tz.DaylightBias : tz.StandardBias));
+#else
+    const std::time_t now = std::time(nullptr);
+    std::tm local{};
+    localtime_r(&now, &local);
+    return local.tm_gmtoff / 60;
+#endif
 }
 
 HLE_IMPL(int, sceRtcGetCurrentTick, RtcTick* tick) {

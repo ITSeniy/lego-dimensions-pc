@@ -2,19 +2,39 @@
 
 #include <cstring>
 
+#ifdef _WIN32
 #include <windows.h>
+#else
+#include <asm/prctl.h>
+#include <sys/mman.h>
+#include <sys/syscall.h>
+#include <unistd.h>
+#endif
 
 namespace runtime {
 
 namespace {
 u32 g_slot = ~0u;
+#ifndef _WIN32
+thread_local OrbisTcb* t_current_tcb = nullptr;
+thread_local u64 t_current_alloc_size = 0;
+
+bool SetGsBase(void* addr) {
+    return syscall(SYS_arch_prctl, ARCH_SET_GS, addr) == 0;
 }
+#endif
+} // namespace
 
 OrbisTcb* CurrentTcb() {
+#ifdef _WIN32
     return g_slot == ~0u ? nullptr : static_cast<OrbisTcb*>(TlsGetValue(g_slot));
+#else
+    return t_current_tcb;
+#endif
 }
 
 bool OrbisTls::AllocateSlot() {
+#ifdef _WIN32
     const DWORD slot = TlsAlloc();
     // So os 64 primeiros slots ficam inline no TEB; os demais exigiriam uma indirecao extra.
     if (slot == TLS_OUT_OF_INDEXES || slot >= kTebInlineSlots) {
@@ -23,6 +43,11 @@ bool OrbisTls::AllocateSlot() {
     slot_ = slot;
     g_slot = slot;
     return true;
+#else
+    slot_ = 0;
+    g_slot = 0;
+    return true;
+#endif
 }
 
 namespace {
@@ -31,11 +56,17 @@ loader::TlsInfo g_template;
 const u8* g_image_base = nullptr;
 
 // Monta [TLS estatico][TCB][DTV] e devolve o TCB.
-OrbisTcb* BuildThreadBlock(u8** static_block_out) {
+OrbisTcb* BuildThreadBlock(u8** static_block_out, u64* alloc_size_out = nullptr) {
     const u64 static_size = AlignUp(g_template.memsz, g_template.align);
     const u64 total = static_size + sizeof(OrbisTcb) + 3 * sizeof(DtvEntry);
-    u8* block = static_cast<u8*>(VirtualAlloc(nullptr, AlignUp(total, 0x1000),
+    const u64 alloc_size = AlignUp(total, 0x1000);
+#ifdef _WIN32
+    u8* block = static_cast<u8*>(VirtualAlloc(nullptr, alloc_size,
                                               MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+#else
+    void* mapped = mmap(nullptr, alloc_size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    u8* block = mapped == MAP_FAILED ? nullptr : static_cast<u8*>(mapped);
+#endif
     if (!block) {
         return nullptr;
     }
@@ -54,6 +85,9 @@ OrbisTcb* BuildThreadBlock(u8** static_block_out) {
     if (static_block_out) {
         *static_block_out = block;
     }
+    if (alloc_size_out) {
+        *alloc_size_out = alloc_size;
+    }
     return tcb;
 }
 
@@ -63,23 +97,54 @@ bool OrbisTls::SetupCurrentThread(const loader::TlsInfo& tls, const u8* image_ba
     g_template = tls;
     g_image_base = image_base;
     static_size_ = AlignUp(tls.memsz, tls.align);
-    tcb_ = BuildThreadBlock(&static_block_);
+    u64 alloc_size = 0;
+    tcb_ = BuildThreadBlock(&static_block_, &alloc_size);
+#ifdef _WIN32
     return tcb_ && TlsSetValue(slot_, tcb_) != 0;
+#else
+    if (!tcb_ || !SetGsBase(tcb_)) {
+        return false;
+    }
+    t_current_tcb = tcb_;
+    t_current_alloc_size = alloc_size;
+    return true;
+#endif
 }
 
 bool SetupTlsForCurrentThread() {
     if (g_slot == ~0u || !g_image_base) {
         return false;
     }
-    OrbisTcb* tcb = BuildThreadBlock(nullptr);
+    u64 alloc_size = 0;
+    OrbisTcb* tcb = BuildThreadBlock(nullptr, &alloc_size);
+#ifdef _WIN32
     return tcb && TlsSetValue(g_slot, tcb) != 0;
+#else
+    if (!tcb || !SetGsBase(tcb)) {
+        return false;
+    }
+    t_current_tcb = tcb;
+    t_current_alloc_size = alloc_size;
+    return true;
+#endif
 }
 
 void ReleaseTlsForCurrentThread() {
     OrbisTcb* tcb = CurrentTcb();
     if (tcb) {
+#ifdef _WIN32
         TlsSetValue(g_slot, nullptr);
         VirtualFree(tcb->tcb_dtv[2].pointer, 0, MEM_RELEASE);
+#else
+        u8* base = tcb->tcb_dtv[2].pointer;
+        const u64 sz = t_current_alloc_size;
+        t_current_tcb = nullptr;
+        t_current_alloc_size = 0;
+        SetGsBase(nullptr);
+        if (base && sz) {
+            munmap(base, sz);
+        }
+#endif
     }
 }
 

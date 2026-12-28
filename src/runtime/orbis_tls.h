@@ -33,7 +33,13 @@ public:
 
     u32 slot() const { return slot_; }
     // Deslocamento a partir de GS que contem o ponteiro do TCB.
+    // No Linux x86-64, GS aponta diretamente para o OrbisTcb (via arch_prctl ARCH_SET_GS),
+    // logo gs:[0] e tcb->tcb_self (offset 0).
+#ifdef _WIN32
     u32 gs_offset() const { return kTebTlsSlotsOffset + slot_ * 8; }
+#else
+    u32 gs_offset() const { return 0; }
+#endif
     OrbisTcb* tcb() const { return tcb_; }
     u8* static_block() const { return static_block_; }
     u64 static_size() const { return static_size_; }

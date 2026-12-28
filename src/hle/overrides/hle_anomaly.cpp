@@ -2,8 +2,12 @@
 // Anomaly v1.1 de connorh315 (GPL-2.0-or-later); enderecos e remendos sao os dele, para o eboot 1.24.
 // O "long" do Orbis tem 64 bits e o do Windows 32: aqui todo long do Anomaly virou s64.
 #include "hle/overrides/hle_anomaly.h"
+#include "common/platform.h"
 
+#ifdef _WIN32
 #include <windows.h>
+#endif
+#include "common/platform.h"
 
 #include <Zydis/Zydis.h>
 
@@ -50,29 +54,31 @@ void* Hook(u64 offset, const void* replacement) {
         }
         length += insn.length;
     }
-    auto* trampoline = static_cast<u8*>(VirtualAlloc(nullptr, 64, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE));
+    auto* trampoline = static_cast<u8*>(platform::AllocPages(nullptr, 64, true));
     if (!trampoline) {
         return nullptr;
     }
     std::memcpy(trampoline, target, length);
     WriteJump(trampoline + length, target + length);
-    DWORD old = 0;
-    VirtualProtect(target, length, PAGE_EXECUTE_READWRITE, &old);
+    const u64 page_start = AlignDown(reinterpret_cast<u64>(target), 0x1000);
+    const u64 page_end = AlignUp(reinterpret_cast<u64>(target) + length, 0x1000);
+    platform::ProtectPages(reinterpret_cast<void*>(page_start), page_end - page_start, true, true, true);
     WriteJump(target, replacement);
     std::memset(target + 14, 0x90, length - 14);
-    VirtualProtect(target, length, old, &old);
-    FlushInstructionCache(GetCurrentProcess(), target, length);
+    platform::ProtectPages(reinterpret_cast<void*>(page_start), page_end - page_start, true, false, true);
+    platform::FlushICache(target, length);
     return trampoline;
 }
 
 // Remendo de bytes no codigo (o Anomaly faz alguns com o jogo ja rodando).
 void Patch(u64 offset, const char* bytes, size_t count) {
     u8* at = g_base + offset;
-    DWORD old = 0;
-    VirtualProtect(at, count, PAGE_EXECUTE_READWRITE, &old);
+    const u64 page_start = AlignDown(reinterpret_cast<u64>(at), 0x1000);
+    const u64 page_end = AlignUp(reinterpret_cast<u64>(at) + count, 0x1000);
+    platform::ProtectPages(reinterpret_cast<void*>(page_start), page_end - page_start, true, true, true);
     std::memcpy(at, bytes, count);
-    VirtualProtect(at, count, old, &old);
-    FlushInstructionCache(GetCurrentProcess(), at, count);
+    platform::ProtectPages(reinterpret_cast<void*>(page_start), page_end - page_start, true, false, true);
+    platform::FlushICache(at, count);
 }
 
 #define PATCH(offset, literal) Patch(offset, literal, sizeof(literal) - 1)
@@ -296,7 +302,7 @@ bool Install(u8* base) {
     // o Anomaly so vale para o eboot 1.24 (marca "_PATCH11C" no fim deste texto)
     const char* marker = reinterpret_cast<const char*>(base + 0x2421EBD);
     const size_t len = strnlen(marker, 256);
-    if (len < 9 || _strnicmp(marker + len - 9, "_PATCH11C", 9) != 0) {
+    if (len < 9 || platform::StrNCaseCmp(marker + len - 9, "_PATCH11C", 9) != 0) {
         std::printf("[ANOMALY] eboot is not version 1.24: Anomaly mods disabled\n");
         return false;
     }

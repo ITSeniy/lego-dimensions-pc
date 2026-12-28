@@ -14,8 +14,16 @@
 #include <set>
 #include <system_error>
 
+#ifdef _WIN32
 #include <windows.h>
+#else
+#include <cerrno>
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
 
+#include "common/platform.h"
 #include "hle/overrides/hle_override.h"
 
 namespace hle::fs {
@@ -53,41 +61,83 @@ std::string LowerKey(const std::filesystem::path& rel) {
     return key;
 }
 
+#ifndef _WIN32
+// Case-insensitive lookup on Linux filesystems: resolves `base / rel` matching existing
+// components regardless of letter case; preserves trailing non-existent segments for creates.
+std::filesystem::path ResolveCaseInsensitive(const std::filesystem::path& base,
+                                             const std::filesystem::path& rel) {
+    std::error_code ec;
+    const std::filesystem::path exact = (base / rel).lexically_normal();
+    if (std::filesystem::exists(exact, ec)) {
+        return exact;
+    }
+    std::filesystem::path cur = base;
+    bool broken = false;
+    for (const auto& part : rel) {
+        if (part.empty() || part == ".") continue;
+        if (broken) {
+            cur /= part;
+            continue;
+        }
+        const std::filesystem::path direct = cur / part;
+        if (std::filesystem::exists(direct, ec)) {
+            cur = direct;
+            continue;
+        }
+        const std::string want = PathText(part);
+        bool matched = false;
+        if (std::filesystem::is_directory(cur, ec)) {
+            for (const auto& entry : std::filesystem::directory_iterator(cur, ec)) {
+                const std::string have = PathText(entry.path().filename());
+                if (platform::StrCaseCmp(have.c_str(), want.c_str()) == 0) {
+                    cur = entry.path();
+                    matched = true;
+                    break;
+                }
+            }
+        }
+        if (!matched) {
+            cur /= part;
+            broken = true;
+        }
+    }
+    return cur.lexically_normal();
+}
+#endif
+
 // Arquivo do /app0 sem os pacotes renomeados: mods de arquivos soltos, depois a atualizacao, depois o jogo.
 std::filesystem::path FindApp0File(const std::filesystem::path& rel) {
     std::error_code ec;
+    auto probe = [&](const std::filesystem::path& root, const std::filesystem::path& sub) -> std::filesystem::path {
+#ifdef _WIN32
+        const auto p = (root / sub).lexically_normal();
+#else
+        const auto p = ResolveCaseInsensitive(root, sub);
+#endif
+        return std::filesystem::exists(p, ec) ? p : std::filesystem::path{};
+    };
     if (!g_locale_overlay.empty()) {
-        if (const auto p = (g_locale_overlay / rel).lexically_normal(); std::filesystem::exists(p, ec)) {
-            return p;
-        }
-        if (const auto p_flat = (g_locale_overlay / rel.filename()).lexically_normal(); std::filesystem::exists(p_flat, ec)) {
-            return p_flat;
-        }
+        if (const auto p = probe(g_locale_overlay, rel); !p.empty()) return p;
+        if (const auto p_flat = probe(g_locale_overlay, rel.filename()); !p_flat.empty()) return p_flat;
     }
     for (const auto& dir : g_overlays) {
-        if (const auto p = (dir / rel).lexically_normal(); std::filesystem::exists(p, ec)) {
-            return p;
-        }
+        if (const auto p = probe(dir, rel); !p.empty()) return p;
     }
     if (!lang::Pt()) {
         const std::string lower = LowerKey(rel);
         if (lower == "data/chunk1/patch.dat") {
-            const auto bak = g_app0 / "data" / "chunk1" / "backup" / "PATCH.DAT";
-            if (std::filesystem::exists(bak, ec)) return bak;
+            if (const auto bak = probe(g_app0, std::filesystem::path("data") / "chunk1" / "backup" / "PATCH.DAT"); !bak.empty()) return bak;
         } else if (lower == "data/chunk1/patch.hdr") {
-            const auto bak = g_app0 / "data" / "chunk1" / "backup" / "PATCH.HDR";
-            if (std::filesystem::exists(bak, ec)) return bak;
+            if (const auto bak = probe(g_app0, std::filesystem::path("data") / "chunk1" / "backup" / "PATCH.HDR"); !bak.empty()) return bak;
         }
     }
     if (!g_app0_patch.empty()) {
-        if (const auto p = (g_app0_patch / rel).lexically_normal(); std::filesystem::exists(p, ec)) {
-            return p;
-        }
+        if (const auto p = probe(g_app0_patch, rel); !p.empty()) return p;
     }
-    const auto p = (g_app0 / rel).lexically_normal();
-    return std::filesystem::exists(p, ec) ? p : std::filesystem::path{};
+    return probe(g_app0, rel);
 }
 
+#ifdef _WIN32
 s64 FileTimeToUnix(const FILETIME& ft) {
     const u64 ticks = (static_cast<u64>(ft.dwHighDateTime) << 32) | ft.dwLowDateTime;
     return static_cast<s64>(ticks / 10000000ULL) - 11644473600LL;
@@ -108,6 +158,21 @@ int LastErrorToOrbis() {
         return kEIO;
     }
 }
+#else
+inline int HandleToFd(void* h) { return static_cast<int>(reinterpret_cast<intptr_t>(h) - 1); }
+inline void* FdToHandle(int fd) { return reinterpret_cast<void*>(static_cast<intptr_t>(fd) + 1); }
+
+int ErrnoToOrbis(int e) {
+    switch (e) {
+    case ENOENT: return kENOENT;
+    case EEXIST: return kEEXIST;
+    case EISDIR: return kEISDIR;
+    case ENOTDIR: return kENOTDIR;
+    case EROFS: return kEROFS;
+    default: return kEIO;
+    }
+}
+#endif
 
 const char* ErrorName(int error) {
     switch (error) {
@@ -136,10 +201,15 @@ File::File(void* handle, std::string guest_path, bool writable)
     : handle_(handle), guest_path_(std::move(guest_path)), writable_(writable) {}
 
 File::~File() {
+#ifdef _WIN32
     CloseHandle(handle_);
     if (tail_) {
         CloseHandle(tail_);
     }
+#else
+    if (handle_) close(HandleToFd(handle_));
+    if (tail_) close(HandleToFd(tail_));
+#endif
 }
 
 void File::SetTail(void* tail, u64 base, std::string pack) {
@@ -153,6 +223,7 @@ s64 File::PreadHost(void* handle, void* buffer, u64 size, s64 offset) {
     u8* out = static_cast<u8*>(buffer);
     u64 total = 0;
     while (total < size) {
+#ifdef _WIN32
         OVERLAPPED ov{};
         const u64 at = static_cast<u64>(offset) + total;
         ov.Offset = static_cast<DWORD>(at);
@@ -169,12 +240,23 @@ s64 File::PreadHost(void* handle, void* buffer, u64 size, s64 offset) {
             break;
         }
         total += got;
+#else
+        const size_t chunk = static_cast<size_t>(std::min<u64>(size - total, 0x40000000));
+        const ssize_t got = pread(HandleToFd(handle), out + total, chunk, static_cast<off_t>(offset + total));
+        if (got < 0) {
+            if (errno == EINTR) continue;
+            return total ? static_cast<s64>(total) : -1;
+        }
+        if (got == 0) break;
+        total += static_cast<u64>(got);
+#endif
     }
     const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
     if (ms >= 2.0 || (ms >= 0.5 && (guest_path_.find(".DAT") != std::string::npos || guest_path_.find(".dat") != std::string::npos ||
                                     guest_path_.find(".HDR") != std::string::npos || guest_path_.find(".hdr") != std::string::npos))) {
-        std::printf("[DIAG-IO] thread=%lu file=%s off=%lld sz=%llu took=%.2f ms\n",
-                    GetCurrentThreadId(), guest_path_.c_str(), static_cast<long long>(offset), static_cast<unsigned long long>(total), ms);
+        std::printf("[DIAG-IO] thread=%llu file=%s off=%lld sz=%llu took=%.2f ms\n",
+                    static_cast<unsigned long long>(platform::CurrentTid()), guest_path_.c_str(),
+                    static_cast<long long>(offset), static_cast<unsigned long long>(total), ms);
     }
     return static_cast<s64>(total);
 }
@@ -214,6 +296,7 @@ s64 File::Pwrite(const void* buffer, u64 size, s64 offset) {
     const u8* in = static_cast<const u8*>(buffer);
     u64 total = 0;
     while (total < size) {
+#ifdef _WIN32
         OVERLAPPED ov{};
         const u64 at = static_cast<u64>(offset) + total;
         ov.Offset = static_cast<DWORD>(at);
@@ -224,6 +307,16 @@ s64 File::Pwrite(const void* buffer, u64 size, s64 offset) {
             return total ? static_cast<s64>(total) : -1;
         }
         total += put;
+#else
+        const size_t chunk = static_cast<size_t>(std::min<u64>(size - total, 0x40000000));
+        const ssize_t put = pwrite(HandleToFd(handle_), in + total, chunk, static_cast<off_t>(offset + total));
+        if (put < 0) {
+            if (errno == EINTR) continue;
+            return total ? static_cast<s64>(total) : -1;
+        }
+        if (put == 0) break;
+        total += static_cast<u64>(put);
+#endif
     }
     return static_cast<s64>(total);
 }
@@ -264,16 +357,29 @@ s64 File::Seek(s64 offset, int whence) {
 }
 
 s64 File::Size() {
+#ifdef _WIN32
     LARGE_INTEGER size;
     if (tail_) { // Fase 64: o .DAT ate o comeco da cauda + a cauda
         return GetFileSizeEx(tail_, &size) ? static_cast<s64>(tail_base_) + size.QuadPart : -1;
     }
     return GetFileSizeEx(handle_, &size) ? size.QuadPart : -1;
+#else
+    struct stat st{};
+    if (tail_) {
+        return fstat(HandleToFd(tail_), &st) == 0 ? static_cast<s64>(tail_base_) + st.st_size : -1;
+    }
+    return fstat(HandleToFd(handle_), &st) == 0 ? st.st_size : -1;
+#endif
 }
 
 s64 File::ModifiedTime() {
+#ifdef _WIN32
     FILETIME write;
     return GetFileTime(handle_, nullptr, nullptr, &write) ? FileTimeToUnix(write) : 0;
+#else
+    struct stat st{};
+    return fstat(HandleToFd(handle_), &st) == 0 ? static_cast<s64>(st.st_mtime) : 0;
+#endif
 }
 
 // ----------------------------- resolvedor -----------------------------------
@@ -405,6 +511,18 @@ Resolved Resolve(const char* guest_path) {
         // /data: leitura de arquivo que ainda nao foi gravado cai nos dados do dump (/app0/data)
         if (m.prefix == "/data") {
             std::error_code ec;
+#ifndef _WIN32
+            const std::filesystem::path ci_full = ResolveCaseInsensitive(m.host, rel);
+            if (!std::filesystem::exists(ci_full, ec)) {
+                const std::filesystem::path original = ResolveCaseInsensitive(g_app0 / "data", rel);
+                if (std::filesystem::exists(original, ec)) {
+                    r.host = original;
+                    r.mounted = true;
+                    r.read_only = true;
+                    return r;
+                }
+            }
+#else
             if (!std::filesystem::exists(full, ec)) {
                 const std::filesystem::path original = (g_app0 / "data" / rel).lexically_normal();
                 if (std::filesystem::exists(original, ec)) {
@@ -414,8 +532,13 @@ Resolved Resolve(const char* guest_path) {
                     return r;
                 }
             }
+#endif
         }
+#ifdef _WIN32
         r.host = full;
+#else
+        r.host = ResolveCaseInsensitive(m.host, rel);
+#endif
         r.mounted = true;
         r.read_only = m.read_only;
         if (m.prefix == "/app0" && !g_anomaly_files.empty()) {
@@ -430,10 +553,8 @@ Resolved Resolve(const char* guest_path) {
         }
         if (m.prefix == "/app0") {
             // Fase 64 (mods de arquivos soltos), Fase 58 (atualizacao separada), overlay de idioma e backup PATCH:
-            if (!g_overlays.empty() || !g_app0_patch.empty() || !g_locale_overlay.empty() || !lang::Pt()) {
-                if (const auto found = FindApp0File(rel); !found.empty()) {
-                    r.host = found;
-                }
+            if (const auto found = FindApp0File(rel); !found.empty()) {
+                r.host = found;
             }
         }
         if (m.read_only && !g_redirect_hdr.empty()) {
@@ -447,7 +568,7 @@ Resolved Resolve(const char* guest_path) {
 std::shared_ptr<File> Open(const char* api, const char* guest_path, OpenMode mode, int* error) {
     const Resolved r = Resolve(guest_path);
     int err = 0;
-    HANDLE h = INVALID_HANDLE_VALUE;
+    void* h = nullptr;
     const bool wants_write = mode.write || mode.create || mode.truncate || mode.append;
     if (!r.mounted) {
         err = kENOENT;
@@ -458,29 +579,50 @@ std::shared_ptr<File> Open(const char* api, const char* guest_path, OpenMode mod
         if (std::filesystem::is_directory(r.host, ec)) {
             err = kEISDIR;
         } else {
+#ifdef _WIN32
             const DWORD access = GENERIC_READ | (wants_write ? GENERIC_WRITE : 0);
             const DWORD disposition = mode.create ? (mode.truncate ? CREATE_ALWAYS : OPEN_ALWAYS)
                                                   : (mode.truncate ? TRUNCATE_EXISTING : OPEN_EXISTING);
-            h = CreateFileW(r.host.c_str(), access, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, disposition,
-                            FILE_ATTRIBUTE_NORMAL | FILE_FLAG_RANDOM_ACCESS, nullptr);
-            if (h == INVALID_HANDLE_VALUE) {
+            HANDLE wh = CreateFileW(r.host.c_str(), access, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, disposition,
+                                    FILE_ATTRIBUTE_NORMAL | FILE_FLAG_RANDOM_ACCESS, nullptr);
+            if (wh == INVALID_HANDLE_VALUE) {
                 err = LastErrorToOrbis();
+            } else {
+                h = wh;
             }
+#else
+            int flags = wants_write ? O_RDWR : O_RDONLY;
+            if (mode.create) flags |= O_CREAT;
+            if (mode.truncate) flags |= O_TRUNC;
+            const int fd = open(r.host.c_str(), flags | O_CLOEXEC, 0666);
+            if (fd < 0) {
+                err = ErrnoToOrbis(errno);
+            } else {
+                h = FdToHandle(fd);
+            }
+#endif
         }
     }
     std::shared_ptr<File> file;
     char extra[64] = "";
     if (!err) {
         const std::string ext = PathText(r.host.extension());
-        if (_stricmp(ext.c_str(), ".dat") == 0) {
+        if (platform::StrCaseCmp(ext.c_str(), ".dat") == 0) {
             g_dat_opened.fetch_add(1);
         }
         file = std::make_shared<File>(h, guest_path, wants_write);
         if (!r.tail.empty()) {
+#ifdef _WIN32
             HANDLE tail = CreateFileW(r.tail.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_FLAG_RANDOM_ACCESS, nullptr);
             if (tail != INVALID_HANDLE_VALUE) {
                 file->SetTail(tail, r.tail_base, r.pack);
             }
+#else
+            const int tail_fd = open(r.tail.c_str(), O_RDONLY | O_CLOEXEC);
+            if (tail_fd >= 0) {
+                file->SetTail(FdToHandle(tail_fd), r.tail_base, r.pack);
+            }
+#endif
         }
         if (mode.append) {
             file->Seek(0, 2);
@@ -490,12 +632,12 @@ std::shared_ptr<File> Open(const char* api, const char* guest_path, OpenMode mod
     }
     LogAccess(api, guest_path, r, err, extra);
     if (file && !wants_write && std::string_view(guest_path).starts_with("/savedata")) {
-        const auto name = r.host.filename();
+        const std::string name = PathText(r.host.filename());
         const auto slot = r.host.parent_path();
         std::error_code ec;
         // GAME01 normalmente é só a prévia do slot. O jogo abre V2GAME01 ao carregar seu progresso.
-        if (_wcsicmp(name.c_str(), L"V2GAME01") == 0 ||
-            (_wcsicmp(name.c_str(), L"GAME01") == 0 && !std::filesystem::exists(slot / "V2GAME01", ec) && !ec)) {
+        if (platform::StrCaseCmp(name.c_str(), "V2GAME01") == 0 ||
+            (platform::StrCaseCmp(name.c_str(), "GAME01") == 0 && !std::filesystem::exists(slot / "V2GAME01", ec) && !ec)) {
             trophy::TrophyManager::Instance().CheckRetroactiveSave(r.host);
         }
     }
@@ -508,6 +650,7 @@ std::shared_ptr<File> Open(const char* api, const char* guest_path, OpenMode mod
 int Stat(const char* api, const char* guest_path, StatInfo* out) {
     const Resolved r = Resolve(guest_path);
     int err = kENOENT;
+#ifdef _WIN32
     WIN32_FILE_ATTRIBUTE_DATA data;
     if (r.mounted && GetFileAttributesExW(r.host.c_str(), GetFileExInfoStandard, &data)) {
         err = 0;
@@ -521,6 +664,21 @@ int Stat(const char* api, const char* guest_path, StatInfo* out) {
             out->mtime = FileTimeToUnix(data.ftLastWriteTime);
         }
     }
+#else
+    struct stat st{};
+    if (r.mounted && stat(r.host.c_str(), &st) == 0) {
+        err = 0;
+        if (out) {
+            out->is_directory = S_ISDIR(st.st_mode);
+            out->size = static_cast<s64>(st.st_size);
+            if (!r.tail.empty()) {
+                std::error_code ec;
+                out->size = static_cast<s64>(r.tail_base + std::filesystem::file_size(r.tail, ec));
+            }
+            out->mtime = static_cast<s64>(st.st_mtime);
+        }
+    }
+#endif
     LogAccess(api, guest_path, r, err);
     return err;
 }
@@ -602,8 +760,16 @@ int Remove(const char* api, const char* guest_path, bool directory) {
         err = kENOENT;
     } else if (r.read_only) {
         err = kEROFS;
-    } else if (directory ? !RemoveDirectoryW(r.host.c_str()) : !DeleteFileW(r.host.c_str())) {
-        err = LastErrorToOrbis();
+    } else {
+#ifdef _WIN32
+        if (directory ? !RemoveDirectoryW(r.host.c_str()) : !DeleteFileW(r.host.c_str())) {
+            err = LastErrorToOrbis();
+        }
+#else
+        if ((directory ? rmdir(r.host.c_str()) : unlink(r.host.c_str())) != 0) {
+            err = ErrnoToOrbis(errno);
+        }
+#endif
     }
     LogAccess(api, guest_path, r, err);
     return err;
@@ -617,8 +783,16 @@ int Rename(const char* api, const char* from, const char* to) {
         err = kENOENT;
     } else if (a.read_only || b.read_only) {
         err = kEROFS;
-    } else if (!MoveFileExW(a.host.c_str(), b.host.c_str(), MOVEFILE_REPLACE_EXISTING)) {
-        err = LastErrorToOrbis();
+    } else {
+#ifdef _WIN32
+        if (!MoveFileExW(a.host.c_str(), b.host.c_str(), MOVEFILE_REPLACE_EXISTING)) {
+            err = LastErrorToOrbis();
+        }
+#else
+        if (rename(a.host.c_str(), b.host.c_str()) != 0) {
+            err = ErrnoToOrbis(errno);
+        }
+#endif
     }
     LogAccess(api, from, a, err);
     log::Fs("%s    to \"%s\"", api, to ? to : "(null)");
@@ -632,8 +806,16 @@ int MakeDirectory(const char* api, const char* guest_path) {
         err = kENOENT;
     } else if (r.read_only) {
         err = kEROFS;
-    } else if (!CreateDirectoryW(r.host.c_str(), nullptr)) {
-        err = LastErrorToOrbis();
+    } else {
+#ifdef _WIN32
+        if (!CreateDirectoryW(r.host.c_str(), nullptr)) {
+            err = LastErrorToOrbis();
+        }
+#else
+        if (mkdir(r.host.c_str(), 0755) != 0) {
+            err = ErrnoToOrbis(errno);
+        }
+#endif
     }
     LogAccess(api, guest_path, r, err);
     return err;

@@ -3,7 +3,11 @@
 #include <atomic>
 #include <cstring>
 #include <immintrin.h>
+#ifdef _WIN32
 #include <intrin.h>
+#else
+#include <cpuid.h>
+#endif
 
 #if defined(__clang__) || defined(__GNUC__)
 #define LD_AVX512 __attribute__((target("avx512f,avx512bw,avx512dq,avx512vl")))
@@ -22,6 +26,7 @@ u64 EnabledRegisterState() {
 }
 
 bool DetectAvx512() {
+#ifdef _WIN32
     int r[4];
     __cpuid(r, 0);
     if (r[0] < 7) return false;
@@ -31,6 +36,16 @@ bool DetectAvx512() {
     __cpuidex(r, 7, 0);
     const u32 need = (1u << 16) | (1u << 17) | (1u << 30) | (1u << 31); // F, DQ, BW, VL
     return (static_cast<u32>(r[1]) & need) == need;
+#else
+    unsigned int eax = 0, ebx = 0, ecx = 0, edx = 0;
+    if (!__get_cpuid(0, &eax, &ebx, &ecx, &edx) || eax < 7) return false;
+    if (!__get_cpuid(1, &eax, &ebx, &ecx, &edx)) return false;
+    if (!(ecx & (1u << 27))) return false; // OSXSAVE
+    if ((EnabledRegisterState() & 0xE6) != 0xE6) return false;
+    if (!__get_cpuid_count(7, 0, &eax, &ebx, &ecx, &edx)) return false;
+    const u32 need = (1u << 16) | (1u << 17) | (1u << 30) | (1u << 31); // F, DQ, BW, VL
+    return (ebx & need) == need;
+#endif
 }
 
 const bool g_supported = DetectAvx512();

@@ -7,7 +7,11 @@
 #include <cstring>
 #include <random>
 #include <vector>
+#ifdef _WIN32
 #include <windows.h>
+#else
+#include <sys/mman.h>
+#endif
 
 namespace {
 int g_failures = 0;
@@ -20,11 +24,22 @@ struct Guarded {
     u8* base;
     size_t pages;
     explicit Guarded(size_t bytes) : pages((bytes + 4095) / 4096 * 4096) {
+#ifdef _WIN32
         base = static_cast<u8*>(VirtualAlloc(nullptr, pages + 4096, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
         DWORD old;
         VirtualProtect(base + pages, 4096, PAGE_NOACCESS, &old);
+#else
+        base = static_cast<u8*>(mmap(nullptr, pages + 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+        mprotect(base + pages, 4096, PROT_NONE);
+#endif
     }
-    ~Guarded() { VirtualFree(base, 0, MEM_RELEASE); }
+    ~Guarded() {
+#ifdef _WIN32
+        VirtualFree(base, 0, MEM_RELEASE);
+#else
+        munmap(base, pages + 4096);
+#endif
+    }
     u8* End(size_t bytes) { return base + pages - bytes; }
 };
 

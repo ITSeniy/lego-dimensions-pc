@@ -33,4 +33,15 @@ const char* Name(int slot = 0);             // nome do controle da vaga ("" se n
 // Fase 62: icones que combinam com o controle da vaga: "ps4", "ps3", "360", "xboxone", "wiiu" ("" se nenhum)
 const char* IconPlatform(int slot = 0);
 
+#ifndef _WIN32
+// Linux: the SDL3 video/window thread owns SDL_PollEvent (Wayland/X11 requirement).
+// It forwards gamepad events and keyboard state here so hle_pad can read them safely from any thread.
+void SetExternalEventPump(bool external);
+void ProcessSdlEvent(const void* sdl_event);
+void PollAll();
+void SetKeyDown(int scancode, bool down);
+void ClearKeys();
+bool IsKeyDown(int scancode);
+#endif
+
 } // namespace hle::padsdl

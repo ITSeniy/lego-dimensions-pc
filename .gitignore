@@ -1,8 +1,10 @@
 # saidas de compilacao
 /build/
+/build-linux/
 /build_dist/
 /dist/
 tools/**/build/
+tools/**/build-linux/
 __pycache__/
 
 # conteudo do jogo e dados de cada usuario (nunca vao para o repositorio)

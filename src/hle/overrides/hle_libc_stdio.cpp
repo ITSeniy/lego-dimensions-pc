@@ -207,7 +207,11 @@ HLE_IMPL(void*, fopen, const char* path, const char* mode) {
         status = "NO MOUNT";
     } else if (resolved.read_only && writes) {
         status = "READ ONLY (/app0)";
-    } else if ((fp = _wfopen(resolved.host.c_str(), std::wstring(bin_mode.begin(), bin_mode.end()).c_str())) != nullptr) { // Fase 60: caminho largo
+#ifdef _WIN32
+    } else if ((fp = _wfopen(resolved.host.c_str(), std::wstring(bin_mode.begin(), bin_mode.end()).c_str())) != nullptr) {
+#else
+    } else if ((fp = std::fopen(resolved.host.c_str(), bin_mode.c_str())) != nullptr) {
+#endif
         status = "OK";
     }
     HostFile* file = nullptr;
@@ -246,14 +250,22 @@ HLE_OVERRIDE(fread);
 HLE_IMPL(int, fseek, void* stream, s64 offset, int whence) {
     HLE_QUIET("%p, %" PRId64 ", %d", stream, offset, whence);
     HostFile* f = AsHostFile(stream);
+#ifdef _WIN32
     return f ? _fseeki64(f->fp, offset, whence) : -1;
+#else
+    return f ? fseeko(f->fp, static_cast<off_t>(offset), whence) : -1;
+#endif
 }
 HLE_OVERRIDE(fseek);
 
 HLE_IMPL(s64, ftell, void* stream) {
     HLE_QUIET("%p", stream);
     HostFile* f = AsHostFile(stream);
+#ifdef _WIN32
     return f ? _ftelli64(f->fp) : -1;
+#else
+    return f ? static_cast<s64>(ftello(f->fp)) : -1;
+#endif
 }
 HLE_OVERRIDE(ftell);
 
@@ -286,7 +298,11 @@ HLE_IMPL(int, fileno, void* stream) {
         return std_stream;
     }
     HostFile* f = AsHostFile(stream);
+#ifdef _WIN32
     return f ? _fileno(f->fp) + 100 : -1; // fora da faixa dos descritores do kernel HLE
+#else
+    return f ? ::fileno(f->fp) + 100 : -1;
+#endif
 }
 HLE_OVERRIDE(fileno);
 

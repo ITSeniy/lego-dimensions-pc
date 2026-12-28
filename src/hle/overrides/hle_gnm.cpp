@@ -37,11 +37,32 @@
 #include <unordered_set>
 #include <vector>
 
+#ifdef _WIN32
 #include <windows.h>
 #include <intrin.h>
 #include <psapi.h>
+#else
+#include <fcntl.h>
+#include <signal.h>
+#include <sys/wait.h>
+#include <unistd.h>
+#endif
 
+#include "common/platform.h"
+#include "common/xpress_huff.h"
 #include "hle/hle_perf.h"
+
+namespace {
+inline std::FILE* GnmOpenFile(const std::filesystem::path& p, const char* mode) {
+#ifdef _WIN32
+    wchar_t wmode[8] = {};
+    for (int i = 0; mode[i] && i < 7; ++i) wmode[i] = static_cast<wchar_t>(mode[i]);
+    return _wfopen(p.c_str(), wmode);
+#else
+    return std::fopen(p.c_str(), mode);
+#endif
+}
+} // namespace
 #include "common/simd.h"
 #include "common/shader_metadata.h"
 #include "hle/overrides/hle_equeue.h"
@@ -141,11 +162,11 @@ void FileWriterLoop() {
                 if (job.skip_if_exists && std::filesystem::exists(job.path, ec)) {
                     continue;
                 }
-                open = _wfopen(job.path.c_str(), job.append ? L"ab" : L"wb");
+                open = GnmOpenFile(job.path, job.append ? "ab" : "wb");
                 open_path = job.path;
                 if (!open) {
                     std::filesystem::create_directories(job.path.parent_path(), ec);
-                    open = _wfopen(job.path.c_str(), job.append ? L"ab" : L"wb");
+                    open = GnmOpenFile(job.path, job.append ? "ab" : "wb");
                 }
             }
             if (open) {
@@ -254,6 +275,7 @@ bool Readable(u64 address, u64 size) {
         }
         return address + size <= end;
     }
+#ifdef _WIN32
     MEMORY_BASIC_INFORMATION mbi;
     if (!VirtualQuery(reinterpret_cast<void*>(address), &mbi, sizeof(mbi))) {
         return false;
@@ -265,6 +287,9 @@ bool Readable(u64 address, u64 size) {
         t_region_cache.push_back({begin, end, readable, readable && (mbi.Protect & write_bits) != 0});
     }
     return readable && address + size <= end;
+#else
+    return platform::IsMemoryReadable(address, size);
+#endif
 }
 
 // Os enderecos vem de dentro de um command buffer do jogo: confere antes de escrever.
@@ -287,6 +312,7 @@ bool Writable(u64 address, u64 size) {
         }
         return address + size <= end;
     }
+#ifdef _WIN32
     MEMORY_BASIC_INFORMATION mbi;
     if (!VirtualQuery(reinterpret_cast<void*>(address), &mbi, sizeof(mbi))) {
         return false;
@@ -299,6 +325,9 @@ bool Writable(u64 address, u64 size) {
         t_region_cache.push_back({begin, end, readable, writable});
     }
     return writable && address + size <= end;
+#else
+    return platform::IsMemoryReadable(address, size);
+#endif
 }
 
 u32 g_logged_refusals = 0;
@@ -857,7 +886,7 @@ void DumpGeometry(DumpState& st, u32 count, u64 index_address) {
     if (index_bytes && max_index <= 65535) {
         std::snprintf(name, sizeof(name), "geo_%03llu_draw%03u_idx%u.bin", static_cast<unsigned long long>(st.frame_draws),
                       st.draw_index, st.index_size);
-        if (std::FILE* f = _wfopen((st.directory / name).c_str(), L"wb")) {
+        if (std::FILE* f = GnmOpenFile(st.directory / name, "wb")) {
             std::fwrite(reinterpret_cast<const void*>(index_address), 1, index_bytes, f);
             std::fclose(f);
         }
@@ -889,7 +918,7 @@ void DumpGeometry(DumpState& st, u32 count, u64 index_address) {
         const u64 bytes = static_cast<u64>(base.stride) * (max_index + 1);
         std::snprintf(name, sizeof(name), "geo_%03llu_draw%03u_vb%u_stride%u.bin", static_cast<unsigned long long>(st.frame_draws),
                       st.draw_index, stream++, base.stride);
-        if (std::FILE* f = _wfopen((st.directory / name).c_str(), L"wb")) {
+        if (std::FILE* f = GnmOpenFile(st.directory / name, "wb")) {
             std::fwrite(reinterpret_cast<const void*>(base.address), 1, bytes, f);
             std::fclose(f);
         }
@@ -944,7 +973,7 @@ void DumpGeometry(DumpState& st, u32 count, u64 index_address) {
                 if (!match() && stream < 16 && row.v.count >= max_index + 1 && Readable(row.v.address, bytes)) {
                     std::snprintf(name, sizeof(name), "geo_%03llu_draw%03u_vb%u_stride%u.bin",
                                   static_cast<unsigned long long>(st.frame_draws), st.draw_index, stream++, row.v.stride);
-                    if (std::FILE* f = _wfopen((st.directory / name).c_str(), L"wb")) {
+                    if (std::FILE* f = GnmOpenFile(st.directory / name, "wb")) {
                         std::fwrite(reinterpret_cast<const void*>(row.v.address), 1, bytes, f);
                         std::fclose(f);
                         written_buffers.push_back({row.v.address, row.v.stride, name});
@@ -1023,7 +1052,7 @@ void DumpGeometry(DumpState& st, u32 count, u64 index_address) {
             }
             std::snprintf(name, sizeof(name), "geo_%03llu_draw%03u_%s%u.bin", static_cast<unsigned long long>(st.frame_draws),
                           st.draw_index, stage == 0 ? "vcb" : "pcb", buffer_index++);
-            if (std::FILE* f = _wfopen((st.directory / name).c_str(), L"wb")) {
+            if (std::FILE* f = GnmOpenFile(st.directory / name, "wb")) {
                 std::fwrite(reinterpret_cast<const void*>(source.v.address), 1, elements * 16ull, f);
                 std::fclose(f);
             }
@@ -1198,7 +1227,7 @@ void DumpFrame(u64 draws) {
     DumpState st;
     st.directory = g_dump_dir;
     st.frame_draws = draws;
-    st.file = _wfopen(path.c_str(), L"w");
+    st.file = GnmOpenFile(path, "w");
     if (!st.file) {
         log::Tagged("FRAME DUMP", "could not open %s", path.string().c_str());
         return;
@@ -1223,7 +1252,7 @@ void DumpFrame(u64 draws) {
         if (g_dump_raw_textures && raw_written < 600 && bytes && bytes <= (32u << 20) && Readable(t.address, bytes)) {
             std::snprintf(raw_name, sizeof(raw_name), "tex_%llx_%ux%u_p%u_%s_t%u.bin", static_cast<unsigned long long>(t.address),
                           t.width, t.height, t.pitch, FormatName(t.format), t.tiling);
-            if (std::FILE* raw = _wfopen((g_dump_dir / raw_name).c_str(), L"wb")) {
+            if (std::FILE* raw = GnmOpenFile(g_dump_dir / raw_name, "wb")) {
                 std::fwrite(reinterpret_cast<const void*>(t.address), 1, bytes, raw);
                 std::fclose(raw);
                 ++raw_written;
@@ -1315,7 +1344,7 @@ void CutsceneWatchdogThread() {
     s64 next_report_ms = 0;
     u32 reports = 0, reports_this_period = 0;
     for (;;) {
-        Sleep(1000);
+        platform::SleepMs(1000);
         // Perfil de CPU pedido por uma janela lenta ou por --profile-at.
         bool profile = g_profile_request.exchange(false);
         for (s64& at_ms : g_profile_at_ms) {
@@ -1442,43 +1471,36 @@ std::atomic<bool> g_readback_enabled{true}; // --no-readback
 std::atomic<u64> g_readbacks_delivered{0};
 std::atomic<bool> g_geometry_cache_enabled{true}; // --no-geometry-cache: toda a geometria copiada a cada draw
 
-__declspec(noinline) void RawCopy(void* dst, const void* src, size_t bytes) {
+HLE_NOINLINE void RawCopy(void* dst, const void* src, size_t bytes) {
     std::memcpy(dst, src, bytes);
 }
 
-__declspec(noinline) void RawCopy16(void* dst, const void* src) {
+HLE_NOINLINE void RawCopy16(void* dst, const void* src) {
     std::memcpy(dst, src, 16);
 }
 
-__declspec(noinline) void RawCopy32(void* dst, const void* src) {
+HLE_NOINLINE void RawCopy32(void* dst, const void* src) {
     std::memcpy(dst, src, 32);
 }
 
 bool SafeCopyInner(void* dst, u64 src, u64 bytes) {
-    __try {
-        RawCopy(dst, reinterpret_cast<const void*>(src), bytes);
-        return true;
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        return false;
-    }
+    return platform::GuardedMemcpy(dst, reinterpret_cast<const void*>(src), static_cast<size_t>(bytes));
 }
 
 bool SafeCopyInner16(void* dst, u64 src) {
-    __try {
-        RawCopy16(dst, reinterpret_cast<const void*>(src));
-        return true;
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        return false;
-    }
+#ifdef _WIN32
+    return platform::GuardedMemcpy(dst, reinterpret_cast<const void*>(src), 16);
+#else
+    return platform::GuardedCopy16(dst, reinterpret_cast<const void*>(src));
+#endif
 }
 
 bool SafeCopyInner32(void* dst, u64 src) {
-    __try {
-        RawCopy32(dst, reinterpret_cast<const void*>(src));
-        return true;
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        return false;
-    }
+#ifdef _WIN32
+    return platform::GuardedMemcpy(dst, reinterpret_cast<const void*>(src), 32);
+#else
+    return platform::GuardedCopy32(dst, reinterpret_cast<const void*>(src));
+#endif
 }
 
 // Copia memoria do jogo sem VirtualQuery; endereco invalido devolve false em vez de derrubar.
@@ -1619,27 +1641,27 @@ void DetileMicrotiles(const u8* source, u8* target, u32 ew, u32 eh, u32 tiles_pe
 
 bool DetileLevelInner(u64 source_address, u64 slice_bytes, u32 slice_count, u8* out, u32 ew, u32 eh, u32 element, bool linear,
                       u32 pitch_aligned) {
-    __try {
-        for (u32 slice = 0; slice < slice_count; ++slice) {
-            const u8* source = reinterpret_cast<const u8*>(source_address + slice_bytes * slice);
-            u8* target = out + static_cast<size_t>(ew) * eh * element * slice;
-            if (linear) {
-                for (u32 y = 0; y < eh; ++y) {
-                    std::memcpy(target + static_cast<size_t>(y) * ew * element, source + static_cast<size_t>(y) * pitch_aligned * element,
-                                static_cast<size_t>(ew) * element);
+    struct Ctx { u64 source_address, slice_bytes; u32 slice_count; u8* out; u32 ew, eh, element; bool linear; u32 pitch_aligned; };
+    Ctx ctx{source_address, slice_bytes, slice_count, out, ew, eh, element, linear, pitch_aligned};
+    return platform::GuardedCall([](void* raw) {
+        auto& c = *static_cast<Ctx*>(raw);
+        for (u32 slice = 0; slice < c.slice_count; ++slice) {
+            const u8* source = reinterpret_cast<const u8*>(c.source_address + c.slice_bytes * slice);
+            u8* target = c.out + static_cast<size_t>(c.ew) * c.eh * c.element * slice;
+            if (c.linear) {
+                for (u32 y = 0; y < c.eh; ++y) {
+                    std::memcpy(target + static_cast<size_t>(y) * c.ew * c.element, source + static_cast<size_t>(y) * c.pitch_aligned * c.element,
+                                static_cast<size_t>(c.ew) * c.element);
                 }
-            } else if (element == 16) {
-                DetileMicrotiles<16>(source, target, ew, eh, pitch_aligned / 8);
-            } else if (element == 8) {
-                DetileMicrotiles<8>(source, target, ew, eh, pitch_aligned / 8);
+            } else if (c.element == 16) {
+                DetileMicrotiles<16>(source, target, c.ew, c.eh, c.pitch_aligned / 8);
+            } else if (c.element == 8) {
+                DetileMicrotiles<8>(source, target, c.ew, c.eh, c.pitch_aligned / 8);
             } else {
-                DetileMicrotiles<4>(source, target, ew, eh, pitch_aligned / 8);
+                DetileMicrotiles<4>(source, target, c.ew, c.eh, c.pitch_aligned / 8);
             }
         }
-        return true;
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        return false;
-    }
+    }, &ctx);
 }
 
 bool DetileLevel(u64 source_address, u64 slice_bytes, u32 slice_count, u8* out, u32 ew, u32 eh, u32 element, bool linear, u32 pitch_aligned) {
@@ -1712,7 +1734,7 @@ int IconIndex(const char* name) {
 bool LoadIconSheets() {
     std::call_once(g_icons.once, [] {
         const std::filesystem::path dir = std::filesystem::path(render::GameSpirvDirectory()).parent_path() / "buttons";
-        if (std::FILE* f = _wfopen((dir / "ps4_dxt5.hash").c_str(), L"r")) {
+        if (std::FILE* f = GnmOpenFile(dir / "ps4_dxt5.hash", "r")) {
             unsigned long long hash = 0, bytes = 0;
             unsigned width = 0, height = 0;
             g_icons.ok = std::fscanf(f, "%llx %u %u %llu", &hash, &width, &height, &bytes) == 4;
@@ -1933,7 +1955,7 @@ void DbgCbRecord(u64 address, u32 bytes, const u8* data, u64 vs, u64 ps, u32 sta
 // Fase 29: amostra do conteudo de uma textura na memoria do jogo - 64 bytes a cada 1 KiB. Serve
 // para notar que a CPU do jogo reescreveu a textura depois do primeiro envio (atlas de personagens
 // montado em tempo de execucao, texturas que chegam do disco depois do primeiro draw).
-__declspec(noinline) u64 TextureSampleRaw(const u8* p, u64 bytes) {
+HLE_NOINLINE u64 TextureSampleRaw(const u8* p, u64 bytes) {
     u64 hash = 0x9E3779B97F4A7C15ull ^ bytes;
     auto mix_chunk = [&](const u8* ptr, u64 len) {
         u64 i = 0;
@@ -1964,12 +1986,11 @@ __declspec(noinline) u64 TextureSampleRaw(const u8* p, u64 bytes) {
 }
 
 bool TextureSampleInner(u64 address, u64 bytes, u64* out) {
-    __try {
-        *out = TextureSampleRaw(reinterpret_cast<const u8*>(address), bytes);
-        return true;
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        return false;
-    }
+    struct Ctx { u64 address, bytes; u64* out; } ctx{address, bytes, out};
+    return platform::GuardedCall([](void* raw) {
+        auto& c = *static_cast<Ctx*>(raw);
+        *c.out = TextureSampleRaw(reinterpret_cast<const u8*>(c.address), c.bytes);
+    }, &ctx);
 }
 
 bool TextureSample(u64 address, u64 bytes, u64* out) {
@@ -2165,7 +2186,9 @@ void RunTextureJob(TextureJob& job) {
 void TextureWorker() {
     // Fase 59: abaixo do normal - numa rajada as threads de textura nao tiram a CPU da thread de render
     // nem das threads do jogo (que tambem carregam a area nova); a de render ajuda na espera do frame.
+#ifdef _WIN32
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+#endif
     for (;;) {
         TextureJob job;
         {
@@ -2626,7 +2649,7 @@ std::map<std::tuple<u64, u64, u64>, GamePairInfo> g_game_pair_by_hash;
 std::map<std::tuple<u64, u64, u64>, GamePairInfo*> g_game_pair_by_address;
 
 bool LoadSpirv(const std::filesystem::path& path, std::vector<u32>* words) {
-    std::FILE* f = _wfopen(path.c_str(), L"rb");
+    std::FILE* f = GnmOpenFile(path, "rb");
     if (!f) {
         return false;
     }
@@ -2804,8 +2827,10 @@ struct AotStore {
     std::FILE* pak = nullptr;
     bool deflate = false;
     void* decompressor = nullptr;
+#ifdef _WIN32
     BOOL(WINAPI* decompress)(void*, const void*, SIZE_T, void*, SIZE_T, SIZE_T*) = nullptr;
     BOOL(WINAPI* create_decompressor)(DWORD, void*, void**) = nullptr; // Fase 43: um por thread
+#endif
     double load_ms = 0;
 };
 // Fase 43: cada thread le e descompacta com o proprio arquivo aberto e o proprio descompactador
@@ -2830,8 +2855,8 @@ void AotLoadIndex() {
     g_aot.loaded = true;
     const auto start = std::chrono::steady_clock::now();
     const std::filesystem::path dir = AotDirectory();
-    std::FILE* idx = _wfopen((dir / "aot_pairs.idx").c_str(), L"r");
-    g_aot.pak = _wfopen((dir / "aot_pairs.pak").c_str(), L"rb");
+    std::FILE* idx = GnmOpenFile(dir / "aot_pairs.idx", "r");
+    g_aot.pak = GnmOpenFile(dir / "aot_pairs.pak", "rb");
     if (!idx || !g_aot.pak) {
         if (idx) std::fclose(idx);
         if (g_aot.pak) std::fclose(g_aot.pak);
@@ -2850,6 +2875,7 @@ void AotLoadIndex() {
         return;
     }
     g_aot.deflate = version == 2;
+#ifdef _WIN32
     if (HMODULE cabinet = g_aot.deflate ? nullptr : LoadLibraryW(L"cabinet.dll")) {
         using Create = BOOL(WINAPI*)(DWORD, void*, void**);
         const auto create = reinterpret_cast<Create>(GetProcAddress(cabinet, "CreateDecompressor"));
@@ -2860,6 +2886,12 @@ void AotLoadIndex() {
         }
         g_aot.create_decompressor = create;
     }
+#else
+    if (!g_aot.deflate) {
+        // Pure C++ MS-XCA XPRESS Huffman decompressor (common/xpress_huff.h).
+        g_aot.decompressor = reinterpret_cast<void*>(1);
+    }
+#endif
     while (std::fgets(line, sizeof(line), idx)) {
         unsigned long long a = 0, b = 0, c = 0;
         u32 id = 0, x = 0, y = 0, z = 0;
@@ -2875,7 +2907,7 @@ void AotLoadIndex() {
     std::fclose(idx);
     g_aot.load_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
     log::Tagged("AOT", "%zu pair variants in pack (%zu blocks), index read in %.0f ms%s", g_aot.pairs.size(), g_aot.blobs.size(),
-                g_aot.load_ms, g_aot.deflate ? " | zlib" : g_aot.decompressor ? "" : " | NO decompressor (cabinet.dll): pack ignored");
+                g_aot.load_ms, g_aot.deflate ? " | zlib" : g_aot.decompressor ? " | XPRESS" : " | NO decompressor (cabinet.dll): pack ignored");
 }
 
 // Fase 48: durante a carga completa na abertura o pacote fica inteiro na memoria (lido uma vez, em
@@ -2890,10 +2922,14 @@ bool AotReadBlob(u32 id, std::vector<u8>* out) {
         return false;
     }
     if (!g_aot.deflate && !t_aot_io.decompressor) {
+#ifdef _WIN32
         constexpr DWORD kXpressHuff = 4, kRaw = 1u << 29; // COMPRESS_ALGORITHM_XPRESS_HUFF | COMPRESS_RAW
         if (!g_aot.decompressor || !g_aot.create_decompressor(kXpressHuff | kRaw, nullptr, &t_aot_io.decompressor)) {
             return false;
         }
+#else
+        t_aot_io.decompressor = reinterpret_cast<void*>(1);
+#endif
     }
     const AotBlob& blob = g_aot.blobs[id];
     const auto decode = [&](const u8* data) {
@@ -2901,8 +2937,12 @@ bool AotReadBlob(u32 id, std::vector<u8>* out) {
         if (g_aot.deflate) {
             return tinfl_decompress_mem_to_mem(out->data(), blob.size, data, blob.packed, TINFL_FLAG_PARSE_ZLIB_HEADER) == blob.size;
         }
+#ifdef _WIN32
         SIZE_T got = 0;
         return g_aot.decompress(t_aot_io.decompressor, data, blob.packed, out->data(), blob.size, &got) && got == blob.size;
+#else
+        return xpress::DecompressHuff(data, blob.packed, out->data(), blob.size);
+#endif
     };
     {
         std::shared_lock lock(g_aot_pak_memory_mutex);
@@ -2911,15 +2951,19 @@ bool AotReadBlob(u32 id, std::vector<u8>* out) {
         }
     }
     if (!t_aot_io.pak) {
-        t_aot_io.pak = _wfopen((AotDirectory() / "aot_pairs.pak").c_str(), L"rb");
+        t_aot_io.pak = GnmOpenFile(AotDirectory() / "aot_pairs.pak", "rb");
         if (!t_aot_io.pak) {
             return false;
         }
     }
     static thread_local std::vector<u8> packed;
     packed.resize(blob.packed);
-    if (_fseeki64(t_aot_io.pak, static_cast<long long>(blob.offset), SEEK_SET) ||
-        std::fread(packed.data(), 1, blob.packed, t_aot_io.pak) != blob.packed) {
+#ifdef _WIN32
+    const bool seek_fail = _fseeki64(t_aot_io.pak, static_cast<long long>(blob.offset), SEEK_SET) != 0;
+#else
+    const bool seek_fail = fseeko(t_aot_io.pak, static_cast<off_t>(blob.offset), SEEK_SET) != 0;
+#endif
+    if (seek_fail || std::fread(packed.data(), 1, blob.packed, t_aot_io.pak) != blob.packed) {
         return false;
     }
     return decode(packed.data());
@@ -3068,7 +3112,7 @@ struct CameraSource {
 const std::unordered_map<u64, CameraSource>& CameraSources() {
     static const std::unordered_map<u64, CameraSource> table = [] {
         std::unordered_map<u64, CameraSource> out;
-        FILE* f = _wfopen((AotDirectory() / "cameras.tsv").c_str(), L"r");
+        FILE* f = GnmOpenFile(AotDirectory() / "cameras.tsv", "r");
         if (!f) {
             std::printf("[CAMERA] cameras.tsv not found: ultrawide and temporal AA disabled until Preparar runs again\n");
             return out;
@@ -3665,7 +3709,9 @@ void LoadGamePair(u64 vs_hash, u64 ps_hash, u64 signature, const u32* cntl, Game
     std::FILE* f = nullptr;
     const u64 canon = info->canon_signature;
     if (!((g_aot_first.load(std::memory_order_relaxed) || t_aot_preload) && canon && AotFind(vs_hash, ps_hash, canon, &aot))) {
-        f = _wfopen((base.wstring() + L".txt").c_str(), L"r");
+        std::filesystem::path txt_path = base;
+        txt_path += ".txt";
+        f = GnmOpenFile(txt_path, "r");
         if (f) {
             // Fase 57: par antigo, traduzido sem os descritores reais ("real nao" na 1a linha). Antes ele
             // ficava de fora para sempre (o arquivo em disco tem prioridade e nao ia ao recompilador): a
@@ -3755,10 +3801,10 @@ void LoadGamePair(u64 vs_hash, u64 ps_hash, u64 signature, const u32* cntl, Game
             }
             info->flat_dwords[stage] = std::clamp<u32>(x, 16, 4096);
             if (!code.empty()) {
-                void* memory = VirtualAlloc(nullptr, code.size() + 16, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
+                void* memory = platform::AllocPages(nullptr, code.size() + 16, true);
                 if (memory) {
                     std::memcpy(memory, code.data(), code.size());
-                    FlushInstructionCache(GetCurrentProcess(), memory, code.size());
+                    platform::FlushICache(memory, code.size());
                     info->walker[stage] = memory;
                 }
             }
@@ -4082,9 +4128,15 @@ std::mutex g_live_tool_mutex; // Fase 56: thread de pares e thread de render usa
 // 200 a 400 ms de cada par novo. Aberta, um par custa ~10 ms. Ferramenta antiga (sem --serve): ela trata o
 // arquivo vazio de --pairs-only e sai sem "DONE", e o jogo volta a abrir uma por lote. Com g_live_tool_mutex.
 struct LiveServer {
+#ifdef _WIN32
     HANDLE process = nullptr;
     HANDLE input = nullptr;  // stdin dela
     HANDLE output = nullptr; // stdout dela
+#else
+    pid_t process = -1;
+    int input = -1;
+    int output = -1;
+#endif
     std::string pending;
     bool unsupported = false;
 };
@@ -4092,6 +4144,7 @@ LiveServer g_live_server;
 
 void StopLiveServer() {
     auto& s = g_live_server;
+#ifdef _WIN32
     if (s.input) {
         CloseHandle(s.input);
     }
@@ -4105,12 +4158,26 @@ void StopLiveServer() {
         CloseHandle(s.process);
     }
     s.process = s.input = s.output = nullptr;
+#else
+    if (s.input >= 0) close(s.input);
+    if (s.output >= 0) close(s.output);
+    if (s.process > 0) {
+        int st = 0;
+        if (waitpid(s.process, &st, WNOHANG) == 0) {
+            kill(s.process, SIGTERM);
+            waitpid(s.process, &st, 0);
+        }
+    }
+    s.process = -1;
+    s.input = s.output = -1;
+#endif
     s.pending.clear();
 }
 
 bool StartLiveServer(const std::filesystem::path& shader_dir, const std::filesystem::path& spv_dir,
                      const std::filesystem::path& empty_list) {
     auto& s = g_live_server;
+#ifdef _WIN32
     if (s.process) {
         if (WaitForSingleObject(s.process, 0) == WAIT_TIMEOUT) {
             return true;
@@ -4153,19 +4220,60 @@ bool StartLiveServer(const std::filesystem::path& shader_dir, const std::filesys
     CloseHandle(process.hThread);
     s.process = process.hProcess;
     return true;
+#else
+    if (s.process > 0) {
+        int st = 0;
+        if (waitpid(s.process, &st, WNOHANG) == 0) return true;
+        StopLiveServer();
+    }
+    if (s.unsupported || g_live_tool.empty() || !std::filesystem::exists(g_live_tool)) return false;
+    int in_pipe[2]{-1, -1}, out_pipe[2]{-1, -1};
+    if (pipe(in_pipe) != 0) return false;
+    if (pipe(out_pipe) != 0) { close(in_pipe[0]); close(in_pipe[1]); return false; }
+    const pid_t pid = fork();
+    if (pid < 0) {
+        close(in_pipe[0]); close(in_pipe[1]); close(out_pipe[0]); close(out_pipe[1]);
+        return false;
+    }
+    if (pid == 0) {
+        dup2(in_pipe[0], STDIN_FILENO);
+        dup2(out_pipe[1], STDOUT_FILENO);
+        dup2(out_pipe[1], STDERR_FILENO);
+        close(in_pipe[0]); close(in_pipe[1]); close(out_pipe[0]); close(out_pipe[1]);
+        if (!g_live_root.empty()) (void)chdir(g_live_root.c_str());
+        const std::string a0 = g_live_tool.string(), a1 = shader_dir.string(), a2 = spv_dir.string(), a4 = empty_list.string();
+        char* const argv[] = {const_cast<char*>(a0.c_str()), const_cast<char*>(a1.c_str()), const_cast<char*>(a2.c_str()),
+                              const_cast<char*>("--pairs-only"), const_cast<char*>(a4.c_str()), const_cast<char*>("--serve"), nullptr};
+        execv(a0.c_str(), argv);
+        _exit(127);
+    }
+    close(in_pipe[0]);
+    close(out_pipe[1]);
+    fcntl(in_pipe[1], F_SETFD, FD_CLOEXEC);
+    fcntl(out_pipe[0], F_SETFD, FD_CLOEXEC);
+    s.process = pid;
+    s.input = in_pipe[1];
+    s.output = out_pipe[0];
+    return true;
+#endif
 }
 
-// Manda um arquivo de retratos e espera o "DONE" (leitura bloqueante: volta assim que ela responde; se ela sair,
-// o pipe quebra e a leitura falha). false = sem servidor.
 bool ServeLiveRequest(const std::filesystem::path& list) {
     auto& s = g_live_server;
     const std::u8string path = list.u8string();
     const std::string line = std::string(path.begin(), path.end()) + "\n";
+#ifdef _WIN32
     DWORD written = 0;
     if (!WriteFile(s.input, line.data(), static_cast<DWORD>(line.size()), &written, nullptr) || written != line.size()) {
         StopLiveServer();
         return false;
     }
+#else
+    if (write(s.input, line.data(), line.size()) != static_cast<ssize_t>(line.size())) {
+        StopLiveServer();
+        return false;
+    }
+#endif
     for (;;) {
         const size_t done = s.pending.find("DONE");
         if (done != std::string::npos) {
@@ -4176,9 +4284,14 @@ bool ServeLiveRequest(const std::filesystem::path& list) {
             }
         }
         char chunk[4096];
+#ifdef _WIN32
         DWORD got = 0;
-        if (!ReadFile(s.output, chunk, sizeof(chunk), &got, nullptr) || !got) {
-            // saiu sem responder: ferramenta sem --serve (ou caiu)
+        const bool ok = ReadFile(s.output, chunk, sizeof(chunk), &got, nullptr) != 0 && got > 0;
+#else
+        const ssize_t got = read(s.output, chunk, sizeof(chunk));
+        const bool ok = got > 0;
+#endif
+        if (!ok) {
             const bool old_tool = s.pending.find("TOTAL") != std::string::npos;
             StopLiveServer();
             if (old_tool) {
@@ -4187,9 +4300,9 @@ bool ServeLiveRequest(const std::filesystem::path& list) {
             }
             return false;
         }
-        s.pending.append(chunk, got);
+        s.pending.append(chunk, static_cast<size_t>(got));
         if (s.pending.size() > (1u << 20)) {
-            s.pending.erase(0, s.pending.size() - 4096); // avisos de pares com falha: so interessa o fim
+            s.pending.erase(0, s.pending.size() - 4096);
         }
     }
 }
@@ -4199,7 +4312,7 @@ void RunLiveCompiler(const std::vector<LiveSnapshot>& batch) {
     const std::filesystem::path shader_dir = g_live_shader_dir;
     const std::filesystem::path spv_dir = render::GameSpirvDirectory();
     const std::filesystem::path list = spv_dir / "pair_snapshots_live.txt";
-    if (std::FILE* f = _wfopen(list.c_str(), L"w")) {
+    if (std::FILE* f = GnmOpenFile(list, "w")) {
         for (const LiveSnapshot& snapshot : batch) {
             std::fprintf(f, "pair %s\n%s", snapshot.name.c_str(), snapshot.text.c_str());
         }
@@ -4207,9 +4320,7 @@ void RunLiveCompiler(const std::vector<LiveSnapshot>& batch) {
     } else {
         return;
     }
-    // Os retratos tambem vao para o arquivo geral, para uma execucao completa da ferramenta refazer
-    // estes pares (antes so ficavam la se o jogo chegasse ao relatorio final).
-    if (std::FILE* f = _wfopen((spv_dir / "pair_snapshots.txt").c_str(), L"a")) {
+    if (std::FILE* f = GnmOpenFile(spv_dir / "pair_snapshots.txt", "a")) {
         for (const LiveSnapshot& snapshot : batch) {
             std::fprintf(f, "pair %s\n%s", snapshot.name.c_str(), snapshot.text.c_str());
         }
@@ -4218,7 +4329,7 @@ void RunLiveCompiler(const std::vector<LiveSnapshot>& batch) {
     {
         const auto start = std::chrono::steady_clock::now();
         const std::filesystem::path empty_list = spv_dir / "pair_snapshots_vazio.txt";
-        if (std::FILE* f = _wfopen(empty_list.c_str(), L"w")) {
+        if (std::FILE* f = GnmOpenFile(empty_list, "w")) {
             std::fclose(f);
         }
         if (StartLiveServer(shader_dir, spv_dir, empty_list) && ServeLiveRequest(list)) {
@@ -4229,6 +4340,7 @@ void RunLiveCompiler(const std::vector<LiveSnapshot>& batch) {
             return;
         }
     }
+#ifdef _WIN32
     std::wstring command = L"\"" + g_live_tool.wstring() + L"\" \"" + shader_dir.wstring() + L"\" \"" + spv_dir.wstring() +
                            L"\" --pairs-only \"" + list.wstring() + L"\"";
     STARTUPINFOW startup{};
@@ -4250,6 +4362,26 @@ void RunLiveCompiler(const std::vector<LiveSnapshot>& batch) {
     g_live_ms += ms;
     log::Tagged("SHADER-LIVE", "%zu new pair(s) sent to recompiler: %llu ms (exit code %lu)", batch.size(),
                 static_cast<unsigned long long>(ms), code);
+#else
+    if (g_live_tool.empty() || !std::filesystem::exists(g_live_tool)) return;
+    const auto start = std::chrono::steady_clock::now();
+    const pid_t pid = fork();
+    if (pid == 0) {
+        if (!g_live_root.empty()) (void)chdir(g_live_root.c_str());
+        const std::string a0 = g_live_tool.string(), a1 = shader_dir.string(), a2 = spv_dir.string(), a4 = list.string();
+        char* const argv[] = {const_cast<char*>(a0.c_str()), const_cast<char*>(a1.c_str()), const_cast<char*>(a2.c_str()),
+                              const_cast<char*>("--pairs-only"), const_cast<char*>(a4.c_str()), nullptr};
+        execv(a0.c_str(), argv);
+        _exit(127);
+    }
+    int st = 0;
+    if (pid > 0) waitpid(pid, &st, 0);
+    const u64 ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - start).count();
+    ++g_live_runs;
+    g_live_ms += ms;
+    log::Tagged("SHADER-LIVE", "%zu new pair(s) sent to recompiler: %llu ms (status %d)", batch.size(),
+                static_cast<unsigned long long>(ms), st);
+#endif
 }
 
 // Fase 41: duas threads (carregar um par agora inclui o driver compilar as bibliotecas de pipeline; com
@@ -4474,7 +4606,7 @@ u64 g_geom_sample_gen = 1;
 u64 g_geom_sampled_min_addr = ~0ull;
 u64 g_geom_sampled_max_addr = 0;
 
-__declspec(noinline) u64 RawSample(const u8* p, u64 bytes) {
+HLE_NOINLINE u64 RawSample(const u8* p, u64 bytes) {
     u64 hash = 0x9E3779B97F4A7C15ull ^ bytes;
     auto mix = [&](const u8* at, u64 count) {
         for (u64 i = 0; i + 8 <= count; i += 8) {
@@ -4521,12 +4653,11 @@ struct GeometrySpend {
 };
 
 bool SampleInner(u64 address, u64 bytes, u64* out) {
-    __try {
-        *out = RawSample(reinterpret_cast<const u8*>(address), bytes);
-        return true;
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        return false;
-    }
+    struct Ctx { u64 address, bytes; u64* out; } ctx{address, bytes, out};
+    return platform::GuardedCall([](void* raw) {
+        auto& c = *static_cast<Ctx*>(raw);
+        *c.out = RawSample(reinterpret_cast<const u8*>(c.address), c.bytes);
+    }, &ctx);
 }
 
 inline bool SafeSampleFast(u64 address, u64 bytes, u64* out) {
@@ -6172,7 +6303,7 @@ u64 g_dma_fill_bytes = 0, g_dma_copy_bytes = 0;
 
 // Preenche com um valor de 32 bits repetido. Antes era um memcpy de 4 bytes por vez: 2 MiB levavam
 // 0,4 ms, e o jogo manda ~190 desses por frame enquanto carrega (limpeza de buffers).
-__declspec(noinline) void DmaFill(u8* dst, u64 bytes, u32 pattern) {
+HLE_NOINLINE void DmaFill(u8* dst, u64 bytes, u32 pattern) {
     const u8 first = static_cast<u8>(pattern);
     if (pattern == first * 0x01010101u) {
         std::memset(dst, first, bytes);
@@ -6202,39 +6333,26 @@ std::atomic<bool> g_dma_parallel{false}; // --parallel-dma (as copias sao pequen
 // Fase 35: copia / preenchimento protegidos, SEM VirtualQuery. Cada DMA_DATA pagava duas consultas
 // (destino gravavel, origem legivel) de ~0,3 ms: com ~190 pacotes por frame durante a carga de
 // texturas, 60 ms de thread de render parada. Endereco invalido vira excecao tratada aqui.
-__declspec(noinline) void DmaMoveRaw(u8* dst, const u8* src, u64 bytes) {
-    std::memmove(dst, src, bytes);
-}
-__declspec(noinline) bool DmaMoveInner(u8* dst, const u8* src, u64 bytes) {
-    __try {
-        DmaMoveRaw(dst, src, bytes);
-        return true;
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        return false;
-    }
-}
 bool DmaMoveGuarded(u8* dst, const u8* src, u64 bytes) {
     if (reinterpret_cast<u64>(dst) < 0x10000 || reinterpret_cast<u64>(src) < 0x10000) {
         return false;
     }
-    const runtime::GuardedReadScope guard;
-    return DmaMoveInner(dst, src, bytes);
+    struct Ctx { u8* dst; const u8* src; u64 bytes; } ctx{dst, src, bytes};
+    return platform::GuardedCall([](void* raw) {
+        auto& c = *static_cast<Ctx*>(raw);
+        std::memmove(c.dst, c.src, static_cast<size_t>(c.bytes));
+    }, &ctx);
 }
 void DmaFill(u8* dst, u64 bytes, u32 pattern);
-__declspec(noinline) bool DmaFillInner(u8* dst, u64 bytes, u32 pattern) {
-    __try {
-        DmaFill(dst, bytes, pattern);
-        return true;
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        return false;
-    }
-}
 bool DmaFillGuarded(u8* dst, u64 bytes, u32 pattern) {
     if (reinterpret_cast<u64>(dst) < 0x10000) {
         return false;
     }
-    const runtime::GuardedReadScope guard;
-    return DmaFillInner(dst, bytes, pattern);
+    struct Ctx { u8* dst; u64 bytes; u32 pattern; } ctx{dst, bytes, pattern};
+    return platform::GuardedCall([](void* raw) {
+        auto& c = *static_cast<Ctx*>(raw);
+        DmaFill(c.dst, c.bytes, c.pattern);
+    }, &ctx);
 }
 
 struct DmaPool {
@@ -6329,7 +6447,7 @@ bool OcclusionQueriesEnabled() {
     return on;
 }
 
-__declspec(noinline) void RawWriteDepthSamples(u64 address, u64 samples) {
+HLE_NOINLINE void RawWriteDepthSamples(u64 address, u64 samples) {
     constexpr u64 kValid = 1ull << 63;
     constexpr u32 kRenderBackends = 8;
     auto* results = reinterpret_cast<u64*>(address);
@@ -6340,10 +6458,11 @@ __declspec(noinline) void RawWriteDepthSamples(u64 address, u64 samples) {
 }
 
 void WriteDepthSamplesInner(u64 address, u64 samples) {
-    __try {
-        RawWriteDepthSamples(address, samples);
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-    }
+    struct Ctx { u64 address, samples; } ctx{address, samples};
+    platform::GuardedCall([](void* raw) {
+        auto& c = *static_cast<Ctx*>(raw);
+        RawWriteDepthSamples(c.address, c.samples);
+    }, &ctx);
 }
 
 // Escreve direto, protegido por __try, sem perguntar antes ao Windows (Writable): sao centenas de resultados por quadro,
@@ -6710,61 +6829,64 @@ const ShaderBinaryInfo* FindShaderInfo(u64 address) {
         }
     }
     // Caminho lento: procura a assinatura nos 64 KiB seguintes (dentro da mesma regiao).
+#ifdef _WIN32
     MEMORY_BASIC_INFORMATION mbi;
     if (!VirtualQuery(reinterpret_cast<void*>(address), &mbi, sizeof(mbi))) {
         return nullptr;
     }
     const u64 region_end = reinterpret_cast<u64>(mbi.BaseAddress) + mbi.RegionSize;
+#else
+    u64 region_begin = 0, region_end = 0;
+    if (!memory::FindGuestMapping(address, &region_begin, &region_end)) {
+        region_end = address + 0x10000;
+    }
+#endif
     const u64 end = std::min(address + 0x10000, region_end - sizeof(ShaderBinaryInfo));
     for (u64 where = address; where < end; where += 4) {
-        if (!std::memcmp(reinterpret_cast<const void*>(where), "OrbShdr", 7)) {
+        char sig[7]{};
+        if (platform::GuardedMemcpy(sig, reinterpret_cast<const void*>(where), 7) && !std::memcmp(sig, "OrbShdr", 7)) {
             return reinterpret_cast<const ShaderBinaryInfo*>(where);
         }
     }
     return nullptr;
 }
 
-// O shader visto antes neste endereco continua la? Sem VirtualQuery (caro neste processo,
-// e isto roda milhares de vezes por frame): se a memoria tiver sido desmapeada, a leitura
-// falha e a excecao e tratada aqui mesmo.
-// (No Clang o __try so cobre excecoes vindas de CHAMADAS: a leitura fica numa funcao propria,
-// nao embutida.)
-__declspec(noinline) bool CompareShaderHeader(u64 address, const ShaderSeen& k) {
+bool CompareShaderHeader(u64 address, const ShaderSeen& k) {
     const volatile u32* code = reinterpret_cast<const volatile u32*>(address);
     const auto* at = reinterpret_cast<const ShaderBinaryInfo*>(address + k.info_offset);
     return code[0] == k.code0 && code[1] == k.code1 && !std::memcmp(at->signature, "OrbShdr", 7) &&
            at->flags_length == k.flags_length && at->crc32 == k.crc32 && at->shader_hash0 == k.hash0;
 }
 
-// Fase 28: caminho rapido do shader novo, sem VirtualQuery (cada consulta custa centenas de
-// microssegundos nas regioes grandes do jogo, e uma troca de cena traz mais de cem shaders). Le o
-// cabecalho do Gnmx direto; se a memoria nao estiver la, a excecao e tratada pelo chamador.
-__declspec(noinline) const ShaderBinaryInfo* ShaderInfoByHeader(u64 address) {
+const ShaderBinaryInfo* ShaderInfoByHeader(u64 address) {
     const volatile u32* code = reinterpret_cast<const volatile u32*>(address);
     const u32 code0 = code[0], code1 = code[1];
     if (code0 != 0xBEEB03FF || code1 >= 0x40000) {
         return nullptr;
     }
     const auto* info = reinterpret_cast<const ShaderBinaryInfo*>(address + (static_cast<u64>(code1) + 1) * 8);
-    volatile u8 last = reinterpret_cast<const volatile u8*>(info)[sizeof(ShaderBinaryInfo) - 1]; // a estrutura inteira esta mapeada
+    volatile u8 last = reinterpret_cast<const volatile u8*>(info)[sizeof(ShaderBinaryInfo) - 1];
     (void)last;
     return std::memcmp(info->signature, "OrbShdr", 7) ? nullptr : info;
 }
 
 const ShaderBinaryInfo* ShaderInfoByHeaderGuarded(u64 address) {
-    __try {
-        return ShaderInfoByHeader(address);
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    struct Ctx { u64 address; const ShaderBinaryInfo* res = nullptr; } ctx{address};
+    if (!platform::GuardedCall([](void* raw) {
+            auto& c = *static_cast<Ctx*>(raw);
+            c.res = ShaderInfoByHeader(c.address);
+        }, &ctx)) {
         return nullptr;
     }
+    return ctx.res;
 }
 
 bool SameShaderStillThere(u64 address, const ShaderSeen& k) {
-    __try {
-        return CompareShaderHeader(address, k);
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        return false;
-    }
+    struct Ctx { u64 address; const ShaderSeen* k; bool res = false; } ctx{address, &k};
+    return platform::GuardedCall([](void* raw) {
+        auto& c = *static_cast<Ctx*>(raw);
+        c.res = CompareShaderHeader(c.address, *c.k);
+    }, &ctx) && ctx.res;
 }
 
 void ExtractShader(ShaderStage stage, const u32* regs) {
@@ -7105,7 +7227,7 @@ void WriteUiShaderPairs() {
         by_hash[{ContentHashOfShader(kStageVs, std::get<0>(key)), ContentHashOfShader(kStagePs, std::get<1>(key)), std::get<2>(key)}] += draws;
     }
     const std::filesystem::path path = std::filesystem::path(render::GameSpirvDirectory()) / "ui_shader_pairs.tsv";
-    if (std::FILE* f = _wfopen(path.c_str(), L"w")) {
+    if (std::FILE* f = GnmOpenFile(path, "w")) {
         std::fprintf(f, "vs_hash\tps_hash\tvariant\tdraws\n");
         for (const auto& [hashes, draws] : by_hash) {
             std::fprintf(f, "%016llx\t%016llx\t%016llx\t%llu\n", static_cast<unsigned long long>(std::get<0>(hashes)),
@@ -7118,7 +7240,7 @@ void WriteUiShaderPairs() {
     // cenas do jogo) sao mantidos, para a ferramenta poder recompilar tudo o que ja foi visto.
     const std::filesystem::path snapshots = std::filesystem::path(render::GameSpirvDirectory()) / "pair_snapshots.txt";
     std::map<std::string, std::string> blocks; // "vs ps variante" -> linhas do retrato
-    if (std::FILE* f = _wfopen(snapshots.c_str(), L"r")) {
+    if (std::FILE* f = GnmOpenFile(snapshots, "r")) {
         static char line[8192];
         std::string current;
         while (std::fgets(line, sizeof(line), f)) {
@@ -7151,7 +7273,7 @@ void WriteUiShaderPairs() {
         fresh += blocks.count(name) == 0;
         blocks[name] = SnapshotText(snapshot);
     }
-    if (std::FILE* f = _wfopen(snapshots.c_str(), L"w")) {
+    if (std::FILE* f = GnmOpenFile(snapshots, "w")) {
         for (const auto& [name, text] : blocks) {
             std::fprintf(f, "pair %s\n%s", name.c_str(), text.c_str());
         }
@@ -7712,7 +7834,7 @@ void StallWatchThread() {
     const char* limit_env = std::getenv("LD_STALL_MS"); // Fase 61 (medicao): limite menor que 100 ms
     const s64 limit_ms = limit_env ? std::max<s64>(30, std::atoll(limit_env)) : 100;
     for (;;) {
-        Sleep(15);
+        platform::SleepMs(15);
         const s64 last = g_last_flip_submit_ms.load();
         if (!last || g_flip_submits.load() < 600 || reports >= 40 || last == reported_for) {
             continue;
@@ -7828,8 +7950,8 @@ void AdvanceFrameCounters() {
         static const auto t0 = std::chrono::steady_clock::now();
         static u64 last_sync = 0, last_async = 0, last_pending = 0, last_spikes = 0, last_pipes = 0;
         const u64 pipes = renderer.GetSyncPipelineStats().created + renderer.AsyncPipelines();
-        PROCESS_MEMORY_COUNTERS_EX mem{}; // Fase 55: memoria do processo (sessoes longas)
-        GetProcessMemoryInfo(GetCurrentProcess(), reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&mem), sizeof(mem));
+        u64 priv_mb = 0, rss_mb = 0;
+        platform::ReadProcessMemoryMb(&priv_mb, &rss_mb);
         u64 failed = 0, retried = 0;
         renderer.PipelineFailures(&failed, &retried);
         u64 vram_used = 0, vram_budget = 0; // Fase 59
@@ -7839,8 +7961,8 @@ void AdvanceFrameCounters() {
                     "textures %u (%llu MB, %llu discarded) | failed pipelines %" PRIu64 " (%" PRIu64 " retries)\n",
                     std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count(), g_tex_sync_count - last_sync,
                     g_tex_sync_deferred - last_async, g_vk_stats.texture_pending - last_pending, pipes - last_pipes,
-                    g_tex_spike_frames - last_spikes, static_cast<unsigned long long>(mem.PrivateUsage >> 20),
-                    static_cast<unsigned long long>(mem.WorkingSetSize >> 20), static_cast<unsigned long long>(vram_used >> 20),
+                    g_tex_spike_frames - last_spikes, static_cast<unsigned long long>(priv_mb),
+                    static_cast<unsigned long long>(rss_mb), static_cast<unsigned long long>(vram_used >> 20),
                     static_cast<unsigned long long>(vram_budget >> 20), renderer.TexturesCreated(),
                     static_cast<unsigned long long>(renderer.TextureBytes() >> 20),
                     static_cast<unsigned long long>(renderer.TexturesEvicted()), failed, retried);
@@ -8802,7 +8924,7 @@ void SetSrgbDisplay(bool enabled) {
 void WarmThread() {
     auto& renderer = render::VulkanRenderer::Instance();
     for (int i = 0; i < 600 && !renderer.GameShadersSupported(); ++i) { // o Vulkan nasce com a janela do jogo
-        Sleep(100);
+        platform::SleepMs(100);
     }
     if (!renderer.GameShadersSupported()) {
         g_warm_finished = true;
@@ -8817,7 +8939,7 @@ void WarmThread() {
         u32 vformat_count;
     };
     std::vector<Entry> entries;
-    if (std::FILE* f = _wfopen(WarmFile().c_str(), L"r")) {
+    if (std::FILE* f = GnmOpenFile(WarmFile(), "r")) {
         char line[1024];
         while (std::fgets(line, sizeof(line), f)) {
             Entry e{};
@@ -8937,10 +9059,9 @@ static void PreloadAotKeyList(const std::vector<AotKey>& keys, const char* label
         t.join();
     }
     g_ready_seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
-    PROCESS_MEMORY_COUNTERS_EX memory{};
-    if (K32GetProcessMemoryInfo(GetCurrentProcess(), reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&memory), sizeof(memory))) {
-        g_ready_memory_mb = memory.PrivateUsage >> 20;
-    }
+    u64 ready_priv = 0, ready_rss = 0;
+    platform::ReadProcessMemoryMb(&ready_priv, &ready_rss);
+    g_ready_memory_mb = ready_priv;
     u64 modules = 0, layouts = 0;
     renderer.GetSharedObjectCounts(&modules, &layouts);
     log::Tagged("AOT", "%s: %u of %u variants ready in %.1f s (%u failures) | %llu modules and %llu layouts in Vulkan | "
@@ -8952,7 +9073,7 @@ static void PreloadAotKeyList(const std::vector<AotKey>& keys, const char* label
 void PreloadAllAot() {
     auto& renderer = render::VulkanRenderer::Instance();
     for (int i = 0; i < 600 && !renderer.GameShadersSupported(); ++i) { // o Vulkan nasce com a janela
-        Sleep(100);
+        platform::SleepMs(100);
     }
     std::vector<AotKey> keys;
     {
@@ -8967,7 +9088,7 @@ void PreloadAllAot() {
     // aquecimento; a tela de carregamento espera por eles junto com os outros.
     if (g_warm_enabled.load()) { // --no-warmup: nada de pipelines na abertura
         for (int i = 0; i < 600 && !g_warm_finished.load(); ++i) {
-            Sleep(50); // a primeira passada do aquecimento precisa ter lido o arquivo
+            platform::SleepMs(50); // a primeira passada do aquecimento precisa ter lido o arquivo
         }
         const u32 extra = renderer.PrewarmPipelines();
         log::Tagged("AOT", "%u previously seen pack-pair pipelines queued for warmup", extra);
@@ -8981,13 +9102,13 @@ void PreloadAllAot() {
 void PreloadNeededAot() {
     auto& renderer = render::VulkanRenderer::Instance();
     for (int i = 0; i < 600 && !renderer.GameShadersSupported(); ++i) {
-        Sleep(100);
+        platform::SleepMs(100);
     }
     if (!renderer.GameShadersSupported() || !g_warm_enabled.load()) {
         return;
     }
     for (int i = 0; i < 600 && !g_warm_finished.load(); ++i) {
-        Sleep(50);
+        platform::SleepMs(50);
     }
     if (g_preload_all.load()) {
         return;
@@ -9045,10 +9166,12 @@ void PreloadAotIndex() {
         const bool keep = g_preload_all.load();
         const auto start = std::chrono::steady_clock::now();
         if (!keep) {
+#ifdef _WIN32
             SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_BEGIN);
+#endif
         }
         u64 bytes = 0;
-        if (std::FILE* f = _wfopen((AotDirectory() / "aot_pairs.pak").c_str(), L"rb")) {
+        if (std::FILE* f = GnmOpenFile(AotDirectory() / "aot_pairs.pak", "rb")) {
             std::error_code size_ec;
             g_aot_prefetch_total = std::filesystem::file_size(AotDirectory() / "aot_pairs.pak", size_ec);
             std::vector<u8> memory;
@@ -9080,7 +9203,9 @@ void PreloadAotIndex() {
         }
         g_aot_prefetch_finished = true;
         if (!keep) {
+#ifdef _WIN32
             SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_END);
+#endif
         }
         g_aot_prefetched.store(bytes > 0, std::memory_order_release);
         log::Tagged("AOT", "pack read %s: %.0f MB in %.1f s | %zu pairs compiled with the game listed",
@@ -9252,7 +9377,9 @@ void SetLiveCompiler(const std::filesystem::path& tool, const std::filesystem::p
         // Fase 56: uma execucao vazia na abertura poe o executavel e o indice de shaders no cache do
         // Windows (o D: e um HD): a 1a traducao na hora levava 1,8 s, as seguintes 0,1 a 0,3 s.
         std::thread([] {
+#ifdef _WIN32
             SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+#endif
             RunLiveCompiler({});
         }).detach();
     } else {

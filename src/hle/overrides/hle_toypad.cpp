@@ -10,7 +10,11 @@
 #include <string>
 #include <vector>
 
+#ifdef _WIN32
 #include <windows.h>
+#else
+#include <unistd.h>
+#endif
 
 #include "hle/hle_log.h"
 
@@ -54,7 +58,11 @@ void SavePortalStateLocked(const std::filesystem::path& path = {}) {
     std::error_code ec;
     std::filesystem::create_directories(target.parent_path(), ec);
     auto temp = target;
+#ifdef _WIN32
     temp += L"." + std::to_wstring(GetCurrentProcessId()) + L".tmp";
+#else
+    temp += "." + std::to_string(getpid()) + ".tmp";
+#endif
     std::ofstream out(temp, std::ios::trunc);
     if (!out) {
         return;
@@ -119,10 +127,20 @@ void SavePortalStateLocked(const std::filesystem::path& path = {}) {
     out << "}\n";
     out.close();
     // O boot deve ver o último estado inteiro, mesmo se o jogo fechar durante a gravação.
+#ifdef _WIN32
     if (!out || !MoveFileExW(temp.c_str(), target.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
         std::filesystem::remove(temp, ec);
         log::Tagged("PORTAL", "Could not save the portal state");
     }
+#else
+    if (out) {
+        std::filesystem::rename(temp, target, ec);
+    }
+    if (!out || ec) {
+        std::filesystem::remove(temp, ec);
+        log::Tagged("PORTAL", "Could not save the portal state");
+    }
+#endif
 }
 
 size_t FindMatchingDelimiter(const std::string& json, size_t start, char open, char close) {

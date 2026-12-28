@@ -7,8 +7,21 @@
 #include <cstdio>
 #include <cstring>
 
+#ifdef _WIN32
 #include <windows.h>
+#else
+#include <cerrno>
+#include <chrono>
+#include <condition_variable>
+#include <ctime>
+#include <mutex>
+#include <pthread.h>
+#include <sched.h>
+#include <sys/syscall.h>
+#include <unistd.h>
+#endif
 
+#include "common/platform.h"
 #include "hle/overrides/hle_override.h"
 #include "runtime/crash_handler.h"
 #include "runtime/orbis_tls.h"
@@ -33,8 +46,13 @@ constexpr u64 kStaticAdaptive = 1;
 struct HostMutex {
     u32 magic = kMutexMagic;
     int type = kTypeErrorCheck;
+#ifdef _WIN32
     CRITICAL_SECTION cs;
     DWORD owner = 0;
+#else
+    pthread_mutex_t mtx;
+    u64 owner = 0;
+#endif
     u32 count = 0;
     char name[32] = {};
 };
@@ -46,7 +64,11 @@ struct HostMutexAttr {
 
 struct HostCond {
     u32 magic = kCondMagic;
+#ifdef _WIN32
     CONDITION_VARIABLE cv;
+#else
+    pthread_cond_t cv;
+#endif
     char name[32] = {};
 };
 
@@ -61,7 +83,11 @@ using GuestMutexAttr = HostMutexAttr*;
 using GuestCond = HostCond*;
 using GuestThreadAttr = HostThreadAttr*;
 
+#ifdef _WIN32
 SRWLOCK g_lazy_lock = SRWLOCK_INIT; // protege a criacao preguicosa de mutex/cond estaticos
+#else
+std::mutex g_lazy_lock;
+#endif
 
 // 4.4.25: leituras de memoria do jogo a partir de um handle. O jogo guarda o ponteiro do mutex dentro de structs
 // dele; se esse ponteiro estiver corrompido/solto (troca de personagem, cutscene, thread do audio) o magic check
@@ -72,38 +98,18 @@ inline bool LooksCanonical(const void* p) {
     return a >= 0x10000 && a < 0x0000800000000000ULL;
 }
 
-__declspec(noinline) bool ReadGuestPtrInner(const void* at, void** out) {
-    __try {
-        *out = *static_cast<void* const*>(at);
-        return true;
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        return false;
-    }
-}
-
-__declspec(noinline) bool ReadGuestU32Inner(const void* at, u32* out) {
-    __try {
-        *out = *static_cast<const u32*>(at);
-        return true;
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        return false;
-    }
-}
-
 bool ReadGuestPtr(const void* at, void** out) {
     if (!LooksCanonical(at)) {
         return false;
     }
-    const runtime::GuardedReadScope guard;
-    return ReadGuestPtrInner(at, out);
+    return platform::GuardedRead(at, out);
 }
 
 bool ReadGuestU32(const void* at, u32* out) {
     if (!LooksCanonical(at)) {
         return false;
     }
-    const runtime::GuardedReadScope guard;
-    return ReadGuestU32Inner(at, out);
+    return platform::GuardedRead(at, out);
 }
 
 void WarnBadHandle(const char* what, const void* value) {
@@ -118,11 +124,36 @@ void WarnBadHandle(const char* what, const void* value) {
 HostMutex* CreateMutex_(int type, const char* name) {
     auto* m = new HostMutex;
     m->type = type;
+#ifdef _WIN32
     InitializeCriticalSection(&m->cs);
+#else
+    pthread_mutexattr_t ma;
+    pthread_mutexattr_init(&ma);
+    pthread_mutexattr_settype(&ma, PTHREAD_MUTEX_RECURSIVE);
+    pthread_mutex_init(&m->mtx, &ma);
+    pthread_mutexattr_destroy(&ma);
+#endif
     if (name) {
         std::strncpy(m->name, name, sizeof(m->name) - 1);
     }
     return m;
+}
+
+HostCond* CreateCond_(const char* name) {
+    auto* c = new HostCond;
+#ifdef _WIN32
+    InitializeConditionVariable(&c->cv);
+#else
+    pthread_condattr_t ca;
+    pthread_condattr_init(&ca);
+    pthread_condattr_setclock(&ca, CLOCK_MONOTONIC);
+    pthread_cond_init(&c->cv, &ca);
+    pthread_condattr_destroy(&ca);
+#endif
+    if (name) {
+        std::strncpy(c->name, name, sizeof(c->name) - 1);
+    }
+    return c;
 }
 
 bool IsStatic(const void* handle) {
@@ -141,7 +172,11 @@ HostMutex* GetMutex_(GuestMutex* guest) {
     }
     HostMutex* m = static_cast<HostMutex*>(raw);
     if (IsStatic(m)) {
+#ifdef _WIN32
         AcquireSRWLockExclusive(&g_lazy_lock);
+#else
+        g_lazy_lock.lock();
+#endif
         void* recheck = nullptr;
         if (ReadGuestPtr(guest, &recheck)) {
             m = static_cast<HostMutex*>(recheck);
@@ -153,7 +188,11 @@ HostMutex* GetMutex_(GuestMutex* guest) {
         } else {
             m = nullptr;
         }
+#ifdef _WIN32
         ReleaseSRWLockExclusive(&g_lazy_lock);
+#else
+        g_lazy_lock.unlock();
+#endif
     }
     // 4.5: handle invalido volta a dar erro (como na 4.4). O "mutex interno" unico da 4.4.25 juntava threads que
     // nao tem nada a ver numa mesma trava (e um unlock de outra thread num CRITICAL_SECTION trava o processo).
@@ -183,19 +222,26 @@ HostCond* GetCond(GuestCond* guest) {
     }
     HostCond* c = static_cast<HostCond*>(raw);
     if (!c) {
+#ifdef _WIN32
         AcquireSRWLockExclusive(&g_lazy_lock);
+#else
+        g_lazy_lock.lock();
+#endif
         void* recheck = nullptr;
         if (ReadGuestPtr(guest, &recheck)) {
             c = static_cast<HostCond*>(recheck);
             if (!c) {
-                c = new HostCond;
-                InitializeConditionVariable(&c->cv);
+                c = CreateCond_("static");
                 *guest = c;
             }
         } else {
             c = nullptr;
         }
+#ifdef _WIN32
         ReleaseSRWLockExclusive(&g_lazy_lock);
+#else
+        g_lazy_lock.unlock();
+#endif
     }
     u32 magic = 0;
     return ReadGuestU32(c, &magic) && magic == kCondMagic ? c : nullptr;
@@ -275,6 +321,7 @@ HLE_IMPL(int, scePthreadMutexDestroy, GuestMutex* mutex) {
 HLE_OVERRIDE(scePthreadMutexDestroy);
 
 int LockImpl(HostMutex* m, bool try_only) {
+#ifdef _WIN32
     if (try_only) {
         if (!TryEnterCriticalSection(&m->cs)) {
             return err::kEBUSY;
@@ -282,10 +329,21 @@ int LockImpl(HostMutex* m, bool try_only) {
     } else {
         EnterCriticalSection(&m->cs);
     }
+#else
+    if (try_only) {
+        if (pthread_mutex_trylock(&m->mtx) != 0) {
+            return err::kEBUSY;
+        }
+    } else {
+        pthread_mutex_lock(&m->mtx);
+    }
+#endif
     if (m->count && m->type != kTypeRecursive) {
-        // A CRITICAL_SECTION deixou a mesma thread entrar de novo, mas o mutex do jogo nao e
-        // recursivo. ERRORCHECK devolve erro; NORMAL/ADAPTIVE travariam para sempre no Orbis.
+#ifdef _WIN32
         LeaveCriticalSection(&m->cs);
+#else
+        pthread_mutex_unlock(&m->mtx);
+#endif
         if (try_only) {
             return err::kEBUSY;
         }
@@ -295,7 +353,7 @@ int LockImpl(HostMutex* m, bool try_only) {
         }
         return err::kEDEADLK;
     }
-    m->owner = GetCurrentThreadId();
+    m->owner = platform::CurrentTid();
     ++m->count;
     return err::OK;
 }
@@ -320,13 +378,17 @@ HLE_IMPL(int, scePthreadMutexUnlock, GuestMutex* mutex) {
     if (!m) {
         return err::kEINVAL;
     }
-    if (!m->count || m->owner != GetCurrentThreadId()) {
+    if (!m->count || m->owner != platform::CurrentTid()) {
         return err::kEPERM;
     }
     if (--m->count == 0) {
         m->owner = 0;
     }
+#ifdef _WIN32
     LeaveCriticalSection(&m->cs);
+#else
+    pthread_mutex_unlock(&m->mtx);
+#endif
     return err::OK;
 }
 HLE_OVERRIDE(scePthreadMutexUnlock);
@@ -357,12 +419,7 @@ HLE_IMPL(int, scePthreadCondInit, GuestCond* cond, const void* attr, const char*
     if (!cond) {
         return err::kEINVAL;
     }
-    auto* c = new HostCond;
-    InitializeConditionVariable(&c->cv);
-    if (name) {
-        std::strncpy(c->name, name, sizeof(c->name) - 1);
-    }
-    *cond = c;
+    *cond = CreateCond_(name);
     HLE_QUIET("%p name=%s", static_cast<void*>(cond), name ? name : "(unnamed)");
     return err::OK;
 }
@@ -397,7 +454,11 @@ HLE_IMPL(int, scePthreadCondSignal, GuestCond* cond) {
     if (!c) {
         return err::kEINVAL;
     }
+#ifdef _WIN32
     WakeConditionVariable(&c->cv);
+#else
+    pthread_cond_signal(&c->cv);
+#endif
     return err::OK;
 }
 HLE_OVERRIDE(scePthreadCondSignal);
@@ -408,38 +469,57 @@ HLE_IMPL(int, scePthreadCondBroadcast, GuestCond* cond) {
     if (!c) {
         return err::kEINVAL;
     }
+#ifdef _WIN32
     WakeAllConditionVariable(&c->cv);
+#else
+    pthread_cond_broadcast(&c->cv);
+#endif
     return err::OK;
 }
 HLE_OVERRIDE(scePthreadCondBroadcast);
 
-int WaitImpl(GuestCond* cond, GuestMutex* mutex, DWORD timeout_ms) {
+int WaitImpl(GuestCond* cond, GuestMutex* mutex, bool timed, u32 micros) {
     HostCond* c = GetCond(cond);
     HostMutex* m = GetMutex(mutex);
     if (!c || !m) {
         return err::kEINVAL;
     }
-    if (m->count != 1 || m->owner != GetCurrentThreadId()) {
+    if (m->count != 1 || m->owner != platform::CurrentTid()) {
         return err::kEPERM; // precisa estar travado exatamente uma vez por esta thread
     }
     m->count = 0;
     m->owner = 0;
     runtime::WaitScope waiting("scePthreadCondWait");
-    const BOOL ok = SleepConditionVariableCS(&c->cv, &m->cs, timeout_ms);
-    m->owner = GetCurrentThreadId();
+#ifdef _WIN32
+    const DWORD timeout_ms = timed ? (micros / 1000 + (micros % 1000 ? 1 : 0)) : INFINITE;
+    const bool ok = SleepConditionVariableCS(&c->cv, &m->cs, timeout_ms) != 0;
+#else
+    bool ok = true;
+    if (!timed) {
+        pthread_cond_wait(&c->cv, &m->mtx);
+    } else {
+        struct timespec ts{};
+        clock_gettime(CLOCK_MONOTONIC, &ts);
+        const u64 ns = static_cast<u64>(ts.tv_nsec) + static_cast<u64>(micros) * 1000ULL;
+        ts.tv_sec += static_cast<time_t>(ns / 1000000000ULL);
+        ts.tv_nsec = static_cast<long>(ns % 1000000000ULL);
+        ok = pthread_cond_timedwait(&c->cv, &m->mtx, &ts) != ETIMEDOUT;
+    }
+#endif
+    m->owner = platform::CurrentTid();
     m->count = 1;
     return ok ? err::OK : err::kETIMEDOUT;
 }
 
 HLE_IMPL(int, scePthreadCondWait, GuestCond* cond, GuestMutex* mutex) {
     HLE_QUIET("%p mutex=%p", static_cast<void*>(cond), static_cast<void*>(mutex));
-    return WaitImpl(cond, mutex, INFINITE);
+    return WaitImpl(cond, mutex, false, 0);
 }
 HLE_OVERRIDE(scePthreadCondWait);
 
 HLE_IMPL(int, scePthreadCondTimedwait, GuestCond* cond, GuestMutex* mutex, u32 micros) {
     HLE_QUIET("%p mutex=%p %u us", static_cast<void*>(cond), static_cast<void*>(mutex), micros);
-    return WaitImpl(cond, mutex, micros / 1000 + (micros % 1000 ? 1 : 0));
+    return WaitImpl(cond, mutex, true, micros);
 }
 HLE_OVERRIDE(scePthreadCondTimedwait);
 
@@ -497,21 +577,32 @@ HLE_OVERRIDE(scePthreadAttrSetdetachstate);
 
 HLE_IMPL(void, scePthreadYield) {
     HLE_QUIET("");
+#ifdef _WIN32
     SwitchToThread();
+#else
+    sched_yield();
+#endif
 }
 HLE_OVERRIDE(scePthreadYield);
 
 // ---- threads ---------------------------------------------------------------
 constexpr u32 kThreadMagic = 0x54485231; // "THR1"
 // O jogo pede pilhas minusculas (ex.: 32 KiB) dimensionadas para o codigo dele; os overrides
-// HLE e as APIs do Windows rodam nessa mesma pilha e precisam de mais.
-constexpr u64 kMinHostStack = 1 << 20;
+// HLE e as APIs do sistema rodam nessa mesma pilha e precisam de mais.
+constexpr u64 kMinHostStack = 2 << 20;
 
 using ThreadEntry = void* (HLE_SYSV_ABI*)(void*);
 
 struct HostThread {
     u32 magic = kThreadMagic;
+#ifdef _WIN32
     HANDLE handle = nullptr;
+#else
+    pthread_t handle{};
+    std::mutex start_mtx;
+    std::condition_variable start_cv;
+    bool ready = false;
+#endif
     ThreadEntry entry = nullptr;
     void* arg = nullptr;
     void* result = nullptr;
@@ -529,8 +620,19 @@ void FinishThread(HostThread* thread, void* result) {
     runtime::ReleaseTlsForCurrentThread();
 }
 
+#ifdef _WIN32
 DWORD WINAPI ThreadTrampoline(void* param) {
+#else
+void* ThreadTrampoline(void* param) {
+#endif
     auto* thread = static_cast<HostThread*>(param);
+#ifndef _WIN32
+    {
+        std::unique_lock lock(thread->start_mtx);
+        thread->start_cv.wait(lock, [thread] { return thread->ready; });
+    }
+    pthread_setname_np(pthread_self(), std::string(thread->name).substr(0, 15).c_str());
+#endif
     t_self = thread;
     thread->registry = runtime::RegisterCurrentThread(thread->name);
     // Antes de qualquer instrucao do jogo: TCB/TLS proprio no slot que o patcher de FS le.
@@ -543,7 +645,11 @@ DWORD WINAPI ThreadTrampoline(void* param) {
     log::Call("scePthreadCreate", reinterpret_cast<u64>(thread->entry), "thread '%s' returned %p", thread->name,
               result);
     FinishThread(thread, result);
+#ifdef _WIN32
     return 0;
+#else
+    return nullptr;
+#endif
 }
 
 HLE_IMPL(int, scePthreadCreate, HostThread** out, const GuestThreadAttr* attr, ThreadEntry entry, void* arg,
@@ -557,11 +663,7 @@ HLE_IMPL(int, scePthreadCreate, HostThread** out, const GuestThreadAttr* attr, T
     std::strncpy(thread->name, name && *name ? name : "unnamed", sizeof(thread->name) - 1);
     const u64 requested = (attr && *attr) ? (*attr)->stack_size : 0;
     const u64 stack = requested > kMinHostStack ? requested : kMinHostStack;
-    // Suspensa ate *out estar gravado: a thread pode ler o proprio handle logo no inicio.
-    // Sem STACK_SIZE_PARAM_IS_A_RESERVATION o tamanho e de COMMIT: a pilha inteira ja nasce
-    // utilizavel. Isso e obrigatorio - o codigo do Orbis nao faz stack probing (nao ha __chkstk),
-    // entao uma funcao com "sub rsp, 0x5868" pula a guard page do Windows e o acesso seguinte
-    // cai em memoria so reservada: access violation sem pilha valida para o VEH rodar.
+#ifdef _WIN32
     thread->handle = CreateThread(nullptr, stack, ThreadTrampoline, thread, CREATE_SUSPENDED, nullptr);
     if (!thread->handle) {
         delete thread;
@@ -572,6 +674,26 @@ HLE_IMPL(int, scePthreadCreate, HostThread** out, const GuestThreadAttr* attr, T
     HLE_TRACE("\"%s\" entry=%p arg=%p requested stack=0x%" PRIx64 " (host 0x%" PRIx64 ")", thread->name,
               reinterpret_cast<void*>(entry), arg, requested, stack);
     ResumeThread(thread->handle);
+#else
+    pthread_attr_t pa;
+    pthread_attr_init(&pa);
+    pthread_attr_setstacksize(&pa, stack);
+    const int rc = pthread_create(&thread->handle, &pa, ThreadTrampoline, thread);
+    pthread_attr_destroy(&pa);
+    if (rc != 0) {
+        delete thread;
+        HLE_TRACE("\"%s\" -> pthread_create failed (%d)", name ? name : "", rc);
+        return err::kEAGAIN;
+    }
+    *out = thread;
+    HLE_TRACE("\"%s\" entry=%p arg=%p requested stack=0x%" PRIx64 " (host 0x%" PRIx64 ")", thread->name,
+              reinterpret_cast<void*>(entry), arg, requested, stack);
+    {
+        std::lock_guard lock(thread->start_mtx);
+        thread->ready = true;
+    }
+    thread->start_cv.notify_one();
+#endif
     return err::OK;
 }
 HLE_OVERRIDE(scePthreadCreate);
@@ -583,12 +705,18 @@ HLE_IMPL(int, scePthreadJoin, HostThread* thread, void** result) {
     HLE_TRACE("\"%s\"", thread->name);
     {
         runtime::WaitScope waiting("scePthreadJoin");
+#ifdef _WIN32
         WaitForSingleObject(thread->handle, INFINITE);
+#else
+        pthread_join(thread->handle, nullptr);
+#endif
     }
     if (result) {
         *result = thread->result;
     }
+#ifdef _WIN32
     CloseHandle(thread->handle);
+#endif
     thread->magic = 0;
     delete thread;
     return err::OK;
@@ -602,7 +730,11 @@ HLE_IMPL(void, scePthreadExit, void* result) {
         log::Shutdown(0);
     }
     FinishThread(t_self, result);
+#ifdef _WIN32
     ExitThread(0);
+#else
+    pthread_exit(nullptr);
+#endif
 }
 HLE_OVERRIDE(scePthreadExit);
 

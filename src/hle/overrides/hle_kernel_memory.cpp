@@ -8,7 +8,11 @@
 #include <map>
 #include <mutex>
 
+#ifdef _WIN32
 #include <windows.h>
+#else
+#include <sys/mman.h>
+#endif
 
 #include "hle/overrides/hle_kernel_memory.h"
 #include "hle/overrides/hle_override.h"
@@ -54,10 +58,16 @@ bool IsPow2(u64 v) {
     return v && !(v & (v - 1));
 }
 
+#ifdef _WIN32
 DWORD ToWinProtect(int prot) {
     // Protecoes de GPU (0x10/0x20) nao tem equivalente: qualquer mapeamento vira leitura+escrita.
     return (prot & kProtExec) ? PAGE_EXECUTE_READWRITE : PAGE_READWRITE;
 }
+#else
+int ToPosixProtect(int prot) {
+    return (prot & kProtExec) ? (PROT_READ | PROT_WRITE | PROT_EXEC) : (PROT_READ | PROT_WRITE);
+}
+#endif
 
 // Procura um buraco em [search_start, search_end) no espaco fisico.
 bool FindPhysical(u64 search_start, u64 search_end, u64 size, u64 align, u64& out) {
@@ -77,7 +87,9 @@ bool FindPhysical(u64 search_start, u64 search_end, u64 size, u64 align, u64& ou
     return true;
 }
 
-void* ReserveVirtual(u64 hint, u64 size, u64 align, DWORD protect, bool fixed) {
+void* ReserveVirtual(u64 hint, u64 size, u64 align, int prot, bool fixed) {
+#ifdef _WIN32
+    const DWORD protect = ToWinProtect(prot);
     if (hint) {
         void* p = VirtualAlloc(reinterpret_cast<void*>(hint), size, MEM_RESERVE | MEM_COMMIT, protect);
         if (p || fixed) {
@@ -96,6 +108,32 @@ void* ReserveVirtual(u64 hint, u64 size, u64 align, DWORD protect, bool fixed) {
         }
     }
     return nullptr;
+#else
+    const int pprot = ToPosixProtect(prot);
+    if (hint) {
+        const int flags = MAP_PRIVATE | MAP_ANONYMOUS | (fixed ? MAP_FIXED : MAP_FIXED_NOREPLACE);
+        void* p = mmap(reinterpret_cast<void*>(hint), size, pprot, flags, -1, 0);
+        if (p != MAP_FAILED) {
+            return p;
+        }
+        if (fixed) {
+            return nullptr;
+        }
+    }
+    for (int attempt = 0; attempt < 64; ++attempt) {
+        const u64 addr = AlignUp(g_virtual_cursor, align);
+        if (addr + size > kVirtualEnd) {
+            return nullptr;
+        }
+        g_virtual_cursor = addr + AlignUp(size, kWinGranularity);
+        void* p = mmap(reinterpret_cast<void*>(addr), size, pprot,
+                       MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
+        if (p != MAP_FAILED) {
+            return p;
+        }
+    }
+    return nullptr;
+#endif
 }
 
 HLE_IMPL(u64, sceKernelGetDirectMemorySize) {
@@ -146,7 +184,7 @@ HLE_IMPL(int, sceKernelMapDirectMemory, void** addr, u64 len, int prot, int flag
         // arredondado para baixo quando nao e MAP_FIXED.
         const bool fixed = (flags & kMapFixed) != 0;
         const u64 hint = fixed ? requested : AlignDown(requested, kWinGranularity);
-        mapped = ReserveVirtual(hint, len, align, ToWinProtect(prot), fixed);
+        mapped = ReserveVirtual(hint, len, align, prot, fixed);
         if (mapped) {
             g_mappings[reinterpret_cast<u64>(mapped)] = {len, phys_start, prot};
             *addr = mapped;
@@ -175,11 +213,20 @@ int UnmapLocked(u64 addr, u64 len) {
         return err::kEINVAL;
     }
     if (addr == base && len == it->second.size) {
+#ifdef _WIN32
         VirtualFree(reinterpret_cast<void*>(base), 0, MEM_RELEASE);
+#else
+        munmap(reinterpret_cast<void*>(base), it->second.size);
+#endif
         g_mappings.erase(it);
     } else {
         it->second.holes = true; // antes do VirtualFree: FindGuestMapping nao responde mais por este mapeamento
+#ifdef _WIN32
         VirtualFree(reinterpret_cast<void*>(addr), len, MEM_DECOMMIT);
+#else
+        mprotect(reinterpret_cast<void*>(addr), len, PROT_NONE);
+        madvise(reinterpret_cast<void*>(addr), len, MADV_DONTNEED);
+#endif
     }
     return err::OK;
 }
@@ -212,7 +259,11 @@ HLE_IMPL(int, sceKernelReleaseDirectMemory, s64 start, u64 len) {
         for (auto it = g_mappings.begin(); it != g_mappings.end();) {
             const s64 phys = it->second.phys_start;
             if (phys >= 0 && static_cast<u64>(phys) >= begin && static_cast<u64>(phys) + it->second.size <= end) {
+#ifdef _WIN32
                 VirtualFree(reinterpret_cast<void*>(it->first), 0, MEM_RELEASE);
+#else
+                munmap(reinterpret_cast<void*>(it->first), it->second.size);
+#endif
                 it = g_mappings.erase(it);
                 ++unmapped;
             } else {

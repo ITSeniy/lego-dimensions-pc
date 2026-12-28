@@ -3,11 +3,32 @@
 // Windows no jogo (quando o jogo o tem). `--lang pt|en` ou a variavel LD_LANG escolhem na mao.
 #pragma once
 
+#ifdef _WIN32
 #include <windows.h>
+#else
+#include <cstdlib>
+#include <strings.h>
+#endif
 
 #include <cstring>
 
 namespace lang {
+
+inline int StrICmp_(const char* a, const char* b) {
+#ifdef _WIN32
+    return _stricmp(a, b);
+#else
+    return strcasecmp(a, b);
+#endif
+}
+
+inline int StrNICmp_(const char* a, const char* b, size_t n) {
+#ifdef _WIN32
+    return _strnicmp(a, b, n);
+#else
+    return strncasecmp(a, b, n);
+#endif
+}
 
 // -1 = automatico (Windows / LD_LANG), 0 = ingles, 1 = portugues
 inline int& Choice() {
@@ -15,20 +36,35 @@ inline int& Choice() {
     return choice;
 }
 
+#ifdef _WIN32
 inline LANGID WindowsLanguage() {
     return GetUserDefaultUILanguage();
 }
+#endif
 
 inline bool Pt() {
     if (Choice() >= 0) {
         return Choice() == 1;
     }
     static const bool pt = [] {
+#ifdef _WIN32
         char value[8] = {};
         if (GetEnvironmentVariableA("LD_LANG", value, sizeof(value))) {
             return _strnicmp(value, "pt", 2) == 0;
         }
         return PRIMARYLANGID(WindowsLanguage()) == LANG_PORTUGUESE;
+#else
+        if (const char* v = std::getenv("LD_LANG")) {
+            return StrNICmp_(v, "pt", 2) == 0;
+        }
+        if (const char* v = std::getenv("LC_ALL"); v && *v) {
+            return StrNICmp_(v, "pt", 2) == 0;
+        }
+        if (const char* v = std::getenv("LANG"); v && *v) {
+            return StrNICmp_(v, "pt", 2) == 0;
+        }
+        return false;
+#endif
     }();
     return pt;
 }
@@ -55,7 +91,7 @@ inline void SetFromCode(const char* code) {
         int ps4;
     } kExactCodes[] = {{"es-mx", 20}, {"es_mx", 20}, {"es-419", 20}, {"es-la", 20}, {"mex", 20}};
     for (const auto& entry : kExactCodes) {
-        if (!_stricmp(code, entry.name)) {
+        if (!StrICmp_(code, entry.name)) {
             Choice() = 0;
             GameChoice() = entry.ps4;
             return;
@@ -65,12 +101,12 @@ inline void SetFromCode(const char* code) {
         const char* name;
         int ps4;
     } kCodes[] = {{"en", 1}, {"fr", 2}, {"es", 3}, {"de", 4}, {"it", 5}, {"nl", 6}, {"da", 14}};
-    if (!_strnicmp(code, "pt", 2)) {
+    if (!StrNICmp_(code, "pt", 2)) {
         Choice() = 1;
         return;
     }
     for (const auto& entry : kCodes) {
-        if (!_strnicmp(code, entry.name, 2)) {
+        if (!StrNICmp_(code, entry.name, 2)) {
             Choice() = 0;
             GameChoice() = entry.ps4;
             return;
@@ -84,6 +120,7 @@ inline int Ps4SystemLanguage() {
     if (GameChoice() >= 0) {
         return GameChoice();
     }
+#ifdef _WIN32
     if (Choice() == 1 || (Choice() < 0 && Pt())) {
         return SUBLANGID(WindowsLanguage()) == SUBLANG_PORTUGUESE && PRIMARYLANGID(WindowsLanguage()) == LANG_PORTUGUESE ? 7 : 17;
     }
@@ -99,10 +136,29 @@ inline int Ps4SystemLanguage() {
     case LANG_ITALIAN: return 5;
     case LANG_DUTCH: return 6;
     case LANG_DANISH: return 14;
-    default: return 1; // ingles (EUA); os textos do jogo (text.csv) so tem ingles, frances, alemao, espanhol,
-                       // italiano, dinamarques, holandes e (fora do csv) portugues
-
+    default: return 1;
     }
+#else
+    if (Choice() == 1 || (Choice() < 0 && Pt())) {
+        return 17; // pt-BR
+    }
+    if (Choice() == 0) {
+        return 1;
+    }
+    const char* loc = std::getenv("LC_ALL");
+    if (!loc || !*loc) loc = std::getenv("LANG");
+    if (loc) {
+        if (!StrNICmp_(loc, "fr", 2)) return 2;
+        if (!StrNICmp_(loc, "es_MX", 5) || !StrNICmp_(loc, "es_419", 6)) return 20;
+        if (!StrNICmp_(loc, "es", 2)) return 3;
+        if (!StrNICmp_(loc, "de", 2)) return 4;
+        if (!StrNICmp_(loc, "it", 2)) return 5;
+        if (!StrNICmp_(loc, "nl", 2)) return 6;
+        if (!StrNICmp_(loc, "da", 2)) return 14;
+        if (!StrNICmp_(loc, "en_GB", 5)) return 18;
+    }
+    return 1;
+#endif
 }
 
 } // namespace lang

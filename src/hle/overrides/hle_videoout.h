@@ -75,6 +75,8 @@ bool RunLoadingScreen(u32 max_seconds, bool prewarm_only = false);
 
 // Fase 65: contador de FPS / info no canto de cima, a esquerda (--stats-overlay; F10 alterna no jogo).
 void SetStatsOverlay(bool enabled);
+// GPU profiler overlay (--gpu-profiler; F6 alterna no jogo).
+void SetGpuProfilerOpen(bool enabled);
 // Chamado uma vez por quadro do jogo, antes do DrawFrame: mede o tempo do quadro e, ligado, enfileira o desenho.
 void QueueStatsOverlay();
 

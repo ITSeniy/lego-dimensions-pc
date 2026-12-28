@@ -38,6 +38,7 @@
 #include <vector>
 
 #include <windows.h>
+#include <emmintrin.h>
 #include <intrin.h>
 #include <psapi.h>
 
@@ -1400,7 +1401,7 @@ void EndFrame() {
 // Registradores de shader acompanhados na submissao, so para achar o fetch shader de cada
 // vertex shader: 0x48/0x49 = SPI_SHADER_PGM_LO/HI_VS, 0x4C..0x5B = user data do VS.
 std::array<u32, 0x20> g_vs_track{}; // registradores 0x40..0x5F
-void CaptureFetchShader();
+s32 CaptureFetchShader();
 
 // ===================== draws do jogo -> Vulkan (Fase 17) =====================
 // Estado acompanhado na submissao, alem do vertex shader: registradores de contexto (viewport,
@@ -1481,20 +1482,99 @@ bool SafeCopyInner32(void* dst, u64 src) {
     }
 }
 
+// Fast lock-free direct-memory range check (file-scope trivially-initialized TLS avoids per-call init guards;
+// generation is refreshed once per draw/submit so each 16/32B descriptor copy does only 2 integer compares).
+struct FastGuestMemCache {
+    u64 gen;
+    u32 next;
+    u64 last_begin;
+    u64 last_end;
+    u64 slot_begin[8];
+    u64 slot_end[8];
+};
+thread_local FastGuestMemCache t_fast_guest_mem{};
+
+inline void RefreshFastGuestMemCache() {
+    const u64 cur_gen = hle::memory::MappingGeneration();
+    if (t_fast_guest_mem.gen != cur_gen) {
+        t_fast_guest_mem.gen = cur_gen;
+        t_fast_guest_mem.next = 0;
+        t_fast_guest_mem.last_begin = 0;
+        t_fast_guest_mem.last_end = 0;
+        for (u32 i = 0; i < 8; ++i) {
+            t_fast_guest_mem.slot_begin[i] = 0;
+            t_fast_guest_mem.slot_end[i] = 0;
+        }
+    }
+}
+
+__declspec(noinline) bool IsFastGuestReadableSlow(u64 src, u64 end) {
+    RefreshFastGuestMemCache();
+    for (u32 i = 0; i < 8; ++i) {
+        if (src >= t_fast_guest_mem.slot_begin[i] && end <= t_fast_guest_mem.slot_end[i]) {
+            t_fast_guest_mem.last_begin = t_fast_guest_mem.slot_begin[i];
+            t_fast_guest_mem.last_end = t_fast_guest_mem.slot_end[i];
+            return true;
+        }
+    }
+    u64 m_begin = 0, m_end = 0;
+    if (hle::memory::FindGuestMapping(src, &m_begin, &m_end) && end <= m_end) {
+        t_fast_guest_mem.last_begin = m_begin;
+        t_fast_guest_mem.last_end = m_end;
+        const u32 idx = t_fast_guest_mem.next++ & 7u;
+        t_fast_guest_mem.slot_begin[idx] = m_begin;
+        t_fast_guest_mem.slot_end[idx] = m_end;
+        return true;
+    }
+    return false;
+}
+
+inline bool IsFastGuestReadable(u64 src, u64 bytes) {
+    if (src < 0x10000 || bytes > (64u << 20)) {
+        return false;
+    }
+    const u64 end = src + bytes;
+    if (end < src) {
+        return false;
+    }
+    if (src >= t_fast_guest_mem.last_begin && end <= t_fast_guest_mem.last_end) {
+        return true;
+    }
+    return IsFastGuestReadableSlow(src, end);
+}
+
 // Copia memoria do jogo sem VirtualQuery; endereco invalido devolve false em vez de derrubar.
 inline bool SafeCopyFast(void* dst, u64 src, u64 bytes) {
     if (src < 0x10000 || bytes > (64u << 20)) {
         return false;
     }
+    if (IsFastGuestReadable(src, bytes)) {
+        std::memcpy(dst, reinterpret_cast<const void*>(src), bytes);
+        return true;
+    }
     return SafeCopyInner(dst, src, bytes);
 }
 
 inline bool SafeCopyFast16(void* dst, u64 src) {
-    return src >= 0x10000 && SafeCopyInner16(dst, src);
+    if (src < 0x10000) {
+        return false;
+    }
+    if (IsFastGuestReadable(src, 16)) {
+        std::memcpy(dst, reinterpret_cast<const void*>(src), 16);
+        return true;
+    }
+    return SafeCopyInner16(dst, src);
 }
 
 inline bool SafeCopyFast32(void* dst, u64 src) {
-    return src >= 0x10000 && SafeCopyInner32(dst, src);
+    if (src < 0x10000) {
+        return false;
+    }
+    if (IsFastGuestReadable(src, 32)) {
+        std::memcpy(dst, reinterpret_cast<const void*>(src), 32);
+        return true;
+    }
+    return SafeCopyInner32(dst, src);
 }
 
 bool SafeCopy(void* dst, u64 src, u64 bytes) {
@@ -2241,7 +2321,10 @@ u64 g_tex_spike_frames = 0;
 u64 g_tex_sync_count = 0, g_tex_sync_deferred = 0, g_tex_sync_frames = 0;
 double g_tex_sync_ms = 0, g_tex_sync_worst_ms = 0, g_tex_sync_worst_frame_ms = 0;
 
-u64 EnsureGuestTexture(const GuestTexture& texture) {
+u64 EnsureGuestTexture(const GuestTexture& texture, u64* out_next_check = nullptr) {
+    if (out_next_check) {
+        *out_next_check = g_texture_frame + 1;
+    }
     auto& renderer = render::VulkanRenderer::Instance();
     static std::unordered_map<u64, GuestTexture> descriptors;
     u64 key = 0;
@@ -2276,7 +2359,9 @@ u64 EnsureGuestTexture(const GuestTexture& texture) {
         }
         return hash;
     };
-    if (texture.address == g_icon_address.load(std::memory_order_relaxed) && g_texture_frame >= g_icon_next_check) {
+    const u64 icon_addr = g_icon_address.load(std::memory_order_relaxed);
+    const bool is_icon_sheet = texture.address == icon_addr;
+    if (is_icon_sheet && g_texture_frame >= g_icon_next_check) {
         // Fase 62: o controle (ou a opcao) mudou: a folha de icones que esta na GPU e reescrita com a outra plataforma
         g_icon_next_check = g_texture_frame + 30;
         const int wanted = WantedIconPlatform();
@@ -2313,7 +2398,8 @@ u64 EnsureGuestTexture(const GuestTexture& texture) {
             level0_bytes = static_cast<u64>(texture.pitch) * texture.height * texture.depth * element;
         }
     }
-    if (!renderer.HasTexture(key) && g_async_textures.load(std::memory_order_relaxed) && !small_linear) {
+    bool has_tex = renderer.HasTexture(key);
+    if (!has_tex && g_async_textures.load(std::memory_order_relaxed) && !small_linear) {
         if (TexFailedBlocked(key, texture.address, level0_bytes)) {
             return 0; // aguarda backoff de nova tentativa
         }
@@ -2334,6 +2420,9 @@ u64 EnsureGuestTexture(const GuestTexture& texture) {
                 Tracked& state = tracked[key];
                 state.sample = sample;
                 state.next_frame = g_texture_frame + 20 + (key >> 12) % 20;
+                if (out_next_check) {
+                    *out_next_check = is_icon_sheet ? (g_texture_frame + 1) : state.next_frame;
+                }
                 ++g_vk_stats.textures_uploaded;
             } else {
                 ++g_vk_stats.textures_failed;
@@ -2355,7 +2444,7 @@ u64 EnsureGuestTexture(const GuestTexture& texture) {
         g_tex_pending_key = key;
         return kTexturePending;
     }
-    if (!renderer.HasTexture(key)) {
+    if (!has_tex) {
         const InlineTexClock clock{&g_tex_inline_ms}; // Fase 61 (medicao)
         ++g_tex_inline_count;
         render::TextureData data;
@@ -2375,12 +2464,16 @@ u64 EnsureGuestTexture(const GuestTexture& texture) {
                         static_cast<unsigned long long>(data.bytes));
         }
         if (sent) {
+            has_tex = true;
             ++g_vk_stats.textures_uploaded;
             Tracked& state = tracked[key];
             state.sample = sample;
             state.next_frame = g_texture_frame + 20 + (key >> 12) % 20;
             if (small_linear) {
                 dynamic[key] = {hash_of(pixels), g_texture_frame};
+            }
+            if (out_next_check) {
+                *out_next_check = (small_linear || is_icon_sheet) ? (g_texture_frame + 1) : state.next_frame;
             }
         } else {
             ++g_vk_stats.textures_failed;
@@ -2467,8 +2560,13 @@ u64 EnsureGuestTexture(const GuestTexture& texture) {
                 }
             }
         }
+        if (out_next_check) {
+            *out_next_check = (is_icon_sheet || g_tex_hot_linear.count(key)) ? (g_texture_frame + 1) : state.next_frame;
+        }
+    } else if (out_next_check) {
+        *out_next_check = is_icon_sheet ? (g_texture_frame + 1) : ~0ull;
     }
-    return renderer.HasTexture(key) ? key : 0;
+    return has_tex ? key : 0;
 }
 
 void DrainTextureResults(double budget_ms);
@@ -2618,6 +2716,10 @@ struct GamePairInfo {
     // 1.9.1: buffer do VS que e o g_CameraVS_CB (matriz de camera; assets/shaders_aot/cameras.tsv), -1 = nenhum
     int camera_resource = -1;
     u32 camera_offset = 0;
+    // Partition indices for resources sorted by kind: [0, buffer_res_end) = kBuffer,
+    // [buffer_res_end, image_res_end) = kImage, [image_res_end, size) = kSampler.
+    u32 buffer_res_end = 0;
+    u32 image_res_end = 0;
 };
 // Um par tem VARIANTES (Fase 20): o mesmo VS aparece com fetch shaders e formatos de vertice
 // diferentes, e o recompilador especializa o SPIR-V para eles. A assinatura junta o conteudo do
@@ -3453,83 +3555,101 @@ PatchProjResult PatchProjection(u8* data, u32 bytes, float sx, float sy, float j
     bool keep_decided = false;
     bool proj_m_saved = false;
     static const bool dbg_proj = std::getenv("LD_DBG_PROJ") != nullptr;
-    for (u32 i = 0; i + 16 <= count; i += 4) {
-        float* m = f + i;
-        if (dbg_proj) { // DIAGNOSTICO (LD_DBG_PROJ=1): matrizes com coluna w (perspectiva) que NAO sao reconhecidas
-            const float l3 = m[3] * m[3] + m[7] * m[7] + m[11] * m[11];
-            if (l3 > 1e-4f && std::isfinite(l3)) {
-                const float a = std::sqrt(m[0] * m[0] + m[4] * m[4] + m[8] * m[8]);
-                const float b = std::sqrt(m[1] * m[1] + m[5] * m[5] + m[9] * m[9]);
-                const bool ok = l3 > 0.98f && l3 < 1.02f && b > 0.2f && b < 50.0f && std::fabs(a / b - 0.5625f) <= 0.004f;
-                if (!ok && b > 0.0f) {
-                    static std::mutex dbg_mutex;
-                    static std::set<std::pair<int, int>> seen;
-                    std::lock_guard lock(dbg_mutex);
-                    if (seen.size() < 40 && seen.insert({static_cast<int>(std::sqrt(l3) * 20.0f), static_cast<int>(a / b * 100.0f)}).second) {
-                        std::printf("[DBG-PROJ] unrecognized perspective at +%u of %u bytes: |w| %.3f P00/P11 %.4f P11 %.3f | %.3f %.3f %.3f %.3f\n",
-                                    i * 4, bytes, std::sqrt(l3), a / b, b, m[3], m[7], m[11], m[15]);
+    if (count >= 16) {
+        float w0 = f[3] * f[3], w1 = f[7] * f[7];
+        for (u32 i = 0; i + 16 <= count; i += 4) {
+            const float w2 = f[i + 11] * f[i + 11];
+            const float l3_fast = w0 + w1 + w2;
+            w0 = w1;
+            w1 = w2;
+            if (!dbg_proj && !(l3_fast > 0.98f && l3_fast < 1.02f)) {
+                continue;
+            }
+            float* m = f + i;
+            if (dbg_proj) { // DIAGNOSTICO (LD_DBG_PROJ=1): matrizes com coluna w (perspectiva) que NAO sao reconhecidas
+                const float l3 = l3_fast;
+                if (l3 > 1e-4f && std::isfinite(l3)) {
+                    const float a = std::sqrt(m[0] * m[0] + m[4] * m[4] + m[8] * m[8]);
+                    const float b = std::sqrt(m[1] * m[1] + m[5] * m[5] + m[9] * m[9]);
+                    const bool ok = l3 > 0.98f && l3 < 1.02f && b > 0.2f && b < 50.0f && std::fabs(a / b - 0.5625f) <= 0.004f;
+                    if (!ok && b > 0.0f) {
+                        static std::mutex dbg_mutex;
+                        static std::set<std::pair<int, int>> seen;
+                        std::lock_guard lock(dbg_mutex);
+                        if (seen.size() < 40 && seen.insert({static_cast<int>(std::sqrt(l3) * 20.0f), static_cast<int>(a / b * 100.0f)}).second) {
+                            std::printf("[DBG-PROJ] unrecognized perspective at +%u of %u bytes: |w| %.3f P00/P11 %.4f P11 %.3f | %.3f %.3f %.3f %.3f\n",
+                                        i * 4, bytes, std::sqrt(l3), a / b, b, m[3], m[7], m[11], m[15]);
+                        }
                     }
                 }
             }
-        }
-        float l0 = 0.0f, l1 = 0.0f;
-        if (!IsPerspectiveMatrix(m, &l0, &l1)) {
-            continue;
-        }
-        // 16:9 (alargada aqui) ou ja na proporcao da tela (a camera do jogo com InstallWideCamera: P00 / P11 = 0.5625 * sx)
-        const bool native = sx < 0.995f && std::fabs(l0 / (l1 * 0.5625f * sx) - 1.0f) <= 0.007f;
-        if (!native && std::fabs(l0 / l1 - 0.5625f) > 0.004f) {
-            continue;
-        }
-        if (!keep_decided) {
-            keep_decided = true;
-            res.has_proj = true;
-            res.is_ui_camera =
-                std::fabs(m[1]) + std::fabs(m[2]) + std::fabs(m[4]) + std::fabs(m[6]) + std::fabs(m[8]) + std::fabs(m[9]) <= 1e-4f &&
-                std::fabs(m[12]) + std::fabs(m[13]) <= 1e-4f;
-            if (sx < 1.0f) {
-                keep_16x9 = CoversWideScreenAt(m, native, ui_ctx.pos_address, ui_ctx.pos_stride, ui_ctx.pos_format, ui_ctx.first, ui_ctx.end, sx,
-                                               ui_ctx.world) ||
-                            CameraAttachedAt(m, sx, ui_ctx.world);
+            float l0 = 0.0f, l1 = 0.0f;
+            if (!IsPerspectiveMatrix(m, &l0, &l1)) {
+                continue;
             }
-            res.keep_16x9 = keep_16x9;
-        }
-        if (keep_16x9) {
-            for (u32 row = 0; native && row < 4; ++row) {
-                m[row * 4] /= sx;
+            // 16:9 (alargada aqui) ou ja na proporcao da tela (a camera do jogo com InstallWideCamera: P00 / P11 = 0.5625 * sx)
+            const bool native = sx < 0.995f && std::fabs(l0 / (l1 * 0.5625f * sx) - 1.0f) <= 0.007f;
+            if (!native && std::fabs(l0 / l1 - 0.5625f) > 0.004f) {
+                continue;
             }
-            i += 12;
-            continue;
-        }
-        const bool is_ui_camera = ClassifyHudCamera(m, is_ldr_target, is_hdr_target);
-        if (!is_ui_camera) {
-            res.world_camera = true;
-        }
-        const bool is_hud_proj = is_ui_camera || (!g_frame_scene_proj_valid && !native);
-        for (u32 row = 0; !native && row < 4; ++row) {
-            m[row * 4] *= sx;
-            m[row * 4 + 1] *= sy;
-        }
-        if (!proj_m_saved && !is_ui_camera) {
-            std::memcpy(res.proj_m, m, sizeof(res.proj_m));
-            proj_m_saved = true;
-        }
-        if (camera && depth && !is_ui_camera) {
-            render::NoteSceneCamera(m, depth);
-            camera = false; // so a primeira (vs_viewProj)
-        }
-        if (!is_ui_camera && (jx != 0.0f || jy != 0.0f)) {
-            for (u32 row = 0; row < 4; ++row) {
-                m[row * 4] += jx * m[row * 4 + 3];
-                m[row * 4 + 1] += jy * m[row * 4 + 3];
+            if (!keep_decided) {
+                keep_decided = true;
+                res.has_proj = true;
+                res.is_ui_camera =
+                    std::fabs(m[1]) + std::fabs(m[2]) + std::fabs(m[4]) + std::fabs(m[6]) + std::fabs(m[8]) + std::fabs(m[9]) <= 1e-4f &&
+                    std::fabs(m[12]) + std::fabs(m[13]) <= 1e-4f;
+                if (sx < 1.0f) {
+                    keep_16x9 = CoversWideScreenAt(m, native, ui_ctx.pos_address, ui_ctx.pos_stride, ui_ctx.pos_format, ui_ctx.first, ui_ctx.end, sx,
+                                                   ui_ctx.world) ||
+                                CameraAttachedAt(m, sx, ui_ctx.world);
+                }
+                res.keep_16x9 = keep_16x9;
+            }
+            if (keep_16x9) {
+                for (u32 row = 0; native && row < 4; ++row) {
+                    m[row * 4] /= sx;
+                }
+                i += 12;
+                if (i + 20 <= count) {
+                    w0 = f[i + 7] * f[i + 7];
+                    w1 = f[i + 11] * f[i + 11];
+                }
+                continue;
+            }
+            const bool is_ui_camera = ClassifyHudCamera(m, is_ldr_target, is_hdr_target);
+            if (!is_ui_camera) {
+                res.world_camera = true;
+            }
+            const bool is_hud_proj = is_ui_camera || (!g_frame_scene_proj_valid && !native);
+            for (u32 row = 0; !native && row < 4; ++row) {
+                m[row * 4] *= sx;
+                m[row * 4 + 1] *= sy;
+            }
+            if (!proj_m_saved && !is_ui_camera) {
+                std::memcpy(res.proj_m, m, sizeof(res.proj_m));
+                proj_m_saved = true;
+            }
+            if (camera && depth && !is_ui_camera) {
+                render::NoteSceneCamera(m, depth);
+                camera = false; // so a primeira (vs_viewProj)
+            }
+            if (!is_ui_camera && (jx != 0.0f || jy != 0.0f)) {
+                for (u32 row = 0; row < 4; ++row) {
+                    m[row * 4] += jx * m[row * 4 + 3];
+                    m[row * 4 + 1] += jy * m[row * 4 + 3];
+                }
+            }
+            RememberProjection(l0, l1, native);
+            g_aspect_last.store((static_cast<u64>(std::bit_cast<u32>(l0)) << 32) | std::bit_cast<u32>(l1), std::memory_order_relaxed);
+            if (is_hud_proj) {
+                res.narrowed_ui_proj = true;
+            }
+            i += 12; // a matriz inteira ja foi vista
+            if (i + 20 <= count) {
+                w0 = f[i + 7] * f[i + 7];
+                w1 = f[i + 11] * f[i + 11];
             }
         }
-        RememberProjection(l0, l1, native);
-        g_aspect_last.store((static_cast<u64>(std::bit_cast<u32>(l0)) << 32) | std::bit_cast<u32>(l1), std::memory_order_relaxed);
-        if (is_hud_proj) {
-            res.narrowed_ui_proj = true;
-        }
-        i += 12; // a matriz inteira ja foi vista
     }
     if ((sx == 1.0f && sy == 1.0f && jx == 0.0f && jy == 0.0f) || keep_16x9) {
         return res;
@@ -3578,11 +3698,8 @@ PatchProjResult PatchProjection(u8* data, u32 bytes, float sx, float sy, float j
     if (!ac.count) {
         return res;
     }
-    for (u32 i = 0; i + 2 <= count; i += 2) {
-        const float a = f[i], b = f[i + 1];
-        if (!(a >= ac.min_inv0 && a <= ac.max_inv0 && b >= ac.min_inv1 && b <= ac.max_inv1)) {
-            continue;
-        }
+    auto patch_inv_pair = [&](u32 idx) {
+        const float a = f[idx], b = f[idx + 1];
         bool match = false, native = false;
         for (u32 k = 0; k < ac.count && !match; ++k) {
             match = std::fabs(a * ac.known[k][0] - 1.0f) < 0.002f && std::fabs(b * ac.known[k][1] - 1.0f) < 0.002f;
@@ -3590,16 +3707,40 @@ PatchProjResult PatchProjection(u8* data, u32 bytes, float sx, float sy, float j
         }
         if (match) {
             if (!native) {
-                f[i] /= sx;
-                f[i + 1] /= sy;
+                f[idx] /= sx;
+                f[idx + 1] /= sy;
             }
-            if ((jx != 0.0f || jy != 0.0f) && offset_mode && i % 4 == 0 && i + 4 <= count && std::fabs(f[i + 2]) < 0.05f &&
-                std::fabs(f[i + 3]) < 0.05f) {
-                const float px = offset_mode >= 3 ? f[i] : 1.0f, py = offset_mode >= 3 ? f[i + 1] : 1.0f; // 1 / (P00*sx), 1 / (P11*sy)
+            if ((jx != 0.0f || jy != 0.0f) && offset_mode && idx % 4 == 0 && idx + 4 <= count && std::fabs(f[idx + 2]) < 0.05f &&
+                std::fabs(f[idx + 3]) < 0.05f) {
+                const float px = offset_mode >= 3 ? f[idx] : 1.0f, py = offset_mode >= 3 ? f[idx + 1] : 1.0f; // 1 / (P00*sx), 1 / (P11*sy)
                 const float sign = offset_mode == 2 || offset_mode == 3 ? -1.0f : 1.0f;
-                f[i + 2] = sign * jx * px;
-                f[i + 3] = sign * jy * py;
+                f[idx + 2] = sign * jx * px;
+                f[idx + 3] = sign * jy * py;
             }
+        }
+    };
+    const __m128 v_min = _mm_setr_ps(ac.min_inv0, ac.min_inv1, ac.min_inv0, ac.min_inv1);
+    const __m128 v_max = _mm_setr_ps(ac.max_inv0, ac.max_inv1, ac.max_inv0, ac.max_inv1);
+    u32 i = 0;
+    for (; i + 4 <= count; i += 4) {
+        const __m128 v = _mm_loadu_ps(f + i);
+        const int mask = _mm_movemask_ps(_mm_and_ps(_mm_cmpge_ps(v, v_min), _mm_cmple_ps(v, v_max)));
+        if (((mask & 0x3) == 0x3) | ((mask & 0xC) == 0xC)) {
+            if ((mask & 0x3) == 0x3) {
+                patch_inv_pair(i);
+            }
+            if ((mask & 0xC) == 0xC) {
+                const float a2 = f[i + 2], b2 = f[i + 3];
+                if (a2 >= ac.min_inv0 && a2 <= ac.max_inv0 && b2 >= ac.min_inv1 && b2 <= ac.max_inv1) {
+                    patch_inv_pair(i + 2);
+                }
+            }
+        }
+    }
+    if (i + 2 <= count) {
+        const float a = f[i], b = f[i + 1];
+        if (a >= ac.min_inv0 && a <= ac.max_inv0 && b >= ac.min_inv1 && b <= ac.max_inv1) {
+            patch_inv_pair(i);
         }
     }
     return res;
@@ -3863,6 +4004,20 @@ void LoadGamePair(u64 vs_hash, u64 ps_hash, u64 signature, const u32* cntl, Game
         if (resource.kind == render::GamePairLayout::kImage) {
             resource.view_type = view_types.count(resource.binding) ? view_types[resource.binding] : 0;
         }
+    }
+    std::stable_sort(info->resources.begin(), info->resources.end(),
+                     [](const GamePairInfo::Resource& a, const GamePairInfo::Resource& b) {
+                         return static_cast<u32>(a.kind) < static_cast<u32>(b.kind);
+                     });
+    info->buffer_res_end = 0;
+    while (info->buffer_res_end < info->resources.size() &&
+           info->resources[info->buffer_res_end].kind == render::GamePairLayout::kBuffer) {
+        ++info->buffer_res_end;
+    }
+    info->image_res_end = info->buffer_res_end;
+    while (info->image_res_end < info->resources.size() &&
+           info->resources[info->image_res_end].kind == render::GamePairLayout::kImage) {
+        ++info->image_res_end;
     }
     AssignCameraResource(vs_hash, info);
     slow.Mark(2);
@@ -4336,17 +4491,22 @@ void DrainPairResults() {
 }
 
 GamePairInfo* FindGamePair(u64 vs_address, u64 ps_address, u64 signature) {
-    static u64 last_vs = 0, last_ps = 0, last_signature = 0;
-    static GamePairInfo* last = nullptr;
-    if (vs_address == last_vs && ps_address == last_ps && signature == last_signature && last) {
-        return last;
+    struct PairCacheSlot {
+        u64 vs = 0, ps = 0, sig = 0;
+        GamePairInfo* info = nullptr;
+    };
+    static PairCacheSlot direct[1024]{};
+    const u64 h = (vs_address >> 4) ^ ((ps_address >> 4) * 0x9E3779B97F4A7C15ull) ^ (signature * 0xBF58476D1CE4E5B9ull);
+    PairCacheSlot& slot = direct[(h ^ (h >> 20) ^ (h >> 40)) & 1023u];
+    if (slot.info && slot.vs == vs_address && slot.ps == ps_address && slot.sig == signature) {
+        return slot.info;
     }
-    last_vs = vs_address;
-    last_ps = ps_address;
-    last_signature = signature;
     const auto known = g_game_pair_by_address.find({vs_address, ps_address, signature});
     if (known != g_game_pair_by_address.end()) {
-        return last = known->second;
+        if (known->second) {
+            slot = {vs_address, ps_address, signature, known->second};
+        }
+        return known->second;
     }
     GamePairInfo* info = nullptr;
     const u64 vs_hash = ContentHashOfShader(0, vs_address), ps_hash = ContentHashOfShader(1, ps_address); // 0 = VS, 1 = PS
@@ -4411,7 +4571,10 @@ GamePairInfo* FindGamePair(u64 vs_address, u64 ps_address, u64 signature) {
         info = &it->second;
     }
     g_game_pair_by_address[{vs_address, ps_address, signature}] = info;
-    return last = info;
+    if (info) {
+        slot = {vs_address, ps_address, signature, info};
+    }
+    return info;
 }
 
 // Fetch shader de um draw: atributos (pelo decodificador do dumper), o codigo ate o s_setpc (vai
@@ -4423,9 +4586,19 @@ struct FetchInfo {
 };
 
 const FetchInfo* FindFetch(u64 pointer) {
+    struct FetchCacheSlot {
+        u64 pointer = 0;
+        const FetchInfo* info = nullptr;
+    };
+    static FetchCacheSlot direct[256]{};
+    FetchCacheSlot& slot = direct[((pointer >> 4) ^ (pointer >> 12)) & 255u];
+    if (slot.info && slot.pointer == pointer) {
+        return slot.info;
+    }
     static std::unordered_map<u64, FetchInfo> cache; // os fetch shaders nao mudam depois de gerados
     const auto cached = cache.find(pointer);
     if (cached != cache.end()) {
+        slot = {pointer, &cached->second};
         return &cached->second;
     }
     FetchInfo fetch;
@@ -4446,7 +4619,9 @@ const FetchInfo* FindFetch(u64 pointer) {
         }
         fetch.code = std::move(code);
     }
-    return &(cache[pointer] = std::move(fetch));
+    const FetchInfo* res = &(cache[pointer] = std::move(fetch));
+    slot = {pointer, res};
+    return res;
 }
 
 // ===================== cache de geometria (Fase 21) =====================
@@ -4465,6 +4640,7 @@ struct CachedGeometry {
     u32 max_index = ~0u, max_count = 0, min_index = 0;
     u32 changes = 0;
     bool dynamic = false;
+    u64 max_needed = 0; // high-water mark seen across submeshes so promotion uploads once instead of O(N^2)
     u64 sampled_gen = 0, sampled = 0; // Fase 59: amostra ja tirada neste frame (varios draws, mesmo buffer)
 };
 std::unordered_map<u64, CachedGeometry> g_geometry_cache; // por endereco do jogo (Fase 59: hash, era arvore)
@@ -4533,6 +4709,10 @@ inline bool SafeSampleFast(u64 address, u64 bytes, u64* out) {
     if (address < 0x10000) {
         return false;
     }
+    if (IsFastGuestReadable(address, bytes)) {
+        *out = RawSample(reinterpret_cast<const u8*>(address), bytes);
+        return true;
+    }
     return SampleInner(address, bytes, out);
 }
 
@@ -4544,16 +4724,22 @@ GeomFastSlot g_geom_fast[2048]{};
 u64 g_geom_fast_gen = 1;
 
 // Per-Submit CB deduplication cache (maps (guest address, bytes, projection_patch) -> already-uploaded g.storage offset).
+// Kept compact (32 B/slot -> 128 KiB for 4096 slots, L2-resident); rare 64 B camera/world matrices live in a side pool.
 // Invalidated at every Submit() entry, FlushDma(), and overlapping kOpWriteData.
 struct CbCacheSlot {
     u64 gen = 0;
     u64 address = 0;
+    u64 storage_offset = ~0ull;
     u32 bytes = 0;
     u8 flags = 0; // bit 0: projection_patch, bit 1: is_affine_64, bit 2: has_proj, bit 3: is_ui_camera
-    u64 storage_offset = ~0ull;
-    float proj_m[16]{};
+    u8 pad = 0;
+    u16 proj_idx = 0xFFFFu;
 };
-CbCacheSlot g_cb_cache[2048]{};
+constexpr u32 kCbCacheSlots = 4096;
+constexpr u32 kCbProjPoolSize = 512;
+CbCacheSlot g_cb_cache[kCbCacheSlots]{};
+float g_cb_proj_pool[kCbProjPoolSize][16]{};
+u32 g_cb_proj_count = 0;
 u64 g_submit_cb_gen = 1;
 u64 g_cb_min_addr = ~0ull;
 u64 g_cb_max_addr = 0;
@@ -4582,6 +4768,7 @@ IdxRingCacheSlot g_idx_ring_cache[1024]{};
 
 inline void InvalidateCbCache() {
     ++g_submit_cb_gen;
+    g_cb_proj_count = 0;
     g_cb_min_addr = ~0ull;
     g_cb_max_addr = 0;
 }
@@ -4607,20 +4794,26 @@ inline void InvalidateCachesOnMemoryWrite(u64 dst, u64 bytes) {
     }
 }
 
-// Per-frame T# descriptor resolution cache (eliminates ~20,000 HasRenderTarget/HasTexture mutex locks per frame).
+// Cross-frame T# descriptor resolution cache (eliminates ~1,500-2,000 HasRenderTarget/HasTexture mutex locks per frame).
+// Each slot records `next_check_frame` (from EnsureGuestTexture's periodic check schedule, or ~0ull for render targets)
+// so static tiled textures hit across frames while dynamic small-linear textures still re-check every frame.
 struct TsharpCacheSlot {
     u64 gen = 0;
+    u64 next_check_frame = 0;
+    u64 texture_key = 0;
     u32 words[8]{};
     u32 view_type = 0;
     bool is_target = false;
-    u64 texture_key = 0;
 };
-TsharpCacheSlot g_tsharp_cache[2048]{};
+constexpr u32 kTsharpCacheSlots = 4096;
+TsharpCacheSlot g_tsharp_cache[kTsharpCacheSlots]{};
 u64 g_tsharp_cache_gen = 1;
-u64 g_tsharp_cache_frame = ~0ull;
 u64 g_tsharp_cache_tex_sync = 0;
 u64 g_tsharp_cache_tex_async = 0;
 u64 g_tsharp_cache_tex_evicted = 0;
+u64 g_tsharp_cache_target_gen = 0;
+u64 g_tsharp_cache_icon_addr = 0;
+bool g_tsharp_cache_tex_refresh = true;
 
 // Resolve um buffer do jogo. `needed` e o trecho que este draw usa a partir de `address`; `whole`
 // e o maximo que o descritor declara (os V# do jogo costumam declarar muito mais que a malha).
@@ -4699,6 +4892,9 @@ bool ResolveGeometry(u64 address, u64 whole, u64 needed, u64 skip, u8* scratch, 
     }
     CachedGeometry& entry = *entry_ptr;
     *entry_out = entry_ptr;
+    if (needed > entry.max_needed) {
+        entry.max_needed = needed;
+    }
     if (entry.dynamic) {
         return copy_to_ring();
     }
@@ -4796,7 +4992,7 @@ bool ResolveGeometry(u64 address, u64 whole, u64 needed, u64 skip, u8* scratch, 
     }
     const render::HitchClock hitch(render::HitchClock::kGeometry); // Fase 59
     const GeometrySpend spend; // Fase 61
-    u64 extent = std::max(needed, entry.bytes); // sem folga: memoria alem do que os draws usam pode ser de outro buffer
+    u64 extent = std::max({needed, entry.bytes, entry.max_needed}); // upload full high-water extent seen across submeshes in one shot
     u8* const work = room_for(extent);
     if (!SafeCopyFast(work, address, extent)) {
         extent = needed;
@@ -4836,13 +5032,36 @@ std::map<std::tuple<u64, u32, u32>, TargetSize> g_display_target_sizes;
 // como faixas na borda). O tamanho do T# passa a mandar; o alvo e recriado com ele.
 std::map<u64, TargetSize> g_target_hints;
 
+struct TargetSizeCacheSlot {
+    u64 gen = 0;
+    u64 address = 0;
+    u32 raw_pitch = 0, raw_slice = 0;
+    TargetSize size{};
+};
+TargetSizeCacheSlot g_target_size_cache[64]{};
+u64 g_target_size_cache_gen = 1;
+
 void NoteTargetHint(u64 address, u32 width, u32 height) {
+    const auto it = g_target_hints.find(address);
+    if (it != g_target_hints.end() && it->second.width == width && it->second.height == height) {
+        return;
+    }
     g_target_hints[address] = {width, height};
+    ++g_target_size_cache_gen;
 }
 
 TargetSize DecideTargetSize(u64 address, u32 raw_pitch, u32 raw_slice, u32 padded_width, u32 padded_height) {
+    const u32 slot_idx = static_cast<u32>(((address >> 8) ^ (raw_pitch * 31u) ^ (raw_slice * 131u)) & 63u);
+    TargetSizeCacheSlot& slot = g_target_size_cache[slot_idx];
+    if (slot.gen == g_target_size_cache_gen && slot.address == address && slot.raw_pitch == raw_pitch && slot.raw_slice == raw_slice) {
+        return slot.size;
+    }
+    auto store = [&](TargetSize s) {
+        slot = {g_target_size_cache_gen, address, raw_pitch, raw_slice, s};
+        return s;
+    };
     const auto key = std::make_tuple(address, raw_pitch, raw_slice);
-    if (const auto display = g_display_target_sizes.find(key); display != g_display_target_sizes.end()) return display->second;
+    if (const auto display = g_display_target_sizes.find(key); display != g_display_target_sizes.end()) return store(display->second);
     if (!g_target_sizes.contains(key)) {
         TargetSize display{};
         if (videoout::RegisteredBufferSize(address, &display.width, &display.height) &&
@@ -4850,7 +5069,7 @@ TargetSize DecideTargetSize(u64 address, u32 raw_pitch, u32 raw_slice, u32 padde
             display.width * 2 > padded_width && display.height * 2 > padded_height) {
             // O registro do VideoOut define a superficie, mesmo se um passe desenhar apenas um retangulo.
             g_display_target_sizes.emplace(key, display);
-            return display;
+            return store(display);
         }
     }
     if (const auto hint = g_target_hints.find(address);
@@ -4861,10 +5080,10 @@ TargetSize DecideTargetSize(u64 address, u32 raw_pitch, u32 raw_slice, u32 padde
         // quem os amostrava com UV 0..1 lia metade da imagem mais uma faixa preta.
         // (o buffer de profundidade de 1920 de largura vem com pitch 2048: a folga chega a 128 pixels)
         g_target_sizes[key] = hint->second;
-        return hint->second;
+        return store(hint->second);
     }
     if (const auto known = g_target_sizes.find(key); known != g_target_sizes.end()) {
-        return known->second;
+        return store(known->second);
     }
     float vp[4]; // xscale, xoffset, yscale, yoffset
     std::memcpy(vp, &g_ctx_track[0x10F], sizeof(vp));
@@ -4886,7 +5105,7 @@ TargetSize DecideTargetSize(u64 address, u32 raw_pitch, u32 raw_slice, u32 padde
         }
     }
     g_target_sizes[key] = size;
-    return size;
+    return store(size);
 }
 
 // Formato de um alvo de cor: CB_COLORn_INFO.format (5 bits) e number_type (0 unorm, 6 sRGB, 7 float).
@@ -4968,7 +5187,7 @@ u64 g_sub_ns[5] = {};
 void QueueLiveSnapshot(u64 vs_address, u64 ps_address, u64 signature, GamePairInfo* info); // definida depois dos retratos
 bool LiveCompileNow(u64 vs_address, u64 ps_address, u64 signature, GamePairInfo* info); // Fase 56
 
-void SubmitDrawToVulkan(u32 opcode, const u32* body, u32 body_dwords) {
+void SubmitDrawToVulkan(u32 opcode, const u32* body, u32 body_dwords, s32 captured_fetch_sgpr) {
     u64 lap_t = Ticks();
     auto& renderer = render::VulkanRenderer::Instance();
     if (!g_vulkan_draws.load(std::memory_order_relaxed) || !g_game_shaders.load(std::memory_order_relaxed) ||
@@ -4976,14 +5195,21 @@ void SubmitDrawToVulkan(u32 opcode, const u32* body, u32 body_dwords) {
         return;
     }
     const runtime::GuardedReadScope draw_guard;
+    RefreshFastGuestMemCache();
     const u64 cur_async_tex = g_tex_async_uploaded.load(std::memory_order_relaxed);
     const u64 cur_evicted_tex = renderer.TexturesEvicted();
-    if (g_tsharp_cache_frame != g_texture_frame || g_tsharp_cache_tex_sync != g_tex_sync_count ||
-        g_tsharp_cache_tex_async != cur_async_tex || g_tsharp_cache_tex_evicted != cur_evicted_tex) {
-        g_tsharp_cache_frame = g_texture_frame;
+    const u64 cur_target_gen = renderer.TargetGeneration();
+    const u64 cur_icon_addr = g_icon_address.load(std::memory_order_relaxed);
+    const bool cur_tex_refresh = g_texture_refresh.load(std::memory_order_relaxed);
+    if (g_tsharp_cache_tex_sync != g_tex_sync_count || g_tsharp_cache_tex_async != cur_async_tex ||
+        g_tsharp_cache_tex_evicted != cur_evicted_tex || g_tsharp_cache_target_gen != cur_target_gen ||
+        g_tsharp_cache_icon_addr != cur_icon_addr || g_tsharp_cache_tex_refresh != cur_tex_refresh) {
         g_tsharp_cache_tex_sync = g_tex_sync_count;
         g_tsharp_cache_tex_async = cur_async_tex;
         g_tsharp_cache_tex_evicted = cur_evicted_tex;
+        g_tsharp_cache_target_gen = cur_target_gen;
+        g_tsharp_cache_icon_addr = cur_icon_addr;
+        g_tsharp_cache_tex_refresh = cur_tex_refresh;
         ++g_tsharp_cache_gen;
     }
     VulkanDrawStats& stats = g_vk_stats;
@@ -5004,7 +5230,35 @@ void SubmitDrawToVulkan(u32 opcode, const u32* body, u32 body_dwords) {
         ++stats.size;
         return;
     }
-    render::GameDraw draw;
+    // Reuse thread_local GameDraw to avoid ~3 KiB zero-initialization of bindings/buffers/images/samplers per draw.
+    static thread_local render::GameDraw draw;
+    draw.pair = 0;
+    draw.binding_count = 0;
+    draw.attribute_count = 0;
+    draw.vertex_count = 0;
+    draw.index_data = nullptr;
+    draw.index_static_offset = ~0ull;
+    draw.index_ring_offset = ~0ull;
+    draw.index_count = 0;
+    draw.index_size = 2;
+    draw.base_vertex = 0;
+    draw.first_vertex = 0;
+    draw.instance_count = 1;
+    draw.buffer_count = 0;
+    draw.image_count = 0;
+    draw.sampler_count = 0;
+    draw.color_count = 0;
+    draw.has_depth = false;
+    draw.depth = {};
+    draw.clear_depth = false;
+    draw.count_depth_samples = false;
+    draw.clear_depth_value = 1.0f;
+    draw.stencil_control = 0;
+    draw.stencil_ref[0] = 0;
+    draw.stencil_ref[1] = 0;
+    draw.clear_stencil = false;
+    draw.clear_stencil_value = 0;
+    draw.world_camera = false;
     switch (g_prim_track) {
     case 1: draw.primitive = render::DrawCall::kPointList; break;
     case 2: draw.primitive = render::DrawCall::kLineList; break;
@@ -5208,11 +5462,14 @@ void SubmitDrawToVulkan(u32 opcode, const u32* body, u32 body_dwords) {
     const u64 ps_address = (static_cast<u64>(g_ps_track[0x08]) << 8) | (static_cast<u64>(g_ps_track[0x09] & 0xFF) << 40);
     // Variante do par: fetch shader deste draw + formato de cada atributo (lidos agora, usados
     // de novo mais abaixo).
-    const s32 fetch_sgpr = vs_address ? FetchSgprOfVertexShader(vs_address) : -1;
+    const s32 fetch_sgpr = captured_fetch_sgpr;
     const FetchInfo* fetch = nullptr;
     u64 signature = 0, canon = 0;
     std::array<u32, 16> vformats{};
     u32 vformat_count = 0;
+    u64 fetch_v_addr[16]{};
+    u32 fetch_v_words[16][4]{};
+    u32 fetch_v_count = 0;
     if (fetch_sgpr >= 0 && fetch_sgpr + 1 < 16) {
         fetch = FindFetch(vs_ud[fetch_sgpr] | (static_cast<u64>(vs_ud[fetch_sgpr + 1]) << 32));
         signature = fetch->hash;
@@ -5221,9 +5478,15 @@ void SubmitDrawToVulkan(u32 opcode, const u32* body, u32 body_dwords) {
             u32 words[4] = {};
             if (attribute.table_sgpr + 1 < 16) {
                 const u64 table = vs_ud[attribute.table_sgpr] | (static_cast<u64>(vs_ud[attribute.table_sgpr + 1]) << 32);
-                if (!SafeCopyFast16(words, table + attribute.dword_offset * 4ull)) {
+                const u64 v_addr = table + attribute.dword_offset * 4ull;
+                if (!SafeCopyFast16(words, v_addr)) {
                     ++stats.game_layout;
                     return;
+                }
+                if (fetch_v_count < 16) {
+                    fetch_v_addr[fetch_v_count] = v_addr;
+                    std::memcpy(fetch_v_words[fetch_v_count], words, 16);
+                    ++fetch_v_count;
                 }
             }
             signature = (signature ^ (words[3] & 0x7FFFF)) * 0x100000001B3ull;
@@ -5457,7 +5720,16 @@ void SubmitDrawToVulkan(u32 opcode, const u32* body, u32 body_dwords) {
         for (const auto& attribute : info->attributes) {
             u32 words[4];
             GuestVsharp v;
-            if (!SafeCopyFast(words, pointer_of(vs_ud, attribute.table_sgpr) + attribute.dword * 4ull, 16) || !ReadVsharp(words, &v)) {
+            const u64 v_addr = pointer_of(vs_ud, attribute.table_sgpr) + attribute.dword * 4ull;
+            bool copied = false;
+            for (u32 k = 0; k < fetch_v_count; ++k) {
+                if (fetch_v_addr[k] == v_addr) {
+                    std::memcpy(words, fetch_v_words[k], 16);
+                    copied = true;
+                    break;
+                }
+            }
+            if ((!copied && !SafeCopyFast16(words, v_addr)) || !ReadVsharp(words, &v)) {
                 ++stats.game_layout;
                 return;
             }
@@ -5565,7 +5837,7 @@ void SubmitDrawToVulkan(u32 opcode, const u32* body, u32 body_dwords) {
         }
     }
     size_t arena_bytes = 0;
-    u64 binding_bytes[8], binding_needed[8];
+    u64 binding_bytes[8], binding_needed[8], binding_ring_bytes[8];
     for (u32 b = 0; b < draw.binding_count; ++b) {
         if (bindings[b].step > 1) {
             // Fase 44: copia dos elementos + versao expandida (um elemento por instancia) no arena
@@ -5573,18 +5845,19 @@ void SubmitDrawToVulkan(u32 opcode, const u32* body, u32 body_dwords) {
             const u64 expanded = static_cast<u64>(instance_count - 1) * bindings[b].stride + bindings[b].end;
             binding_bytes[b] = source;
             binding_needed[b] = expanded;
+            binding_ring_bytes[b] = expanded;
             arena_bytes += ((source + 15) & ~u64{15}) + ((expanded + 15) & ~u64{15});
             continue;
         }
-        // O buffer inteiro, como o V# o declara: submalhas diferentes do mesmo buffer caem na
-        // mesma entrada do cache (com "ate o maior indice deste draw" cada uma virava uma copia).
-        // Buffers enormes ou com contagem menor que a necessaria ficam com o trecho do draw.
+        // Only reserve the ring copy slice (`needed - skip`) in `vertex_arena` instead of the full declared V#
+        // (up to 48 MiB), preventing multi-megabyte resize/page-fault stutters on area transitions. Static
+        // promotions/rechecks in ResolveGeometry already spill into its persistent `big` buffer when larger.
         const u32 needed = bindings[b].per_instance ? instance_count : vertex_count;
-        const u64 whole = static_cast<u64>(bindings[b].records - 1) * bindings[b].stride + bindings[b].end;
-        const u32 elements = bindings[b].records >= needed && whole <= (48u << 20) ? bindings[b].records : needed;
-        binding_bytes[b] = static_cast<u64>(elements - 1) * bindings[b].stride + bindings[b].end;
+        const u64 skip = bindings[b].per_instance ? 0 : static_cast<u64>(draw.first_vertex) * bindings[b].stride;
         binding_needed[b] = static_cast<u64>(needed - 1) * bindings[b].stride + bindings[b].end;
-        arena_bytes += (binding_bytes[b] + 15) & ~size_t{15};
+        binding_ring_bytes[b] = binding_needed[b] > skip ? binding_needed[b] - skip : 0;
+        binding_bytes[b] = binding_ring_bytes[b];
+        arena_bytes += (binding_ring_bytes[b] + 15) & ~size_t{15};
     }
     if (arena_bytes > (128u << 20)) {
         ++stats.size;
@@ -5661,19 +5934,21 @@ void SubmitDrawToVulkan(u32 opcode, const u32* body, u32 body_dwords) {
             const u32 vslot = static_cast<u32>(((ring_addr >> 4) ^ (ring_addr >> 14) ^ (used * 31u)) & 2047u);
             pending_vtx[pending_vtx_count++] = {vslot, b, ring_addr, used};
         }
-        arena_used += (binding_bytes[b] + 15) & ~size_t{15};
+        arena_used += (binding_ring_bytes[b] + 15) & ~size_t{15};
     }
 
     LD_SUB(2, sub_geometry);
     // ---- buffers de constantes, texturas e samplers, cada um lido da origem que o par indica ----
-    u64 sub_images = 0;
-    const u64 sub_resources = Ticks();
+    const u64 sub_const_t0 = Ticks();
     static thread_local std::vector<u8> arena(2u << 20);
     size_t used = 0;
     bool texture_pending = false; // Fase 35: alguma textura do draw ainda esta sendo lida
     bool dbg_lut = false; // DIAGNOSTICO (LD_DBG_LUT=1): draws que amostram a tabela 256x128 RGBA16F das luzes
     static const bool dbg_lut_enabled = std::getenv("LD_DBG_LUT") != nullptr;
-    std::string dbg_samplers;
+    static thread_local std::string dbg_samplers;
+    if (dbg_lut_enabled) {
+        dbg_samplers.clear();
+    }
     float aspect_sx = 1.0f, aspect_sy = 1.0f, jitter_x = 0.0f, jitter_y = 0.0f; // 1.9.1: proporcao da tela e TAA
     render::CameraAspectScale(&aspect_sx, &aspect_sy);
     render::TemporalJitter(&jitter_x, &jitter_y);
@@ -5729,31 +6004,36 @@ void SubmitDrawToVulkan(u32 opcode, const u32* body, u32 body_dwords) {
         g_frame_hud_cleared = true;
     }
     bool draw_narrowed_proj = false;
-    for (const auto& r : info->resources) {
+    const auto* const res_data = info->resources.data();
+    const u32 buf_end = info->buffer_res_end;
+    const u32 img_end = info->image_res_end;
+    const u32 res_total = static_cast<u32>(info->resources.size());
+    // 1) Constant / storage buffers ([0, buf_end))
+    for (u32 ri = 0; ri < buf_end; ++ri) {
+        const auto& r = res_data[ri];
         const u32* ud = stage_ud[r.stage];
-        const u32 dwords = r.kind == render::GamePairLayout::kImage ? 8 : 4;
-        u32 words[8] = {};
+        u32 words[4];
         bool have = false;
-        if (r.source == 1 && r.reg + dwords <= 16) {
-            std::memcpy(words, ud + r.reg, dwords * 4);
+        if (r.source == 1 && r.reg + 4 <= 16) {
+            std::memcpy(words, ud + r.reg, 16);
             have = true;
         } else if (r.source == 2) {
-            const u64 desc_addr = pointer_of(ud, r.reg) + r.dword * 4ull;
-            have = dwords == 8 ? SafeCopyFast32(words, desc_addr) : SafeCopyFast16(words, desc_addr);
+            have = SafeCopyFast16(words, pointer_of(ud, r.reg) + r.dword * 4ull);
+        } else {
+            words[0] = words[1] = words[2] = words[3] = 0;
         }
-        if (r.kind == render::GamePairLayout::kBuffer) {
-            render::GameDraw::Buffer buffer{r.binding, nullptr, 0, ~0ull};
-            const u64 address = words[0] | (static_cast<u64>(words[1] & 0xFFF) << 32);
-            const u32 stride = (words[1] >> 16) & 0x3FFF;
-            const u64 bytes = stride ? static_cast<u64>(stride) * words[2] : words[2];
-            const bool is_camera_res = &r - info->resources.data() == info->camera_resource;
+        render::GameDraw::Buffer buffer{r.binding, nullptr, 0, ~0ull};
+        const u64 address = have ? (words[0] | (static_cast<u64>(words[1] & 0xFFF) << 32)) : 0ull;
+        const u32 stride = have ? ((words[1] >> 16) & 0x3FFF) : 0u;
+        const u64 bytes = have ? (stride ? static_cast<u64>(stride) * words[2] : words[2]) : 0ull;
+        const bool is_camera_res = static_cast<int>(ri) == info->camera_resource;
             const bool camera_only_res = camera_only && is_camera_res;
             const bool unikitty_trail = r.stage == 0 && r.binding == 8 && bytes == 20 * sizeof(u32) && info->vs_hash == 0xc8a9fccb9a67d5d5ull;
             bool cb_hit = false;
             u32 cb_slot_idx = 0;
             if (allow_cb_cache && r.source != 3 && !unikitty_trail && have && address >= 0x10000 && bytes && bytes <= 262144) {
-                cb_slot_idx = static_cast<u32>(((address >> 4) ^ (address >> 14) ^ (bytes * 31u) ^ (projection_patch ? 0x400u : 0u) ^
-                                                (camera_only_res ? 0x200u : 0u) ^ (g_frame_hud_cleared ? 0x100u : 0u)) & 2047u);
+                cb_slot_idx = static_cast<u32>(((address >> 4) ^ (address >> 14) ^ (bytes * 31u) ^ (projection_patch ? 0x800u : 0u) ^
+                                                (camera_only_res ? 0x400u : 0u) ^ (g_frame_hud_cleared ? 0x200u : 0u)) & (kCbCacheSlots - 1u));
                 const CbCacheSlot& cs = g_cb_cache[cb_slot_idx];
                 if (cs.gen == g_submit_cb_gen && cs.address == address && cs.bytes == bytes &&
                     ((cs.flags & 1u) != 0) == projection_patch && ((cs.flags & 16u) != 0) == camera_only_res &&
@@ -5763,16 +6043,19 @@ void SubmitDrawToVulkan(u32 opcode, const u32* body, u32 body_dwords) {
                     const bool has_proj = (cs.flags & 4u) != 0;
                     const bool is_ui_cam = (cs.flags & 8u) != 0;
                     const bool is_world_cam = (cs.flags & 64u) != 0;
+                    const float* proj_m = cs.proj_idx < kCbProjPoolSize ? g_cb_proj_pool[cs.proj_idx] : nullptr;
                     if (is_affine_64) {
-                        ui_world = cs.proj_m;
-                        cb_hit = true;
+                        if (proj_m) {
+                            ui_world = proj_m;
+                            cb_hit = true;
+                        }
                     } else if (!has_proj) {
                         cb_hit = true;
-                    } else if (!is_ui_cam && !(aspect_sx < 1.0f && CameraAttachedAt(cs.proj_m, aspect_sx, ui_world))) {
+                    } else if (proj_m && !is_ui_cam && !(aspect_sx < 1.0f && CameraAttachedAt(proj_m, aspect_sx, ui_world))) {
                         if (is_world_cam) {
                             draw.world_camera = true;
                             if (is_camera_res && draw.depth.address != 0) {
-                                render::NoteSceneCamera(cs.proj_m, draw.depth.address);
+                                render::NoteSceneCamera(proj_m, draw.depth.address);
                             }
                         }
                         if (cs.flags & 32u) {
@@ -5923,138 +6206,162 @@ void SubmitDrawToVulkan(u32 opcode, const u32* body, u32 body_dwords) {
                     }
                 }
             }
-            draw.buffers[draw.buffer_count++] = buffer;
-        } else if (r.kind == render::GamePairLayout::kImage) {
-            struct ImageTime { // Fase 59: soma o tempo deste ramo em sub_images (ciclos)
-                u64 start;
-                u64* total;
-                ~ImageTime() { *total += Ticks() - start; }
-            } image_time{Ticks(), &sub_images};
-            render::GameDraw::Image image{r.binding, 0, 0, r.view_type};
-            const u32 type = words[3] >> 28;
-            const u64 address = (static_cast<u64>(words[0]) << 8) | (static_cast<u64>(words[1] & 0x3F) << 40);
-            GuestTexture texture;
-            if (have && ((type == 0x9 && (r.view_type == 0 || r.view_type == 2)) || (type == 0xA && r.view_type == 3) || // 2D como array: Fase 32
-                         (type == 0xB && r.view_type <= 2))) { // cubo: como cubo, como array 2D ou (face 0) como 2D
-                u32 ts_idx = 0;
-                bool ts_hit = false;
-                if (allow_tsharp_cache) {
-                    const u32 h = words[0] ^ (words[1] * 2654435761u) ^ (words[2] * 2246822519u) ^ words[3] ^ (r.view_type * 131u);
-                    ts_idx = (h ^ (h >> 11) ^ (h >> 22)) & 2047u;
-                    const TsharpCacheSlot& ts = g_tsharp_cache[ts_idx];
-                    if (ts.gen == g_tsharp_cache_gen && ts.view_type == r.view_type && std::memcmp(ts.words, words, 32) == 0) {
-                        if (ts.is_target) {
-                            image.target_address = address;
-                            ++stats.target_sampled;
-                        } else {
-                            image.texture_key = ts.texture_key;
-                        }
-                        ts_hit = true;
-                    }
-                }
-                if (!ts_hit) {
-                    const bool is_target = type == 0x9 && renderer.HasRenderTarget(address);
-                    if (is_target || (type == 0x9 && ((words[3] >> 20) & 0x1F) == 14)) {
-                        NoteTargetHint(address, (words[2] & 0x3FFF) + 1, ((words[2] >> 14) & 0x3FFF) + 1);
-                    }
-                    if (g_target_diagnostics && (is_target || ((words[3] >> 20) & 0x1F) == 14)) {
-                        static std::set<std::tuple<u64, u32, u64>> logged;
-                        const u64 into = draw.color_count ? draw.colors[0].address : draw.depth.address;
-                        if (logged.size() < 4000 && logged.insert(std::make_tuple(address, words[2], into)).second) {
-                            std::printf("[TARGET] sample 0x%llx T# %ux%u pitch %u tiling %u (known target: %d) sampler-binding ? | drawing to "
-                                        "0x%llx %ux%u\n",
-                                        static_cast<unsigned long long>(address), (words[2] & 0x3FFF) + 1, ((words[2] >> 14) & 0x3FFF) + 1,
-                                        ((words[4] >> 13) & 0x3FFF) + 1, (words[3] >> 20) & 0x1F, is_target,
-                                        static_cast<unsigned long long>(into), draw.color_count ? draw.colors[0].width : draw.depth.width,
-                                        draw.color_count ? draw.colors[0].height : draw.depth.height);
-                        }
-                    }
-                    if (g_target_diagnostics && is_target) { // --target-log: qual par amostra qual alvo, desenhando onde
-                        static std::set<std::tuple<u64, u64, u64>> logged;
-                        const u64 into = draw.color_count ? draw.colors[0].address : draw.depth.address;
-                        if (logged.size() < 4000 && logged.insert(std::make_tuple(info->key, address, into)).second) {
-                            std::printf("[PASS] VS %016llx PS %016llx sample 0x%llx (T# format 0x%x type %u swizzle %03x, binding %u) -> draw to 0x%llx\n",
-                                        static_cast<unsigned long long>(ContentHashOfShader(0, vs_address)),
-                                        static_cast<unsigned long long>(ContentHashOfShader(1, ps_address)),
-                                        static_cast<unsigned long long>(address), (words[1] >> 20) & 0x3F, (words[1] >> 26) & 0xF, words[3] & 0xFFF, r.binding,
-                                        static_cast<unsigned long long>(into));
-                        }
-                    }
-                    if (is_target) {
-                        image.target_address = address; // a textura e um alvo de render do jogo: usa a imagem dele
-                        ++stats.target_sampled;
-                        if (allow_tsharp_cache) {
-                            TsharpCacheSlot& ts = g_tsharp_cache[ts_idx];
-                            ts.gen = g_tsharp_cache_gen;
-                            std::memcpy(ts.words, words, 32);
-                            ts.view_type = r.view_type;
-                            ts.is_target = true;
-                            ts.texture_key = 0;
-                        }
-                    } else if (ReadTsharp(words, &texture)) {
-                        image.texture_key = EnsureGuestTexture(texture);
-                        if (image.texture_key == kTexturePending && g_tex_wait_frame) {
-                            image.texture_key = g_tex_pending_key; // Fase 45: o draw vai com a textura pendente
-                            image.pending = true;
-                            g_tex_frame_waiting.insert(g_tex_pending_key);
-                        } else if (image.texture_key == kTexturePending) {
-                            image.texture_key = 0;
-                            texture_pending = true;
-                        } else if (allow_tsharp_cache && image.texture_key != 0) {
-                            TsharpCacheSlot& ts = g_tsharp_cache[ts_idx];
-                            ts.gen = g_tsharp_cache_gen;
-                            std::memcpy(ts.words, words, 32);
-                            ts.view_type = r.view_type;
-                            ts.is_target = false;
-                            ts.texture_key = image.texture_key;
-                        }
-                        dbg_lut |= texture.format == 0x0C && texture.width == 256 && texture.height == 128;
-                    }
-                }
-            }
-            if (!image.target_address && !image.texture_key && !texture_pending) {
-                ++stats.game_white_images;
-                const bool readable = have && ReadTsharp(words, &texture);
-                static std::set<u64> logged; // uma linha por descritor distinto que o backend nao sabe enviar
-                const u64 id = (static_cast<u64>(words[1] >> 20) << 32) ^ (words[3] >> 20) ^ (static_cast<u64>(words[2]) << 20);
-                if (have && type && logged.size() < 40 && logged.insert(id).second) {
-                    std::printf("[VULKAN] unsupported texture: type 0x%x format 0x%x tiling %u %ux%u levels %u pitch %u address 0x%llx | "
-                                "shader declares view %u; descriptor %s\n",
-                                type, (words[1] >> 20) & 0x3F, (words[3] >> 20) & 0x1F, (words[2] & 0x3FFF) + 1,
-                                ((words[2] >> 14) & 0x3FFF) + 1, ((words[3] >> 16) & 0xF) + 1, ((words[4] >> 13) & 0x3FFF) + 1,
-                                static_cast<unsigned long long>(address), r.view_type,
-                                readable ? "accepted (different view type or upload failed)" : "refused by T# reader");
-                }
-            }
-            draw.images[draw.image_count++] = image;
+        draw.buffers[draw.buffer_count++] = buffer;
+    }
+    const u64 sub_img_t0 = Ticks();
+    g_sub_ns[3] += sub_img_t0 - sub_const_t0;
+    // 2) Images ([buf_end, img_end)) — single Ticks() span for all images of the draw (avoids ~24k rdtsc/frame)
+    for (u32 ri = buf_end; ri < img_end; ++ri) {
+        const auto& r = res_data[ri];
+        const u32* ud = stage_ud[r.stage];
+        u32 words[8];
+        bool have = false;
+        if (r.source == 1 && r.reg + 8 <= 16) {
+            std::memcpy(words, ud + r.reg, 32);
+            have = true;
+        } else if (r.source == 2) {
+            have = SafeCopyFast32(words, pointer_of(ud, r.reg) + r.dword * 4ull);
         } else {
-            // S#: clamp_x bits 0..2, clamp_y bits 3..5 (0 = repete, 1 = espelha, demais = borda);
-            // funcao de comparacao de profundidade nos bits 12..14; filtro de ampliacao nos bits
-            // 20..21 do dword 2 (0 = ponto).
-            // Modos de endereco do GNM: 0 repete, 1 espelha, 2 / 3 prendem no ultimo texel,
-            // 4..7 usam a cor de borda (tipo nos bits 30..31 do dword 3).
-            auto mode = [](u32 clamp) { return clamp == 0 ? 0u : clamp == 1 ? 1u : clamp <= 3 ? 2u : 3u; };
+            std::memset(words, 0, 32);
+        }
+        render::GameDraw::Image image{r.binding, 0, 0, r.view_type};
+        const u32 type = have ? (words[3] >> 28) : 0u;
+        const u64 address = have ? ((static_cast<u64>(words[0]) << 8) | (static_cast<u64>(words[1] & 0x3F) << 40)) : 0ull;
+        GuestTexture texture;
+        if (have && ((type == 0x9 && (r.view_type == 0 || r.view_type == 2)) || (type == 0xA && r.view_type == 3) || // 2D como array: Fase 32
+                     (type == 0xB && r.view_type <= 2))) { // cubo: como cubo, como array 2D ou (face 0) como 2D
+            u32 ts_idx = 0;
+            bool ts_hit = false;
+            if (allow_tsharp_cache) {
+                const u32 h = words[0] ^ (words[1] * 2654435761u) ^ (words[2] * 2246822519u) ^ words[3] ^ (r.view_type * 131u);
+                ts_idx = (h ^ (h >> 12) ^ (h >> 22)) & (kTsharpCacheSlots - 1u);
+                const TsharpCacheSlot& ts = g_tsharp_cache[ts_idx];
+                if (ts.gen == g_tsharp_cache_gen && ts.view_type == r.view_type && g_texture_frame < ts.next_check_frame &&
+                    std::memcmp(ts.words, words, 32) == 0) {
+                    if (ts.is_target) {
+                        image.target_address = address;
+                        ++stats.target_sampled;
+                    } else {
+                        image.texture_key = ts.texture_key;
+                    }
+                    ts_hit = true;
+                }
+            }
+            if (!ts_hit) {
+                const bool is_target = type == 0x9 && renderer.HasRenderTarget(address);
+                if (is_target || (type == 0x9 && ((words[3] >> 20) & 0x1F) == 14)) {
+                    NoteTargetHint(address, (words[2] & 0x3FFF) + 1, ((words[2] >> 14) & 0x3FFF) + 1);
+                }
+                if (g_target_diagnostics && (is_target || ((words[3] >> 20) & 0x1F) == 14)) {
+                    static std::set<std::tuple<u64, u32, u64>> logged;
+                    const u64 into = draw.color_count ? draw.colors[0].address : draw.depth.address;
+                    if (logged.size() < 4000 && logged.insert(std::make_tuple(address, words[2], into)).second) {
+                        std::printf("[TARGET] sample 0x%llx T# %ux%u pitch %u tiling %u (known target: %d) sampler-binding ? | drawing to "
+                                    "0x%llx %ux%u\n",
+                                    static_cast<unsigned long long>(address), (words[2] & 0x3FFF) + 1, ((words[2] >> 14) & 0x3FFF) + 1,
+                                    ((words[4] >> 13) & 0x3FFF) + 1, (words[3] >> 20) & 0x1F, is_target,
+                                    static_cast<unsigned long long>(into), draw.color_count ? draw.colors[0].width : draw.depth.width,
+                                    draw.color_count ? draw.colors[0].height : draw.depth.height);
+                    }
+                }
+                if (g_target_diagnostics && is_target) { // --target-log: qual par amostra qual alvo, desenhando onde
+                    static std::set<std::tuple<u64, u64, u64>> logged;
+                    const u64 into = draw.color_count ? draw.colors[0].address : draw.depth.address;
+                    if (logged.size() < 4000 && logged.insert(std::make_tuple(info->key, address, into)).second) {
+                        std::printf("[PASS] VS %016llx PS %016llx sample 0x%llx (T# format 0x%x type %u swizzle %03x, binding %u) -> draw to 0x%llx\n",
+                                    static_cast<unsigned long long>(ContentHashOfShader(0, vs_address)),
+                                    static_cast<unsigned long long>(ContentHashOfShader(1, ps_address)),
+                                    static_cast<unsigned long long>(address), (words[1] >> 20) & 0x3F, (words[1] >> 26) & 0xF, words[3] & 0xFFF, r.binding,
+                                    static_cast<unsigned long long>(into));
+                    }
+                }
+                if (is_target) {
+                    image.target_address = address; // a textura e um alvo de render do jogo: usa a imagem dele
+                    ++stats.target_sampled;
+                    if (allow_tsharp_cache) {
+                        TsharpCacheSlot& ts = g_tsharp_cache[ts_idx];
+                        ts.gen = g_tsharp_cache_gen;
+                        ts.next_check_frame = ~0ull;
+                        std::memcpy(ts.words, words, 32);
+                        ts.view_type = r.view_type;
+                        ts.is_target = true;
+                        ts.texture_key = 0;
+                    }
+                } else if (ReadTsharp(words, &texture)) {
+                    u64 next_check = g_texture_frame + 1;
+                    image.texture_key = EnsureGuestTexture(texture, &next_check);
+                    if (image.texture_key == kTexturePending && g_tex_wait_frame) {
+                        image.texture_key = g_tex_pending_key; // Fase 45: o draw vai com a textura pendente
+                        image.pending = true;
+                        g_tex_frame_waiting.insert(g_tex_pending_key);
+                    } else if (image.texture_key == kTexturePending) {
+                        image.texture_key = 0;
+                        texture_pending = true;
+                    } else if (allow_tsharp_cache && image.texture_key != 0) {
+                        TsharpCacheSlot& ts = g_tsharp_cache[ts_idx];
+                        ts.gen = g_tsharp_cache_gen;
+                        ts.next_check_frame = next_check;
+                        std::memcpy(ts.words, words, 32);
+                        ts.view_type = r.view_type;
+                        ts.is_target = false;
+                        ts.texture_key = image.texture_key;
+                    }
+                    dbg_lut |= texture.format == 0x0C && texture.width == 256 && texture.height == 128;
+                }
+            }
+        }
+        if (!image.target_address && !image.texture_key && !texture_pending) {
+            ++stats.game_white_images;
+            const bool readable = have && ReadTsharp(words, &texture);
+            static std::set<u64> logged; // uma linha por descritor distinto que o backend nao sabe enviar
+            const u64 id = (static_cast<u64>(words[1] >> 20) << 32) ^ (words[3] >> 20) ^ (static_cast<u64>(words[2]) << 20);
+            if (have && type && logged.size() < 40 && logged.insert(id).second) {
+                std::printf("[VULKAN] unsupported texture: type 0x%x format 0x%x tiling %u %ux%u levels %u pitch %u address 0x%llx | "
+                            "shader declares view %u; descriptor %s\n",
+                            type, (words[1] >> 20) & 0x3F, (words[3] >> 20) & 0x1F, (words[2] & 0x3FFF) + 1,
+                            ((words[2] >> 14) & 0x3FFF) + 1, ((words[3] >> 16) & 0xF) + 1, ((words[4] >> 13) & 0x3FFF) + 1,
+                            static_cast<unsigned long long>(address), r.view_type,
+                            readable ? "accepted (different view type or upload failed)" : "refused by T# reader");
+            }
+        }
+        draw.images[draw.image_count++] = image;
+    }
+    // 3) Samplers ([img_end, res_total))
+    auto mode = [](u32 clamp) { return clamp == 0 ? 0u : clamp == 1 ? 1u : clamp <= 3 ? 2u : 3u; };
+    for (u32 ri = img_end; ri < res_total; ++ri) {
+        const auto& r = res_data[ri];
+        const u32* ud = stage_ud[r.stage];
+        u32 words[4];
+        bool have = false;
+        if (r.source == 1 && r.reg + 4 <= 16) {
+            std::memcpy(words, ud + r.reg, 16);
+            have = true;
+        } else if (r.source == 2) {
+            have = SafeCopyFast16(words, pointer_of(ud, r.reg) + r.dword * 4ull);
+        }
+        if (have) {
             const u32 cx = words[0] & 7, cy = (words[0] >> 3) & 7;
             if (g_target_diagnostics) { // --target-log: uma linha por S# distinto
                 static std::set<std::tuple<u32, u32, u32, u32, bool>> logged;
-                if (logged.size() < 60 && logged.insert(std::make_tuple(words[0], words[1], words[2], words[3], have)).second) {
-                    std::printf("[SAMPLER] S# %08x %08x %08x %08x read=%d source=%u reg=%u dword=%u stage=%u -> clamp x %u y %u\n", words[0],
-                                words[1], words[2], words[3], have, r.source, r.reg, r.dword, r.stage, cx, cy);
+                if (logged.size() < 60 && logged.insert(std::make_tuple(words[0], words[1], words[2], words[3], true)).second) {
+                    std::printf("[SAMPLER] S# %08x %08x %08x %08x read=1 source=%u reg=%u dword=%u stage=%u -> clamp x %u y %u\n", words[0],
+                                words[1], words[2], words[3], r.source, r.reg, r.dword, r.stage, cx, cy);
                 }
             }
             if (dbg_lut_enabled) {
                 char text[160];
-                std::snprintf(text, sizeof(text), " | S# binding %u stage %u source %u reg %u dword %u read %d: %08x %08x %08x %08x", r.binding,
-                              r.stage, r.source, r.reg, r.dword, have, words[0], words[1], words[2], words[3]);
+                std::snprintf(text, sizeof(text), " | S# binding %u stage %u source %u reg %u dword %u read 1: %08x %08x %08x %08x", r.binding,
+                              r.stage, r.source, r.reg, r.dword, words[0], words[1], words[2], words[3]);
                 dbg_samplers += text;
             }
-            draw.samplers[draw.sampler_count++] = {r.binding, have ? mode(cx) : 2u, have ? mode(cy) : 2u, have ? words[3] >> 30 : 0u,
-                                                   have && ((words[2] >> 20) & 3) == 0, have ? (words[0] >> 12) & 7 : 0,
-                                                   have ? words[1] : 0u, have ? words[2] : 0u, have ? words[0] : 0u};
+            draw.samplers[draw.sampler_count++] = {r.binding, mode(cx), mode(cy), words[3] >> 30,
+                                                   ((words[2] >> 20) & 3) == 0, (words[0] >> 12) & 7,
+                                                   words[1], words[2], words[0]};
+        } else {
+            draw.samplers[draw.sampler_count++] = {r.binding, 2u, 2u, 0u, false, 0u, 0u, 0u, 0u};
         }
     }
-    g_sub_ns[4] += sub_images;
-    g_sub_ns[3] += Ticks() - sub_resources - sub_images;
+    g_sub_ns[4] += Ticks() - sub_img_t0;
     if (texture_pending) {
         ++stats.texture_pending; // o draw volta quando a textura chegar (alguns frames)
         return;
@@ -6071,6 +6378,7 @@ void SubmitDrawToVulkan(u32 opcode, const u32* body, u32 body_dwords) {
     // e vinculado ja no endereco exato).
     const float scale[4] = {0.0f, 0.0f, 1.0f, 1.0f};
     std::memcpy(draw.push, scale, sizeof(scale));
+    std::memset(draw.push + 16, 0, sizeof(draw.push) - 16);
     for (u32 stage = 0; stage < 2; ++stage) {
         u32 slot = info->first_ud[stage];
         for (u32 reg = 0; reg < 16; ++reg) {
@@ -6118,16 +6426,25 @@ void SubmitDrawToVulkan(u32 opcode, const u32* body, u32 body_dwords) {
             const u64 off = out_storage_offsets[pc.buf_index];
             if (off != ~0ull) {
                 CbCacheSlot& cs = g_cb_cache[pc.slot];
+                u16 proj_idx = 0xFFFFu;
+                if (pc.flags & 6u) {
+                    if (cs.gen == g_submit_cb_gen && cs.proj_idx < kCbProjPoolSize) {
+                        proj_idx = cs.proj_idx;
+                    } else if (g_cb_proj_count < kCbProjPoolSize) {
+                        proj_idx = static_cast<u16>(g_cb_proj_count++);
+                    } else {
+                        continue;
+                    }
+                    std::memcpy(g_cb_proj_pool[proj_idx], pc.proj_m, 64);
+                }
                 cs.gen = g_submit_cb_gen;
                 cs.address = pc.address;
                 cs.bytes = pc.bytes;
                 cs.flags = pc.flags;
+                cs.proj_idx = proj_idx;
                 cs.storage_offset = off;
                 g_cb_min_addr = std::min(g_cb_min_addr, pc.address);
                 g_cb_max_addr = std::max(g_cb_max_addr, pc.address + pc.bytes);
-                if (pc.flags & 6u) {
-                    std::memcpy(cs.proj_m, pc.proj_m, 64);
-                }
             }
         }
         for (u32 k = 0; k < pending_vtx_count; ++k) {
@@ -6396,8 +6713,8 @@ void ProcessCommandBuffer(const u32* cmd, u64 size_bytes, u64 release_event) {
             FlushDma(); // qualquer outro pacote ve a memoria ja copiada
         }
         if (opcode == 0x2D || opcode == 0x27 || opcode == 0x35 || opcode == 0x25 || opcode == 0x24) {
-            CaptureFetchShader();
-            SubmitDrawToVulkan(opcode, body, body_dwords);
+            const s32 fetch_sgpr = CaptureFetchShader();
+            SubmitDrawToVulkan(opcode, body, body_dwords, fetch_sgpr);
             ++g_frame_draws;
             ++g_window_draws; // DRAW_INDEX_AUTO, DRAW_INDEX_2, DRAW_INDEX_OFFSET_2, DRAW_INDEX_INDIRECT, DRAW_INDIRECT
         }
@@ -6579,16 +6896,21 @@ void ProcessCommandBuffer(const u32* cmd, u64 size_bytes, u64 release_event) {
                 g_index_base_track = body[0] | (static_cast<u64>(body[1] & 0xFF) << 32);
             }
             break;
-        case 0x76: // SET_SH_REG: so os registradores do vertex shader interessam aqui
-            for (u32 i = 1; i < body_dwords; ++i) {
-                const u32 reg = (body[0] & 0xFFFF) + i - 1;
-                if (reg >= 0x40 && reg < 0x60) {
-                    g_vs_track[reg - 0x40] = body[i];
-                } else if (reg < 0x20) {
-                    g_ps_track[reg] = body[i];
-                }
+        case 0x76: { // SET_SH_REG: bulk memcpy into PS [0x00, 0x20) and VS [0x40, 0x60) register files
+            const u32 base_reg = body[0] & 0xFFFF;
+            const u32 n = body_dwords - 1;
+            if (base_reg < 0x20) {
+                const u32 copy_n = std::min(n, 0x20u - base_reg);
+                std::memcpy(&g_ps_track[base_reg], body + 1, copy_n * sizeof(u32));
+            }
+            const u32 end_reg = base_reg + n;
+            if (end_reg > 0x40 && base_reg < 0x60) {
+                const u32 lo = std::max(base_reg, 0x40u);
+                const u32 hi = std::min(end_reg, 0x60u);
+                std::memcpy(&g_vs_track[lo - 0x40], body + 1 + (lo - base_reg), (hi - lo) * sizeof(u32));
             }
             break;
+        }
         case 0x2F: // NUM_INSTANCES
             g_num_instances = std::max(1u, body[0]);
             break;
@@ -6927,8 +7249,6 @@ u64 ContentHashOfShader(u32 stage_index, u64 address) {
 // Quais modulos do jogo desenham a interface: pares (VS, PS) vistos nos draws enviados ao
 // Vulkan, com a contagem de draws. Gravado em ui_shader_pairs.tsv no fim da execucao.
 std::map<std::tuple<u64, u64, u64>, u64> g_ui_shader_pairs; // (endereco do VS, endereco do PS, assinatura) -> draws
-u64 g_ui_pair_last_vs = 0, g_ui_pair_last_ps = 0, g_ui_pair_last_signature = 0;
-u64* g_ui_pair_last_count = nullptr;
 
 // Retrato do user data do par no primeiro draw (Fase 19): os 16 registradores de cada estagio e
 // os 192 primeiros dwords de cada tabela apontada por eles (eram 64: materiais de cenario tem T#
@@ -7083,17 +7403,23 @@ bool LiveCompileNow(u64 vs_address, u64 ps_address, u64 signature, GamePairInfo*
 }
 
 void NoteUiShaderPair(u64 vs_address, u64 ps_address, u64 signature, s32 fetch_sgpr, const std::vector<u32>* fetch_code) {
-    if (vs_address != g_ui_pair_last_vs || ps_address != g_ui_pair_last_ps || signature != g_ui_pair_last_signature ||
-        !g_ui_pair_last_count) {
-        g_ui_pair_last_vs = vs_address;
-        g_ui_pair_last_ps = ps_address;
-        g_ui_pair_last_signature = signature;
-        g_ui_pair_last_count = &g_ui_shader_pairs[{vs_address, ps_address, signature}];
-        if (*g_ui_pair_last_count == 0) {
-            TakePairSnapshot(vs_address, ps_address, signature, fetch_sgpr, fetch_code);
-        }
+    struct UiPairSlot {
+        u64 vs = 0, ps = 0, sig = 0;
+        u64* count = nullptr;
+    };
+    static UiPairSlot direct[1024]{};
+    const u64 h = (vs_address >> 4) ^ ((ps_address >> 4) * 0x9E3779B97F4A7C15ull) ^ (signature * 0xBF58476D1CE4E5B9ull);
+    UiPairSlot& slot = direct[(h ^ (h >> 20) ^ (h >> 40)) & 1023u];
+    if (slot.count && slot.vs == vs_address && slot.ps == ps_address && slot.sig == signature) {
+        ++*slot.count;
+        return;
     }
-    ++*g_ui_pair_last_count;
+    u64* count = &g_ui_shader_pairs[{vs_address, ps_address, signature}];
+    if (*count == 0) {
+        TakePairSnapshot(vs_address, ps_address, signature, fetch_sgpr, fetch_code);
+    }
+    ++*count;
+    slot = {vs_address, ps_address, signature, count};
 }
 
 void WriteUiShaderPairs() {
@@ -7187,31 +7513,31 @@ s32 FetchSgprOfVertexShader(u64 vs_address) {
     return sgpr;
 }
 
-void CaptureFetchShader() {
+s32 CaptureFetchShader() {
     const u64 vs_address = (static_cast<u64>(g_vs_track[0x08]) << 8) | (static_cast<u64>(g_vs_track[0x09] & 0xFF) << 40);
     if (!vs_address) {
-        return;
+        return -1;
     }
     // Fast lock-free path: resolve fetch_sgpr via direct-mapped cache and check seen (vs, ptr) cache before touching g_shader_mutex.
     const s32 fast_sgpr = FetchSgprOfVertexShader(vs_address);
     if (fast_sgpr >= 0) {
         const u64 fast_ptr = g_vs_track[0x0C + fast_sgpr] | (static_cast<u64>(g_vs_track[0x0C + fast_sgpr + 1]) << 32);
         if (vs_address == g_fetch_last_vs && fast_ptr == g_fetch_last_pointer) {
-            return;
+            return fast_sgpr;
         }
         auto& seen = g_fetch_seen_fast[((vs_address >> 8) ^ (fast_ptr >> 6)) & 511];
         if (seen.vs == vs_address && seen.ptr == fast_ptr) {
             g_fetch_last_vs = vs_address;
             g_fetch_last_pointer = fast_ptr;
-            return;
+            return fast_sgpr;
         }
     } else if (vs_address == g_fetch_last_vs && g_fetch_last_pointer == 0) {
-        return;
+        return -1;
     }
     std::lock_guard lock(g_shader_mutex);
     const auto known = g_shader_at[kStageVs].find(vs_address);
     if (g_shader_dir.empty() || known == g_shader_at[kStageVs].end()) {
-        return;
+        return fast_sgpr;
     }
     const s32 sgpr = known->second.fetch_sgpr;
     if (sgpr < 0) {
@@ -7221,21 +7547,21 @@ void CaptureFetchShader() {
             static std::set<u64> counted;
             g_vs_without_fetch += counted.insert(known->second.content_hash).second;
         }
-        return;
+        return -1;
     }
     const u64 pointer = g_vs_track[0x0C + sgpr] | (static_cast<u64>(g_vs_track[0x0C + sgpr + 1]) << 32);
     if (vs_address == g_fetch_last_vs && pointer == g_fetch_last_pointer) {
-        return; // caminho quente: mesmo par do draw anterior
+        return sgpr; // caminho quente: mesmo par do draw anterior
     }
     g_fetch_last_vs = vs_address;
     g_fetch_last_pointer = pointer;
     if (!g_fetch_address_pairs.insert({vs_address, pointer}).second) {
         g_fetch_seen_fast[((vs_address >> 8) ^ (pointer >> 6)) & 511] = {vs_address, pointer};
-        return;
+        return sgpr;
     }
     if (pointer < 0x10000 || (pointer & 3)) {
         ++g_fetch_bad;
-        return;
+        return sgpr;
     }
     // Fase 45: copia protegida em blocos de 16 dwords ate o s_setpc, sem Readable/VirtualQuery
     // (duas consultas por par novo, cada uma de centenas de microssegundos a alguns ms).
@@ -7258,7 +7584,7 @@ void CaptureFetchShader() {
     const u32* code = fetch_code.data();
     if (!dwords) {
         ++g_fetch_bad;
-        return;
+        return sgpr;
     }
     const u64 bytes = dwords * 4ull;
     u64 hash = 0xcbf29ce484222325ull;
@@ -7267,7 +7593,7 @@ void CaptureFetchShader() {
     }
     const u64 vs_hash = known->second.content_hash;
     if (!g_fetch_pairs.insert({vs_hash, hash}).second) {
-        return;
+        return sgpr;
     }
     // Fase 45: gravado em segundo plano (antes: create_directories + exists + 2 arquivos no HD por par)
     char name[48];
@@ -7289,6 +7615,7 @@ void CaptureFetchShader() {
                         static_cast<unsigned long long>(bytes));
     index.append = true;
     WriteFileAsync(std::move(index));
+    return sgpr;
 }
 
 // ===================== funcoes que escrevem em command buffer =================

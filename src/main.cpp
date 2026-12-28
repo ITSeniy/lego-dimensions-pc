@@ -11,12 +11,17 @@
 #include <thread>
 #include <vector>
 
+#ifdef _WIN32
 #include <windows.h>
 #include <psapi.h>
 #include <shellapi.h>
-
 #include <timeapi.h>
+#else
+#include <unistd.h>
+#include <SDL3/SDL.h>
+#endif
 
+#include "common/platform.h"
 #include "common/simd.h"
 #include "hle/overrides/hle_radar.h"
 #include "hle/hle_log.h"
@@ -130,10 +135,51 @@ std::filesystem::path FindPatchDir(const std::filesystem::path& app0) {
 
 // Dump do jogo usado como /app0 quando --app0 nao e informado: a pasta do jogo escolhida no launcher
 // (linha jogo= do launcher.ini na pasta do port).
+#ifndef _WIN32
+std::string ReadMainIni(const std::filesystem::path& ini, const char* key, const char* def = "") {
+    std::ifstream in(ini);
+    if (!in) return def;
+    std::string line;
+    bool in_sec = false;
+    while (std::getline(in, line)) {
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        size_t s = line.find_first_not_of(" \t");
+        if (s == std::string::npos || line[s] == ';' || line[s] == '#') continue;
+        if (line[s] == '[') {
+            const size_t e = line.find(']', s + 1);
+            if (e != std::string::npos) {
+                in_sec = platform::StrCaseCmp(line.substr(s + 1, e - s - 1).c_str(), "launcher") == 0;
+            }
+            continue;
+        }
+        if (!in_sec) continue;
+        const size_t eq = line.find('=', s);
+        if (eq == std::string::npos) continue;
+        std::string k = line.substr(s, eq - s);
+        while (!k.empty() && (k.back() == ' ' || k.back() == '\t')) k.pop_back();
+        if (platform::StrCaseCmp(k.c_str(), key) == 0) {
+            std::string v = line.substr(eq + 1);
+            size_t vs = v.find_first_not_of(" \t");
+            return vs == std::string::npos ? std::string() : v.substr(vs);
+        }
+    }
+    return def;
+}
+int ReadMainIniInt(const std::filesystem::path& ini, const char* key, int def) {
+    const std::string v = ReadMainIni(ini, key, "");
+    if (v.empty()) return def;
+    try { return std::stoi(v); } catch (...) { return def; }
+}
+#endif
+
 std::filesystem::path DefaultApp0(const std::filesystem::path& root) {
+#ifdef _WIN32
     wchar_t buffer[2048] = {};
     GetPrivateProfileStringW(L"launcher", L"jogo", L"", buffer, 2048, (root / "launcher.ini").wstring().c_str());
     return buffer;
+#else
+    return ReadMainIni(root / "launcher.ini", "jogo", "");
+#endif
 }
 
 // Fase 49: pasta do port (a que tem assets\ e tools\). Antes era a pasta do projeto gravada na
@@ -145,10 +191,21 @@ std::filesystem::path FindRoot(int argc, char** argv) {
             return argv[i + 1];
         }
     }
+    std::filesystem::path exe_dir;
+#ifdef _WIN32
     std::vector<wchar_t> buffer(32768);
     const DWORD length = GetModuleFileNameW(nullptr, buffer.data(), static_cast<DWORD>(buffer.size()));
     if (length && length < buffer.size()) {
-        const std::filesystem::path exe_dir = std::filesystem::path(std::wstring(buffer.data(), length)).parent_path();
+        exe_dir = std::filesystem::path(std::wstring(buffer.data(), length)).parent_path();
+    }
+#else
+    char buffer[4096] = {};
+    const ssize_t length = readlink("/proc/self/exe", buffer, sizeof(buffer) - 1);
+    if (length > 0) {
+        exe_dir = std::filesystem::path(std::string(buffer, static_cast<size_t>(length))).parent_path();
+    }
+#endif
+    if (!exe_dir.empty()) {
         std::error_code ec;
         for (const auto& dir : {exe_dir.parent_path(), exe_dir}) {
             if (std::filesystem::is_directory(dir / "assets", ec) && std::filesystem::is_directory(dir / "tools", ec)) {
@@ -194,22 +251,23 @@ HLE_SYSV_ABI void ProgramExit() {
 // Garantia de encerramento (Fase 22): se o relatorio final travar (uma thread suspensa ou morta
 // segurando um lock que o relatorio precisa), o processo termina de qualquer jeito 20 s depois.
 // Nao usa a CRT: escreve o aviso direto no handle e chama TerminateProcess.
-DWORD WINAPI ExitGuardThread(void*) {
-    Sleep(20000);
+void ExitGuardWorker() {
+    platform::SleepMs(20000);
     static const char kMessage[] = "\n[SHUTDOWN] final report did not finish within 20 s: process forcibly terminated (code 5)\n";
-    // O que o relatorio ja tinha escrito esta no buffer da CRT: sem isto o log acabava ANTES do
-    // ponto do travamento e nao dava para saber onde foi. Sem lock de proposito (quem travou pode
-    // estar com ele); o processo acaba logo abaixo.
+#ifdef _WIN32
     _fflush_nolock(stdout);
     DWORD written = 0;
     WriteFile(GetStdHandle(STD_OUTPUT_HANDLE), kMessage, sizeof(kMessage) - 1, &written, nullptr);
     TerminateProcess(GetCurrentProcess(), 5);
-    return 0;
+#else
+    (void)write(STDOUT_FILENO, kMessage, sizeof(kMessage) - 1);
+    _exit(5);
+#endif
 }
 
-DWORD WINAPI WatchdogThread(void* arg) {
-    Sleep(static_cast<DWORD>(reinterpret_cast<u64>(arg)));
-    CreateThread(nullptr, 0, ExitGuardThread, nullptr, 0, nullptr);
+void WatchdogWorker(u64 timeout_ms) {
+    platform::SleepMs(static_cast<u32>(timeout_ms));
+    std::thread(ExitGuardWorker).detach();
     hle::log::FlushGameText();
     runtime::DumpAllThreads("TIMEOUT (--timeout)");
     hle::log::Shutdown(4);
@@ -483,13 +541,13 @@ int SelfTest() {
     using AudioOpenFn = int (HLE_SYSV_ABI*)(int, int, int, u32, u32, u32);
     using AudioOutFn = int (HLE_SYSV_ABI*)(int, const void*);
     const int port = Guest<AudioOpenFn>("sceAudioOutOpen")(0xFF, 0, 0, 256, 48000, 5);
-    const ULONGLONG audio_start = GetTickCount64();
+    const u64 audio_start = platform::TickMs();
     int audio_result = 0;
     for (int i = 0; i < 10; ++i) {
         audio_result = Guest<AudioOutFn>("sceAudioOutOutput")(port, pcm);
     }
-    const ULONGLONG audio_ms = GetTickCount64() - audio_start;
-    std::printf("         (10 buffers took %llu ms)\n", audio_ms);
+    const u64 audio_ms = platform::TickMs() - audio_start;
+    std::printf("         (10 buffers took %llu ms)\n", static_cast<unsigned long long>(audio_ms));
     check("AudioOut: port >= 1 and real-time output (40-90 ms for 10 buffers)",
           port >= 1 && audio_result == 256 && audio_ms >= 40 && audio_ms <= 90);
 
@@ -498,11 +556,11 @@ int SelfTest() {
     using UsbListFn = s64 (HLE_SYSV_ABI*)(void***);
     using UsbFreeListFn = void (HLE_SYSV_ABI*)(void**, int);
     using UsbDescFn = int (HLE_SYSV_ABI*)(void*, void*);
-    const ULONGLONG usb_start = GetTickCount64();
+    const u64 usb_start = platform::TickMs();
     for (int i = 0; i < 5; ++i) {
         Guest<UsbVoidFn>("sceUsbdHandleEvents")();
     }
-    const ULONGLONG usb_ms = GetTickCount64() - usb_start;
+    const u64 usb_ms = platform::TickMs() - usb_start;
     void** usb_list = nullptr;
     hle::SetVirtualToypadConnected(false);
     const s64 none = Guest<UsbListFn>("sceUsbdGetDeviceList")(&usb_list);
@@ -513,7 +571,7 @@ int SelfTest() {
     const int ud = one == 1 ? Guest<UsbDescFn>("sceUsbdGetDeviceDescriptor")(usb_list[0], descriptor) : -1;
     Guest<UsbFreeListFn>("sceUsbdFreeDeviceList")(usb_list, 1);
     hle::SetVirtualToypadConnected(false);
-    std::printf("         (5 x HandleEvents took %llu ms)\n", usb_ms);
+    std::printf("         (5 x HandleEvents took %llu ms)\n", static_cast<unsigned long long>(usb_ms));
     check("Usbd: HandleEvents blocks ~16 ms; 0 devices without --toypad, Toy Pad 0e6f:0241 with it",
           usb_ms >= 60 && none == 0 && one == 1 && ud == 0 && descriptor[8] == 0x6F && descriptor[9] == 0x0E &&
               descriptor[10] == 0x41 && descriptor[11] == 0x02 && descriptor[17] == 1);
@@ -582,12 +640,12 @@ int SelfTest() {
     const bool eq_event_ok = w2 == 0 && event_count == 1 && events[0].ident == 0x99 && events[0].filter == -11 &&
                              events[0].data == 222 && events[0].udata == tag;
     std::thread waker([queue] {
-        Sleep(30);
+        platform::SleepMs(30);
         eq::Trigger(queue, 0x99, -11, 333);
     });
-    const ULONGLONG eq_start = GetTickCount64();
+    const u64 eq_start = platform::TickMs();
     const int w3 = Guest<WaitEqFn>("sceKernelWaitEqueue")(queue, events, 4, &event_count, nullptr);
-    const ULONGLONG eq_ms = GetTickCount64() - eq_start;
+    const u64 eq_ms = platform::TickMs() - eq_start;
     waker.join();
     check("equeue: timeout without event, event with ident/filter/data/udata, coalesced triggers, wakes another thread",
           eq_timeout_ok && eq_event_ok && unregistered_refused && w3 == 0 && event_count == 1 &&
@@ -855,8 +913,13 @@ int SelfTest() {
         check("Toy Pad: second copy of same tag gets new UID and remains same character", dup_ok && again && second_id == ids[0]);
 
         // Reabre os slots do catálogo, inclusive duas figuras na mesma zona e um veículo.
+#ifdef _WIN32
+        const auto test_pid = static_cast<unsigned long long>(GetCurrentProcessId());
+#else
+        const auto test_pid = static_cast<unsigned long long>(getpid());
+#endif
         const auto test_portal = std::filesystem::temp_directory_path() /
-                                 ("lego_dimensions_portal_" + std::to_string(GetCurrentProcessId()) + ".json");
+                                 ("lego_dimensions_portal_" + std::to_string(test_pid) + ".json");
         tp::LoadTag(2, 1, tp::BuildTag(uids[0], 42), {});
         tp::LoadTag(2, 4, tp::BuildTag(uids[1], 77), {});
         tp::LoadTag(3, 6, tp::BuildTag(uids[2], 1000), {});
@@ -895,7 +958,7 @@ int SelfTest() {
         std::filesystem::remove_all(dir, ec);
         hle::gnm::SetShaderDumpDirectory(dir);
         // "shader" falso: mov vcc_hi + distancia, 6 dwords de codigo, OrbShdr com length = 32 bytes
-        u32* code = static_cast<u32*>(VirtualAlloc(nullptr, 0x1000, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
+        u32* code = static_cast<u32*>(platform::AllocPages(nullptr, 0x1000, false));
         const u64 address = reinterpret_cast<u64>(code);
         code[0] = 0xBEEB03FF;
         code[1] = 3; // info em (3 + 1) * 8 = 32 bytes
@@ -929,7 +992,7 @@ int SelfTest() {
                   cmdbuf[4] == (0xC0000000u | ((0x28 - 4 - 2) << 16) | (0x10 << 8)));
         // memoria do shader desmapeada (nivel descarregado): a chamada seguinte com o mesmo
         // endereco nao pode derrubar o processo
-        VirtualFree(code, 0, MEM_RELEASE);
+        platform::FreePages(code, 0x1000);
         const int r5 = Guest<SetShaderFn>("sceGnmSetVsShader")(cmdbuf, 0x1D, regs, 0);
         check("shader extractor: previously seen address later unmapped is ignored without exception", r5 == 0);
         hle::gnm::SetShaderDumpDirectory({});
@@ -938,6 +1001,7 @@ int SelfTest() {
 
     // ---- Vulkan: instancia, superficie numa janela propria, dispositivo, swapchain e 3 frames
     {
+#ifdef _WIN32
         WNDCLASSA wc{};
         wc.lpfnWndProc = DefWindowProcA;
         wc.hInstance = GetModuleHandleA(nullptr);
@@ -947,6 +1011,18 @@ int SelfTest() {
         AdjustWindowRect(&rect, WS_OVERLAPPEDWINDOW, FALSE);
         HWND hwnd = CreateWindowA(wc.lpszClassName, "selftest", WS_OVERLAPPEDWINDOW, CW_USEDEFAULT, CW_USEDEFAULT,
                                   rect.right - rect.left, rect.bottom - rect.top, nullptr, nullptr, wc.hInstance, nullptr);
+#else
+        void* hwnd = nullptr;
+        const bool has_display = std::getenv("DISPLAY") || std::getenv("WAYLAND_DISPLAY");
+        bool sdl_inited = false;
+        if (has_display) {
+            SDL_SetHint(SDL_HINT_NO_SIGNAL_HANDLERS, "1");
+            sdl_inited = SDL_Init(SDL_INIT_VIDEO);
+            if (sdl_inited) {
+                hwnd = SDL_CreateWindow("selftest", 1280, 720, SDL_WINDOW_VULKAN);
+            }
+        }
+#endif
         auto& renderer = render::VulkanRenderer::Instance();
         const bool init = hwnd && renderer.Initialize(hwnd);
         u32 shown = 0;
@@ -993,9 +1069,18 @@ int SelfTest() {
             check("Vulkan: occlusion counts a visible triangle and rejects a triangle behind it", renderer.SelftestDepthSamples());
         }
         renderer.Shutdown();
+#ifdef _WIN32
         if (hwnd) {
             DestroyWindow(hwnd);
         }
+#else
+        if (hwnd) {
+            SDL_DestroyWindow(static_cast<SDL_Window*>(hwnd));
+        }
+        if (sdl_inited) {
+            SDL_QuitSubSystem(SDL_INIT_VIDEO);
+        }
+#endif
     }
 
     // ---- Pad: roteiro de entrada (um botao por um intervalo) e sticks centrados
@@ -1198,6 +1283,7 @@ int SelfTest() {
 // Fase 60: argumento `i` como caminho, lido da linha de comando Unicode (argv chega na pagina ANSI e perde
 // caracteres fora dela, como o dois-pontos de largura cheia que ferramentas de extracao poem nos nomes).
 std::filesystem::path WideArg(int i, const char* fallback) {
+#ifdef _WIN32
     static const std::vector<std::wstring> args = [] {
         std::vector<std::wstring> out;
         int count = 0;
@@ -1208,9 +1294,14 @@ std::filesystem::path WideArg(int i, const char* fallback) {
         return out;
     }();
     return i >= 0 && i < static_cast<int>(args.size()) ? std::filesystem::path(args[static_cast<size_t>(i)]) : std::filesystem::path(fallback);
+#else
+    (void)i;
+    return std::filesystem::path(fallback ? fallback : "");
+#endif
 }
 
 int main(int argc, char** argv) {
+#ifdef _WIN32
     // DPI Awareness: evita virtualização de DPI pelo Windows e distorção bilinear para 720p em telas de alta escala
     using SetCtx = BOOL(WINAPI*)(DPI_AWARENESS_CONTEXT);
     if (auto set = reinterpret_cast<SetCtx>(GetProcAddress(GetModuleHandleW(L"user32.dll"), "SetProcessDpiAwarenessContext"))) {
@@ -1221,10 +1312,12 @@ int main(int argc, char** argv) {
             set_aware();
         }
     }
+#endif
 
     const std::filesystem::path root = FindRoot(argc, argv);
     hle::videoout::SetGraphicsIniRoot(root);
     // AVX-512 (opcional): ligado se a CPU tiver; launcher.ini avx512=0 ou --no-avx512 desliga
+#ifdef _WIN32
     simd::SetAvx512Enabled(GetPrivateProfileIntW(L"launcher", L"avx512", 1, (root / "launcher.ini").wstring().c_str()) != 0);
 
     // Carrega resolucao e tela cheia do launcher.ini como padrao se nao informados na linha de comando
@@ -1301,6 +1394,37 @@ int main(int argc, char** argv) {
         runtime::multiplayer::SetUseHostSave(GetPrivateProfileIntW(L"launcher", L"mp_save_dono", 1, (root / "launcher.ini").wstring().c_str()) != 0); // 4.5.4
         runtime::mp_net::SetP2P(GetPrivateProfileIntW(L"launcher", L"mp_p2p", 1, (root / "launcher.ini").wstring().c_str()) != 0); // Fase 82
     }
+#else
+    const std::filesystem::path ini_path = root / "launcher.ini";
+    simd::SetAvx512Enabled(ReadMainIniInt(ini_path, "avx512", 1) != 0);
+    {
+        const std::string res = ReadMainIni(ini_path, "resolucao", "");
+        unsigned rw = 0, rh = 0;
+        if (!res.empty() && std::sscanf(res.c_str(), "%ux%u", &rw, &rh) == 2 && rw && rh) {
+            hle::videoout::SetWindowSize(rw, rh);
+        }
+        if (ReadMainIni(ini_path, "telacheia", "") == "1") {
+            hle::videoout::SetStartFullscreen(true);
+        }
+        const std::string fps_mode = ReadMainIni(ini_path, "fps", "");
+        if (!fps_mode.empty()) {
+            const bool is30 = fps_mode == "30";
+            const bool is_free = fps_mode == "livre" || fps_mode == "livre_sem_vsync";
+            hle::videoout::SetForce60Hz(!is30);
+            hle::videoout::SetUnlockedFps(is_free);
+            render::VulkanRenderer::Instance().SetUnlockedPresent(is_free);
+            render::VulkanRenderer::Instance().SetNoVsync(fps_mode == "livre_sem_vsync");
+        }
+        const std::string popup = ReadMainIni(ini_path, "popup_style", "ps5");
+        if (!popup.empty()) hle::trophy::TrophyManager::Instance().SetPopupStyle(popup);
+        const int bf = ReadMainIniInt(ini_path, "blank_frequency", 900);
+        hle::videoout::SetBlankFrequency(bf > 0 ? bf : 900);
+        hle::videoout::LoadImageSettingsFromIni();
+        runtime::multiplayer::SetFollowOwner(ReadMainIniInt(ini_path, "mp_seguir", 1) != 0);
+        runtime::multiplayer::SetUseHostSave(ReadMainIniInt(ini_path, "mp_save_dono", 1) != 0);
+        runtime::mp_net::SetP2P(ReadMainIniInt(ini_path, "mp_p2p", 1) != 0);
+    }
+#endif
     std::filesystem::path elf_path = root / "assets" / "decrypted_elfs" / "eboot.bin.elf";
     std::filesystem::path app0 = DefaultApp0(root);
     std::filesystem::path popup_test; // 3.0: --popup-test
@@ -1319,7 +1443,7 @@ int main(int argc, char** argv) {
     double texture_spike_budget_ms = 33; // Fase 40
     u32 texture_spike_count = 10;        // Fase 40
     bool test_save_ui = false;
-    DWORD timeout_s = 0; // 0 = sem limite (padrao desde a Fase 28; antes eram 15 s, heranca dos testes)
+    u32 timeout_s = 0; // 0 = sem limite (padrao desde a Fase 28; antes eram 15 s, heranca dos testes)
     u64 max_lines = 4000000; // folga para execucoes de 20 min ou mais
     std::filesystem::path shader_dump_dir = root / "assets" / "dumped_shaders";
     u32 cutscene_watchdog_s = 30; // relatorio quando a contagem de draws fica igual por tanto tempo
@@ -1691,7 +1815,9 @@ int main(int argc, char** argv) {
     std::setvbuf(stdout, nullptr, _IOFBF, 1 << 16);
     // Resolucao de 1 ms no agendador: sem isto Sleep/sleep_until arredondam para ~15,6 ms e a
     // saida de audio (5,33 ms por buffer) e os timeouts curtos do jogo perdem o ritmo.
+#ifdef _WIN32
     timeBeginPeriod(1);
+#endif
     hle::log::Init(max_lines, verbose);
     hle::log::SetRootPath(root);
     if (!selftest) {
@@ -1734,7 +1860,11 @@ int main(int argc, char** argv) {
         }
         std::printf("popup-test: written to %s\n", popup_test.string().c_str());
         std::fflush(stdout);
+#ifdef _WIN32
         ExitProcess(0); // sem destrutores estaticos (GDI+, threads do HLE)
+#else
+        _exit(0);
+#endif
     }
 
     if (lang::Pt()) {
@@ -1779,7 +1909,13 @@ int main(int argc, char** argv) {
     }
     hle::SetAddcontDirectory(selftest ? std::filesystem::path{} : addcont_dir);
     if (test_save_ui) {
-        return hle::TestSaveUi(); // so a janela da lista de saves, sem carregar o jogo
+        const int rc = hle::TestSaveUi(); // so a janela da lista de saves, sem carregar o jogo
+        std::fflush(stdout);
+#ifdef _WIN32
+        return rc;
+#else
+        _exit(rc);
+#endif
     }
     hle::SetVirtualToypadConnected(toypad);
     // Carrega o catalogo em paralelo com os shaders, mesmo quando o jogo abre sem o launcher.
@@ -1807,7 +1943,15 @@ int main(int argc, char** argv) {
         hle::gnm::PreloadAotIndex();
         hle::gnm::StartShaderWarmup(shader_warmup);
         if (live_compiler && !shader_dump_dir.empty()) {
+#ifdef _WIN32
             hle::gnm::SetLiveCompiler(root / "tools" / "shader_compiler_tool" / "build" / "shader_compiler_tool.exe", root, shader_dump_dir);
+#else
+            std::filesystem::path live_tool = root / "tools" / "shader_compiler_tool" / "build-linux" / "shader_compiler_tool";
+            if (!std::filesystem::exists(live_tool)) {
+                live_tool = root / "tools" / "shader_compiler_tool" / "build" / "shader_compiler_tool";
+            }
+            hle::gnm::SetLiveCompiler(live_tool, root, shader_dump_dir);
+#endif
         }
         hle::gnm::SetCutsceneWatchdog(cutscene_watchdog_s);
         hle::gnm::StartPerfThread();
@@ -1905,7 +2049,12 @@ int main(int argc, char** argv) {
         hle::log::Init(100000, verbose);
         const int failures = SelfTest();
         std::fflush(stdout);
+#ifdef _WIN32
         return failures;
+#else
+        // Detached HLE worker threads (VSync/Audio/Usbd) stay alive during selftest; skip static destructors to avoid glibc pthread_cond_destroy deadlock.
+        _exit(failures);
+#endif
     }
 
     // ---- 4. tela de carregamento (Fase 42) --------------------------------
@@ -1931,17 +2080,18 @@ int main(int argc, char** argv) {
                     "%u recipes skipped (their shader pair is not in the AOT pack)\n",
                     finished ? "done" : "TIME LIMIT", done, total, std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count(),
                     predicted, predicted_failed, renderer.PrewarmWaiting());
-        PROCESS_MEMORY_COUNTERS_EX memory{};
-        if (K32GetProcessMemoryInfo(GetCurrentProcess(), reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&memory), sizeof(memory))) {
-            std::printf("[PREWARM] process memory %llu MB (peak working set %llu MB)\n", static_cast<unsigned long long>(memory.PrivateUsage >> 20),
-                        static_cast<unsigned long long>(memory.PeakWorkingSetSize >> 20));
-        }
+        u64 priv_mb = 0, rss_mb = 0;
+        platform::ReadProcessMemoryMb(&priv_mb, &rss_mb);
+        std::printf("[PREWARM] process memory %llu MB (working set %llu MB)\n",
+                    static_cast<unsigned long long>(priv_mb), static_cast<unsigned long long>(rss_mb));
         renderer.SaveDiskPipelineCache();
         runtime::mp_net::Stop(); // 4.0: avisa o servidor do multiplayer que saiu
         std::fflush(stdout);
-        // Como o fechamento do jogo (hle_videoout): sem destrutores globais. Voltar do main com as threads de
-        // pipeline vivas terminava em abort (0xC0000409). O driver ja guardou cada pipeline ao cria-lo.
+#ifdef _WIN32
         TerminateProcess(GetCurrentProcess(), finished ? 0 : 3);
+#else
+        _exit(finished ? 0 : 3);
+#endif
         return finished ? 0 : 3;
     }
 
@@ -1951,7 +2101,7 @@ int main(int argc, char** argv) {
 
     // ---- 5. entrada -------------------------------------------------------
     if (timeout_s) {
-        CreateThread(nullptr, 0, WatchdogThread, reinterpret_cast<void*>(static_cast<u64>(timeout_s) * 1000), 0, nullptr);
+        std::thread(WatchdogWorker, static_cast<u64>(timeout_s) * 1000).detach();
     }
 
     static EntryParams params{};

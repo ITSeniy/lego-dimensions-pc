@@ -1,5 +1,6 @@
 #pragma once
 
+#ifdef _WIN32
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
@@ -132,3 +133,71 @@ inline int CloseAll() {
 }
 
 } // namespace toypad_proc
+#else
+#include <csignal>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <string>
+#include <unistd.h>
+#include <vector>
+
+namespace toypad_proc {
+
+inline bool IsToypadProcName(const std::string& name) {
+    if (name.empty()) return false;
+    if (name == "LegoDimensionsLauncher" || name == "lego_dimensions") return false;
+    return name.rfind("LegoToypad", 0) == 0;
+}
+
+inline bool IsToypadExeName(const wchar_t* name) {
+    if (!name) return false;
+    std::string narrow;
+    for (const wchar_t* p = name; *p; ++p) narrow.push_back(static_cast<char>(*p));
+    return IsToypadProcName(narrow);
+}
+
+inline std::vector<pid_t> FindMatchingPids(const std::string& exact_name) {
+    std::vector<pid_t> out;
+    const pid_t self = ::getpid();
+    std::error_code ec;
+    for (const auto& entry : std::filesystem::directory_iterator("/proc", ec)) {
+        const std::string fn = entry.path().filename().string();
+        if (fn.empty() || fn[0] < '0' || fn[0] > '9') continue;
+        const pid_t pid = static_cast<pid_t>(std::atoi(fn.c_str()));
+        if (pid <= 1 || pid == self) continue;
+        std::ifstream comm_f(entry.path() / "comm");
+        std::string comm;
+        if (!std::getline(comm_f, comm)) continue;
+        if (exact_name.empty() ? IsToypadProcName(comm) : (comm == exact_name)) {
+            out.push_back(pid);
+        }
+    }
+    return out;
+}
+
+inline bool IsExeRunning(const wchar_t* exact_name) {
+    if (!exact_name) return false;
+    std::string narrow;
+    for (const wchar_t* p = exact_name; *p; ++p) narrow.push_back(static_cast<char>(*p));
+    if (narrow.size() > 4 && narrow.substr(narrow.size() - 4) == ".exe") {
+        narrow.resize(narrow.size() - 4);
+    }
+    return !FindMatchingPids(narrow).empty();
+}
+
+inline bool IsRunning() {
+    return !FindMatchingPids({}).empty();
+}
+
+inline int CloseAll() {
+    const auto pids = FindMatchingPids({});
+    int closed = 0;
+    for (pid_t pid : pids) {
+        if (::kill(pid, SIGTERM) == 0) ++closed;
+    }
+    return closed;
+}
+
+} // namespace toypad_proc
+#endif

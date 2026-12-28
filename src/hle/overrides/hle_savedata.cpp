@@ -35,7 +35,10 @@
 #include <utility>
 #include <vector>
 
+#ifdef _WIN32
 #include <windows.h>
+#endif
+#include "common/platform.h"
 
 #include "hle/overrides/hle_filesystem.h"
 #include "hle/overrides/hle_savedata_mp.h"
@@ -593,9 +596,7 @@ constexpr int kDialogErrorNotInitialized = static_cast<int>(0x80B80003);
 constexpr int kDialogErrorArgNull = static_cast<int>(0x80B8000D);
 
 bool ReadableString(const char* s) {
-    MEMORY_BASIC_INFORMATION mbi;
-    return s && VirtualQuery(s, &mbi, sizeof(mbi)) && mbi.State == MEM_COMMIT &&
-           !(mbi.Protect & (PAGE_NOACCESS | PAGE_GUARD));
+    return s && platform::IsMemoryReadable(reinterpret_cast<u64>(s), 1);
 }
 
 HLE_IMPL(int, sceCommonDialogInitialize) {
@@ -742,11 +743,74 @@ std::wstring Widen(const std::string& text) {
     if (text.empty()) {
         return {};
     }
+#ifdef _WIN32
     const int size = MultiByteToWideChar(CP_UTF8, 0, text.data(), static_cast<int>(text.size()), nullptr, 0);
     std::wstring wide(static_cast<size_t>(std::max(size, 0)), L'\0');
     MultiByteToWideChar(CP_UTF8, 0, text.data(), static_cast<int>(text.size()), wide.data(), size);
     return wide;
+#else
+    std::wstring wide;
+    wide.reserve(text.size());
+    size_t i = 0;
+    while (i < text.size()) {
+        const unsigned char c = static_cast<unsigned char>(text[i]);
+        uint32_t cp = c;
+        size_t extra = 0;
+        if ((c & 0x80u) == 0) {
+            extra = 0;
+        } else if ((c & 0xE0u) == 0xC0u && i + 1 < text.size()) {
+            cp = c & 0x1Fu;
+            extra = 1;
+        } else if ((c & 0xF0u) == 0xE0u && i + 2 < text.size()) {
+            cp = c & 0x0Fu;
+            extra = 2;
+        } else if ((c & 0xF8u) == 0xF0u && i + 3 < text.size()) {
+            cp = c & 0x07u;
+            extra = 3;
+        }
+        bool valid = true;
+        for (size_t k = 1; k <= extra; ++k) {
+            const unsigned char b = static_cast<unsigned char>(text[i + k]);
+            if ((b & 0xC0u) != 0x80u) { valid = false; break; }
+            cp = (cp << 6) | (b & 0x3Fu);
+        }
+        if (valid) {
+            wide.push_back(static_cast<wchar_t>(cp));
+            i += 1 + extra;
+        } else {
+            wide.push_back(static_cast<wchar_t>(c));
+            ++i;
+        }
+    }
+    return wide;
+#endif
 }
+
+#ifndef _WIN32
+std::string NarrowUtf8(const std::wstring& wide) {
+    std::string out;
+    out.reserve(wide.size());
+    for (wchar_t wc : wide) {
+        const uint32_t cp = static_cast<uint32_t>(wc);
+        if (cp < 0x80u) {
+            out.push_back(static_cast<char>(cp));
+        } else if (cp < 0x800u) {
+            out.push_back(static_cast<char>(0xC0u | (cp >> 6)));
+            out.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
+        } else if (cp < 0x10000u) {
+            out.push_back(static_cast<char>(0xE0u | (cp >> 12)));
+            out.push_back(static_cast<char>(0x80u | ((cp >> 6) & 0x3Fu)));
+            out.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
+        } else {
+            out.push_back(static_cast<char>(0xF0u | (cp >> 18)));
+            out.push_back(static_cast<char>(0x80u | ((cp >> 12) & 0x3Fu)));
+            out.push_back(static_cast<char>(0x80u | ((cp >> 6) & 0x3Fu)));
+            out.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
+        }
+    }
+    return out;
+}
+#endif
 
 // Data da ultima gravacao dentro da pasta do save (o arquivo mais recente).
 std::wstring LastWrite(const std::filesystem::path& dir) {
@@ -769,12 +833,17 @@ std::wstring LastWrite(const std::filesystem::path& dir) {
                                                                                            std::chrono::system_clock::now());
     const std::time_t seconds = std::chrono::system_clock::to_time_t(system);
     std::tm local{};
+#ifdef _WIN32
     localtime_s(&local, &seconds);
+#else
+    localtime_r(&seconds, &local);
+#endif
     wchar_t text[64];
     std::wcsftime(text, 64, lang::T(L"%d/%m/%Y %H:%M", L"%Y-%m-%d %H:%M"), &local);
     return text;
 }
 
+#ifdef _WIN32
 void DialogFinish(HWND hwnd, bool canceled) {
     DialogUi& ui = *g_dialog_ui;
     ui.finished = true;
@@ -969,6 +1038,41 @@ void SaveDialogThread(DialogUi ui) {
     }
     g_save_dialog_status = kStatusFinished;
 }
+#else
+void SaveDialogThread(DialogUi ui) {
+    const char* automatic = std::getenv("LD_SAVE_UI_AUTO");
+    if (automatic) {
+        for (size_t i = 0; i < ui.entries.size(); ++i) {
+            if (ui.entries[i].dir == automatic) ui.selected = static_cast<int>(i);
+        }
+        ui.canceled = ui.entries.empty();
+    } else {
+        videoout::SaveDialogRequest req;
+        req.title = NarrowUtf8(ui.title);
+        req.selected = ui.selected;
+        req.rows.reserve(ui.entries.size());
+        for (const auto& e : ui.entries) {
+            req.rows.push_back({NarrowUtf8(e.line1), NarrowUtf8(e.line2)});
+        }
+        const int chosen = videoout::RunLinuxSaveDialogModal(req);
+        if (chosen < 0 || chosen >= static_cast<int>(ui.entries.size())) {
+            ui.canceled = true;
+        } else {
+            ui.selected = chosen;
+            ui.canceled = false;
+        }
+    }
+    {
+        std::lock_guard lock(g_mutex);
+        g_dialog_canceled = ui.canceled || ui.entries.empty();
+        g_dialog_choice = g_dialog_canceled ? std::string() : ui.entries[static_cast<size_t>(ui.selected)].dir;
+    }
+    log::Tagged("GAME STATE", "save list: %s", g_dialog_canceled ? "cancelled by player"
+                                                                 : g_dialog_choice.empty() ? "NEW save selected"
+                                                                                           : ("selected " + g_dialog_choice).c_str());
+    g_save_dialog_status = kStatusFinished;
+}
+#endif
 
 // Monta a lista a partir do pedido do jogo. false = nada a mostrar (o chamador responde OK).
 bool BuildSaveList(const SaveDataDialogParam* param, DialogUi* ui) {
@@ -1166,8 +1270,13 @@ int TestSaveUi() {
     std::printf("save list: %zu item(s)\n", ui.entries.size());
     std::fflush(stdout);
     g_save_dialog_status = kStatusRunning;
+#ifdef _WIN32
     std::thread(SaveDialogThread, std::move(ui)).join();
+#else
+    SaveDialogThread(std::move(ui));
+#endif
     std::printf("result: %s\n", g_dialog_canceled ? "cancelled" : g_dialog_choice.empty() ? "new save" : g_dialog_choice.c_str());
+    std::fflush(stdout);
     return 0;
 }
 } // namespace hle

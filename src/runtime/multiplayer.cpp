@@ -10,7 +10,10 @@
 #include "runtime/multiplayer.h"
 
 #define WIN32_LEAN_AND_MEAN
+#ifdef _WIN32
 #include <windows.h>
+#endif
+#include "common/platform.h"
 
 #include <Zydis/Zydis.h>
 
@@ -40,7 +43,7 @@
 #include "hle/overrides/hle_savedata_mp.h"
 
 namespace runtime::multiplayer {
-void OnLocalKill(unsigned long long obj, unsigned long long killer); // Fase 80 (no fim do arquivo)
+void OnLocalKill(u64 obj, u64 killer); // Fase 80 (no fim do arquivo)
 void Announce(const std::string& payload); // 4.2: avisa a sala e guarda no registro da area (fora do namespace anonimo)
 namespace {
 std::string CurrentArea();
@@ -111,7 +114,7 @@ std::mutex g_config_mutex;
 // 4.5.4: lido pelos ganchos em varias threads (FIOS2, NuBgProc, jogo) e escrito pela janela do F3
 std::atomic<bool> g_enabled{false};
 u8* g_base = nullptr;
-DWORD g_main_tid = 0;
+u64 g_main_tid = 0;
 // 4.4.5: o motivo da ultima falha de conexao (a janela do F3 mostra isso em vez de so "fora da rede").
 std::string g_last_error; // g_error_mutex (4.5.4)
 std::mutex g_error_mutex;
@@ -132,6 +135,7 @@ thread_local int g_region_count = 0, g_region_next = 0;
 
 bool Readable(u64 address, u64 size) {
     if (address < 0x10000 || address + size < address) return false;
+#ifdef _WIN32
     for (int i = 0; i < g_region_count; ++i) {
         if (address >= g_regions[i].lo && address + size <= g_regions[i].hi) return true;
     }
@@ -143,6 +147,9 @@ bool Readable(u64 address, u64 size) {
     g_region_next = (g_region_next + 1) % 32;
     g_region_count = std::min(g_region_count + 1, 32);
     return address + size <= hi;
+#else
+    return platform::IsMemoryReadable(address, size);
+#endif
 }
 
 u64 ReadPointer(u64 address) {
@@ -192,16 +199,17 @@ void* Hook(u64 offset, const void* replacement) {
         }
         length += insn.length;
     }
-    auto* trampoline = static_cast<u8*>(VirtualAlloc(nullptr, 64, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE));
+    auto* trampoline = static_cast<u8*>(platform::AllocPages(nullptr, 64, true));
     if (!trampoline) return nullptr;
     std::memcpy(trampoline, target, length);
     WriteJump(trampoline + length, target + length);
-    DWORD old = 0;
-    VirtualProtect(target, length, PAGE_EXECUTE_READWRITE, &old);
+    const u64 page_start = AlignDown(reinterpret_cast<u64>(target), 0x1000);
+    const u64 page_end = AlignUp(reinterpret_cast<u64>(target) + length, 0x1000);
+    platform::ProtectPages(reinterpret_cast<void*>(page_start), page_end - page_start, true, true, true);
     WriteJump(target, replacement);
     std::memset(target + 14, 0x90, length - 14);
-    VirtualProtect(target, length, old, &old);
-    FlushInstructionCache(GetCurrentProcess(), target, length);
+    platform::ProtectPages(reinterpret_cast<void*>(page_start), page_end - page_start, true, false, true);
+    platform::FlushICache(target, length);
     return trampoline;
 }
 
@@ -811,8 +819,8 @@ void ApplyGroundLocomotion(u64 inst, const Drive& drive) {
 HLE_SYSV_ABI u64 ControlHook(u64 inst, float dt) {
     Drive* d = nullptr;
     ++g_hook_calls;
-    if (GetCurrentThreadId() != g_main_tid) ++g_hook_other_thread;
-    if (g_drive_count && GetCurrentThreadId() == g_main_tid) {
+    if (platform::CurrentTid() != g_main_tid) ++g_hook_other_thread;
+    if (g_drive_count && platform::CurrentTid() == g_main_tid) {
         for (int i = 0; i < g_drive_count; ++i) {
             if (g_drive[i].inst == inst) d = &g_drive[i];
         }
@@ -1020,7 +1028,7 @@ void GrowPortalSlots() {
     const u64 inline_storage = desc + 0x10;
     if (g_extra_slots <= 0 || At<u64>(desc) != inline_storage) return;
     const int total = 7 + g_extra_slots;
-    void* block = VirtualAlloc(nullptr, total * kSlotStep + 0x100, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    void* block = platform::AllocPages(nullptr, total * kSlotStep + 0x100, false);
     if (!block) return;
     At<u64>(desc) = reinterpret_cast<u64>(block);
     At<s32>(desc + 8) = 0;
@@ -1153,7 +1161,7 @@ int GizmoClipIndex(u64 gizmo, u64 clip) {
 }
 
 void OnGameplayCutscene(u64 payload) {
-    if (GetCurrentThreadId() != g_main_tid || !g_play_gizmo_fn || !Readable(payload, 0x20)) return;
+    if (platform::CurrentTid() != g_main_tid || !g_play_gizmo_fn || !Readable(payload, 0x20)) return;
     const u64 gizmo = At<u64>(payload + 0x10);
     const int clip = GizmoClipIndex(gizmo, At<u64>(payload + 0x18));
     if (clip < 0) return;
@@ -1534,7 +1542,7 @@ bool ShiftPosition(u64 target, std::array<float, 4>& position) {
 
 HLE_SYSV_ABI void ShiftArriveHook(u64 target, u64 character_ref) {
     const u64 actor = character_ref > 0x370 ? character_ref - 0x370 : 0;
-    if (GetCurrentThreadId() != g_main_tid || !runtime::mp_net::SelfId() || !IsLocalPlayer(actor)) {
+    if (platform::CurrentTid() != g_main_tid || !runtime::mp_net::SelfId() || !IsLocalPlayer(actor)) {
         g_shift_arrive(target, character_ref);
         return;
     }
@@ -1634,6 +1642,7 @@ void ScanGadgets() {
     const u64 shift_area = reinterpret_cast<u64>(g_base) + kShiftAreaVtable;
     std::vector<u64> found, chars, builds_found, spawners, flight_addons, shift_areas;
     std::vector<u64> buf(1 << 17); // 1 MB
+#ifdef _WIN32
     HANDLE self = GetCurrentProcess();
     for (u64 addr = 0x1000000000ull; addr < 0x1100000000ull;) {
         // 4.5.4: a fase trocou ou entrou carregamento: o mundo que estava sendo listado nao existe mais
@@ -1661,6 +1670,10 @@ void ScanGadgets() {
         }
         addr = end;
     }
+#else
+    (void)epoch; (void)level_epoch; (void)want_char; (void)want_spawner;
+    (void)hub_flight; (void)level_flight; (void)shift_area;
+#endif
     std::lock_guard lock(g_gadget_mutex);
     g_gadgets.swap(found);
     g_characters.swap(chars);
@@ -1713,7 +1726,7 @@ HLE_SYSV_ABI u64 ScriptSpawnHook(u64 spawner, u64 count, u64 c, u64 d, u64 e, u6
     const unsigned epoch = g_area_epoch.load();
     const u64 result = g_script_spawn(spawner, count, c, d, e, f);
     if (g_applying || !g_enabled || !static_cast<int>(result) ||
-        epoch != g_area_epoch || GetCurrentThreadId() != g_main_tid || !IsScriptSpawner(spawner)) return result;
+        epoch != g_area_epoch || platform::CurrentTid() != g_main_tid || !IsScriptSpawner(spawner)) return result;
     const int self = runtime::mp_net::SelfId();
     if (self && self == runtime::mp_net::OwnerId()) {
         const std::string name = GadgetName(spawner);
@@ -4836,8 +4849,8 @@ std::string HostSaveStatus() {
 
 void Tick() {
     if (!g_enabled) return;
-    if (!g_main_tid) g_main_tid = GetCurrentThreadId();
-    if (GetCurrentThreadId() != g_main_tid) return;
+    if (!g_main_tid) g_main_tid = platform::CurrentTid();
+    if (platform::CurrentTid() != g_main_tid) return;
     SaveSyncCollect(); // 4.5.4: save da campanha do dono (tambem na tela inicial, antes dos ganchos)
     SaveSyncTick(runtime::mp_net::Now());
     if (g_hooks_wanted.exchange(false) && !InstallHooks()) {

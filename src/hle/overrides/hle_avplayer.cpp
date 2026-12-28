@@ -1,14 +1,18 @@
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cinttypes>
 #include <condition_variable>
 #include <cstring>
 #include <deque>
+#include <filesystem>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <thread>
 #include <vector>
 
+#ifdef _WIN32
 #include <windows.h>
 
 #include <objbase.h>
@@ -19,6 +23,21 @@
 #include <mferror.h>
 #include <mfidl.h>
 #include <mfreadwrite.h>
+#else
+#include <cerrno>
+#include <fcntl.h>
+#include <unistd.h>
+#ifdef LD_HAS_FFMPEG
+extern "C" {
+#include <libavcodec/avcodec.h>
+#include <libavformat/avformat.h>
+#include <libavutil/error.h>
+#include <libavutil/imgutils.h>
+#include <libavutil/pixfmt.h>
+#include <libswscale/swscale.h>
+}
+#endif
+#endif
 
 #include "common/types.h"
 #include "hle/hle_log.h"
@@ -29,7 +48,8 @@
 // libSceAvPlayer: o unico video do jogo e o episodio de Teen Titans Go! do pacote da DLC (opus_teentitansgo\movies\
 // xboxone_ps4\teentitansgo_edit_mute 10000br.mp4, H.264 sem audio: o audio e um som do proprio jogo). O jogo so passa
 // "myfile.mp4" ao AddSource e le o arquivo pelas proprias funcoes de leitura; aqui o .mp4 e achado pelo indice do
-// radar e lido direto do pacote no disco (guardado sem compressao), decodificado pelo Media Foundation do Windows.
+// radar e lido direto do pacote no disco (guardado sem compressao), decodificado pelo Media Foundation (Windows)
+// ou FFmpeg (Linux).
 //
 // O que o jogo faz com o player (eboot 1.24):
 // - eboot+0x843150 chama sceAvPlayerStart e espera em "while (!IsActive()) usleep(1000)".
@@ -53,6 +73,7 @@ std::string g_av_last_pack;
 std::string g_av_last_state = "IDLE";
 std::string g_av_last_error;
 
+#ifdef _WIN32
 const char* DescribeMfError(HRESULT hr) {
     switch (static_cast<u32>(hr)) {
     case 0xC00D5212u: return "MF_E_TOPO_CODEC_NOT_FOUND (missing H.264/MP4 codec or Windows Media Feature Pack)";
@@ -62,6 +83,7 @@ const char* DescribeMfError(HRESULT hr) {
     default: return "Media Foundation error";
     }
 }
+#endif
 
 void RecordAvError(const std::string& err) {
     std::lock_guard lock(g_av_diag_mutex);
@@ -90,6 +112,8 @@ struct Frame {
 u32 AlignUp(u32 value, u32 align) {
     return (value + align - 1) / align * align;
 }
+
+#ifdef _WIN32
 
 // IStream sobre um trecho de um arquivo (o .mp4 dentro do pacote .DAT2); o Media Foundation le por ele.
 class RangeStream final : public IStream {
@@ -408,6 +432,352 @@ private:
     bool finished_ = false;
     bool quit_ = false;
 };
+#elif defined(LD_HAS_FFMPEG)
+class Decoder {
+public:
+    static constexpr size_t kQueue = 8;
+
+    bool Open(const std::filesystem::path& pack, u64 offset, u64 size) {
+        thread_ = std::thread([this, pack, offset, size] { Run(pack, offset, size); });
+        std::unique_lock lock(mutex_);
+        cv_.wait(lock, [this] { return opened_ || finished_; });
+        return opened_;
+    }
+
+    ~Decoder() {
+        {
+            std::lock_guard lock(mutex_);
+            quit_ = true;
+        }
+        cv_.notify_all();
+        if (thread_.joinable()) {
+            thread_.join();
+        }
+    }
+
+    u32 width = 0, height = 0, pitch = 0;
+    u64 duration_ms = 0;
+
+    bool Pop(u64 now_ms, Frame* out) {
+        std::lock_guard lock(mutex_);
+        if (queue_.empty() || queue_.front().timestamp_ms > now_ms) {
+            return false;
+        }
+        *out = std::move(queue_.front());
+        queue_.pop_front();
+        cv_.notify_all();
+        return true;
+    }
+
+    bool Done() {
+        std::lock_guard lock(mutex_);
+        return finished_ && queue_.empty();
+    }
+
+    u64 frames = 0;
+
+private:
+    struct RangeIo {
+        int fd = -1;
+        u64 base = 0;
+        u64 size = 0;
+        u64 pos = 0;
+    };
+
+    static int ReadPacket(void* opaque, uint8_t* buf, int buf_size) {
+        auto* io = static_cast<RangeIo*>(opaque);
+        if (!io || io->fd < 0 || buf_size <= 0) return AVERROR(EINVAL);
+        if (io->pos >= io->size) return AVERROR_EOF;
+        const size_t want = static_cast<size_t>(std::min<u64>(static_cast<u64>(buf_size), io->size - io->pos));
+        ssize_t got = 0;
+        do {
+            got = ::pread(io->fd, buf, want, static_cast<off_t>(io->base + io->pos));
+        } while (got < 0 && errno == EINTR);
+        if (got < 0) return AVERROR(errno);
+        if (got == 0) return AVERROR_EOF;
+        io->pos += static_cast<u64>(got);
+        return static_cast<int>(got);
+    }
+
+    static int64_t SeekPacket(void* opaque, int64_t offset, int whence) {
+        auto* io = static_cast<RangeIo*>(opaque);
+        if (!io) return AVERROR(EINVAL);
+        if (whence == AVSEEK_SIZE) return static_cast<int64_t>(io->size);
+        const int base_whence = whence & ~AVSEEK_FORCE;
+        int64_t target = 0;
+        if (base_whence == SEEK_SET) target = offset;
+        else if (base_whence == SEEK_CUR) target = static_cast<int64_t>(io->pos) + offset;
+        else if (base_whence == SEEK_END) target = static_cast<int64_t>(io->size) + offset;
+        else return AVERROR(EINVAL);
+        if (target < 0) return AVERROR(EINVAL);
+        io->pos = static_cast<u64>(target);
+        return target;
+    }
+
+    static std::string AvErrStr(int err) {
+        char buf[AV_ERROR_MAX_STRING_SIZE]{};
+        av_strerror(err, buf, sizeof(buf));
+        return buf;
+    }
+
+    bool ConvertFrameToNv12(const AVFrame* avf, SwsContext*& sws, int& sws_w, int& sws_h, int& sws_fmt, Frame* out) {
+        if (!avf || avf->width <= 0 || avf->height <= 0) return false;
+        const u32 src_w = static_cast<u32>(avf->width);
+        const u32 src_h = static_cast<u32>(avf->height);
+        u32 dst_w, dst_h, dst_p;
+        {
+            std::lock_guard lock(mutex_);
+            dst_w = width;
+            dst_h = height;
+            dst_p = pitch;
+        }
+        out->nv12.assign(static_cast<size_t>(dst_p) * dst_h * 3 / 2, 0);
+        u8* dst_y = out->nv12.data();
+        u8* dst_uv = dst_y + static_cast<size_t>(dst_p) * dst_h;
+        const u32 copy_w = std::min(src_w, dst_p);
+
+        if (avf->format == AV_PIX_FMT_NV12) {
+            for (u32 y = 0; y < dst_h; ++y) {
+                const u32 sy = std::min(y, src_h - 1);
+                std::memcpy(dst_y + static_cast<size_t>(y) * dst_p,
+                            avf->data[0] + static_cast<ptrdiff_t>(sy) * avf->linesize[0], copy_w);
+            }
+            const u32 uv_src_h = std::max(1u, src_h / 2);
+            for (u32 y = 0; y < dst_h / 2; ++y) {
+                const u32 sy = std::min(y, uv_src_h - 1);
+                std::memcpy(dst_uv + static_cast<size_t>(y) * dst_p,
+                            avf->data[1] + static_cast<ptrdiff_t>(sy) * avf->linesize[1], copy_w);
+            }
+            return true;
+        }
+
+        if (avf->format == AV_PIX_FMT_YUV420P || avf->format == AV_PIX_FMT_YUVJ420P) {
+            for (u32 y = 0; y < dst_h; ++y) {
+                const u32 sy = std::min(y, src_h - 1);
+                std::memcpy(dst_y + static_cast<size_t>(y) * dst_p,
+                            avf->data[0] + static_cast<ptrdiff_t>(sy) * avf->linesize[0], copy_w);
+            }
+            const u32 uv_src_h = std::max(1u, src_h / 2);
+            const u32 uv_pairs = copy_w / 2;
+            for (u32 y = 0; y < dst_h / 2; ++y) {
+                const u32 sy = std::min(y, uv_src_h - 1);
+                const u8* su = avf->data[1] + static_cast<ptrdiff_t>(sy) * avf->linesize[1];
+                const u8* sv = avf->data[2] + static_cast<ptrdiff_t>(sy) * avf->linesize[2];
+                u8* d = dst_uv + static_cast<size_t>(y) * dst_p;
+                for (u32 x = 0; x < uv_pairs; ++x) {
+                    d[x * 2] = su[x];
+                    d[x * 2 + 1] = sv[x];
+                }
+            }
+            return true;
+        }
+
+        if (!sws || sws_w != avf->width || sws_h != avf->height || sws_fmt != avf->format) {
+            if (sws) sws_freeContext(sws);
+            sws = sws_getContext(avf->width, avf->height, static_cast<AVPixelFormat>(avf->format),
+                                 static_cast<int>(dst_w), static_cast<int>(dst_h), AV_PIX_FMT_NV12,
+                                 SWS_BILINEAR, nullptr, nullptr, nullptr);
+            sws_w = avf->width;
+            sws_h = avf->height;
+            sws_fmt = avf->format;
+        }
+        if (!sws) return false;
+        uint8_t* dst_planes[4] = {dst_y, dst_uv, nullptr, nullptr};
+        int dst_strides[4] = {static_cast<int>(dst_p), static_cast<int>(dst_p), 0, 0};
+        sws_scale(sws, avf->data, avf->linesize, 0, avf->height, dst_planes, dst_strides);
+        return true;
+    }
+
+    void Run(const std::filesystem::path& pack, u64 offset, u64 size) {
+        RangeIo io{};
+        io.fd = ::open(pack.string().c_str(), O_RDONLY);
+        io.base = offset;
+        io.size = size;
+        if (io.fd < 0) {
+            const int e = errno;
+            log::Tagged("AVPLAYER", "ERROR: could not open %s (errno=%d)", pack.string().c_str(), e);
+            RecordAvError("open failed for " + pack.string() + " (errno=" + std::to_string(e) + ")");
+            std::lock_guard lock(mutex_);
+            finished_ = true;
+            cv_.notify_all();
+            return;
+        }
+
+        constexpr int kAvioBufSize = 65536;
+        uint8_t* avio_buf = static_cast<uint8_t*>(av_malloc(kAvioBufSize));
+        AVIOContext* avio_ctx = avio_buf
+            ? avio_alloc_context(avio_buf, kAvioBufSize, 0, &io, ReadPacket, nullptr, SeekPacket)
+            : nullptr;
+        AVFormatContext* fmt_ctx = avformat_alloc_context();
+        AVCodecContext* codec_ctx = nullptr;
+        SwsContext* sws = nullptr;
+        int sws_w = 0, sws_h = 0, sws_fmt = -1;
+        int vid_idx = -1;
+        bool ok = false;
+
+        if (avio_ctx && fmt_ctx) {
+            fmt_ctx->pb = avio_ctx;
+            fmt_ctx->flags |= AVFMT_FLAG_CUSTOM_IO;
+            int rc = avformat_open_input(&fmt_ctx, "movie.mp4", nullptr, nullptr);
+            if (rc < 0) {
+                const std::string err = "avformat_open_input: " + AvErrStr(rc);
+                log::Tagged("AVPLAYER", "ERROR: %s", err.c_str());
+                RecordAvError(err);
+            } else if ((rc = avformat_find_stream_info(fmt_ctx, nullptr)) < 0) {
+                const std::string err = "avformat_find_stream_info: " + AvErrStr(rc);
+                log::Tagged("AVPLAYER", "ERROR: %s", err.c_str());
+                RecordAvError(err);
+            } else {
+                const AVCodec* codec = nullptr;
+                vid_idx = av_find_best_stream(fmt_ctx, AVMEDIA_TYPE_VIDEO, -1, -1, &codec, 0);
+                if (vid_idx < 0 || !codec) {
+                    RecordAvError("no supported video stream found");
+                } else {
+                    codec_ctx = avcodec_alloc_context3(codec);
+                    if (codec_ctx &&
+                        avcodec_parameters_to_context(codec_ctx, fmt_ctx->streams[vid_idx]->codecpar) >= 0) {
+                        codec_ctx->thread_count = 0;
+                        rc = avcodec_open2(codec_ctx, codec, nullptr);
+                        if (rc >= 0) {
+                            const u32 fw = static_cast<u32>(std::max(1, codec_ctx->width));
+                            const u32 fh = static_cast<u32>(std::max(1, codec_ctx->height));
+                            {
+                                std::lock_guard lock(mutex_);
+                                width = AlignUp(fw, 16);
+                                height = AlignUp(fh, 16);
+                                pitch = AlignUp(fw, 64);
+                            }
+                            if (fmt_ctx->duration > 0 && fmt_ctx->duration != AV_NOPTS_VALUE) {
+                                duration_ms = static_cast<u64>(fmt_ctx->duration / 1000);
+                            } else if (fmt_ctx->streams[vid_idx]->duration > 0 &&
+                                       fmt_ctx->streams[vid_idx]->duration != AV_NOPTS_VALUE) {
+                                const double secs = fmt_ctx->streams[vid_idx]->duration * av_q2d(fmt_ctx->streams[vid_idx]->time_base);
+                                duration_ms = static_cast<u64>(std::max(0.0, secs * 1000.0));
+                            }
+                            ok = true;
+                        } else {
+                            const std::string err = "avcodec_open2: " + AvErrStr(rc);
+                            log::Tagged("AVPLAYER", "ERROR: %s", err.c_str());
+                            RecordAvError(err);
+                        }
+                    }
+                }
+            }
+        }
+
+        {
+            std::lock_guard lock(mutex_);
+            opened_ = ok;
+            finished_ = !ok;
+        }
+        cv_.notify_all();
+
+        if (ok) {
+            AVPacket* pkt = av_packet_alloc();
+            AVFrame* avf = av_frame_alloc();
+            const AVRational tb = fmt_ctx->streams[vid_idx]->time_base;
+
+            auto drain_frames = [&]() -> bool {
+                while (true) {
+                    const int rc = avcodec_receive_frame(codec_ctx, avf);
+                    if (rc == AVERROR(EAGAIN) || rc == AVERROR_EOF) {
+                        return true;
+                    }
+                    if (rc < 0) {
+                        log::Tagged("AVPLAYER", "ERROR: avcodec_receive_frame: %s", AvErrStr(rc).c_str());
+                        return false;
+                    }
+                    {
+                        std::unique_lock lock(mutex_);
+                        cv_.wait(lock, [this] { return quit_ || queue_.size() < kQueue; });
+                        if (quit_) return false;
+                    }
+                    Frame frame;
+                    if (ConvertFrameToNv12(avf, sws, sws_w, sws_h, sws_fmt, &frame)) {
+                        const int64_t pts = avf->best_effort_timestamp;
+                        if (pts != AV_NOPTS_VALUE && pts >= 0) {
+                            frame.timestamp_ms = static_cast<u64>(pts * av_q2d(tb) * 1000.0);
+                        } else {
+                            frame.timestamp_ms = frames * 33;
+                        }
+                        std::lock_guard lock(mutex_);
+                        queue_.push_back(std::move(frame));
+                        ++frames;
+                        g_av_frames_decoded.fetch_add(1, std::memory_order_relaxed);
+                    }
+                    av_frame_unref(avf);
+                }
+            };
+
+            while (pkt && avf) {
+                {
+                    std::unique_lock lock(mutex_);
+                    cv_.wait(lock, [this] { return quit_ || queue_.size() < kQueue; });
+                    if (quit_) break;
+                }
+                const int rrc = av_read_frame(fmt_ctx, pkt);
+                if (rrc == AVERROR_EOF) {
+                    avcodec_send_packet(codec_ctx, nullptr);
+                    drain_frames();
+                    break;
+                }
+                if (rrc < 0) {
+                    log::Tagged("AVPLAYER", "ERROR: av_read_frame: %s", AvErrStr(rrc).c_str());
+                    break;
+                }
+                if (pkt->stream_index == vid_idx) {
+                    const int src = avcodec_send_packet(codec_ctx, pkt);
+                    av_packet_unref(pkt);
+                    if (src < 0 && src != AVERROR(EAGAIN)) {
+                        log::Tagged("AVPLAYER", "ERROR: avcodec_send_packet: %s", AvErrStr(src).c_str());
+                        break;
+                    }
+                    if (!drain_frames()) break;
+                } else {
+                    av_packet_unref(pkt);
+                }
+            }
+            av_frame_free(&avf);
+            av_packet_free(&pkt);
+        }
+
+        if (sws) sws_freeContext(sws);
+        if (codec_ctx) avcodec_free_context(&codec_ctx);
+        if (fmt_ctx) avformat_close_input(&fmt_ctx);
+        if (avio_ctx) {
+            av_freep(&avio_ctx->buffer);
+            avio_context_free(&avio_ctx);
+        } else if (avio_buf) {
+            av_free(avio_buf);
+        }
+        ::close(io.fd);
+
+        std::lock_guard lock(mutex_);
+        finished_ = true;
+    }
+
+    std::thread thread_;
+    std::mutex mutex_;
+    std::condition_variable cv_;
+    std::deque<Frame> queue_;
+    bool opened_ = false;
+    bool finished_ = false;
+    bool quit_ = false;
+};
+#else
+class Decoder {
+public:
+    bool Open(const std::filesystem::path&, u64, u64) {
+        RecordAvError("built without FFmpeg support");
+        return false;
+    }
+    u32 width = 0, height = 0, pitch = 0;
+    u64 duration_ms = 0;
+    bool Pop(u64, Frame*) { return false; }
+    bool Done() { return true; }
+    u64 frames = 0;
+};
+#endif
 
 struct AvPlayer {
     void* user_data = nullptr;
@@ -460,8 +830,14 @@ std::unique_ptr<Decoder> OpenVideo() {
         return nullptr;
     }
     RecordAvState("READY", nullptr, file.guest_pack.c_str());
-    log::Tagged("AVPLAYER", "video %s (%s, %.0f MB): %ux%u, %.1f s, decoded by Media Foundation", file.name.c_str(),
-                file.guest_pack.c_str(), file.size / 1048576.0, decoder->width, decoder->height, decoder->duration_ms / 1000.0);
+    log::Tagged("AVPLAYER", "video %s (%s, %.0f MB): %ux%u, %.1f s, decoded by %s", file.name.c_str(),
+                file.guest_pack.c_str(), file.size / 1048576.0, decoder->width, decoder->height, decoder->duration_ms / 1000.0,
+#ifdef _WIN32
+                "Media Foundation"
+#else
+                "FFmpeg"
+#endif
+    );
     return decoder;
 }
 

@@ -8,8 +8,10 @@
 #include "runtime/lang.h"
 #include "hle_log.h"
 
+#ifdef _WIN32
 #include <windows.h>
 #include <mmsystem.h>
+#endif
 #include <fstream>
 #include <sstream>
 #include <chrono>
@@ -199,6 +201,7 @@ std::vector<unsigned char> Chime(std::initializer_list<std::pair<float, float>> 
 }
 
 // mp3 (ou wav) por MCI numa thread propria: abre, toca ate o fim e fecha
+#ifdef _WIN32
 void PlayMci(const std::filesystem::path& path) {
     static std::atomic<int> s_counter{0};
     const std::wstring alias = L"ld_trophy_" + std::to_wstring(++s_counter);
@@ -210,6 +213,7 @@ void PlayMci(const std::filesystem::path& path) {
         }
     }).detach();
 }
+#endif
 
 } // namespace
 
@@ -242,33 +246,40 @@ void TrophyManager::PlayTrophySound(char type) {
     const char* tier = type == 'P' ? "_platinum" : type == 'G' ? "_gold" : type == 'S' ? "_silver" : "_bronze";
     for (const std::string& name : {file + tier, file}) {
         if (const auto wav = sounds / (name + ".wav"); std::filesystem::exists(wav, ec)) {
-            PlaySoundW(wav.c_str(), nullptr, SND_FILENAME | SND_ASYNC | SND_NODEFAULT);
+            trophy_sound::PlayWavFile(wav);
             return;
         }
+#ifdef _WIN32
         if (const auto mp3 = sounds / (name + ".mp3"); std::filesystem::exists(mp3, ec)) {
             PlayMci(mp3);
             return;
         }
+#endif
     }
     // 2) o som personalizado antigo (um para todos)
     if (const auto custom = root_path / "assets" / "custom_trophy" / "trophy.wav"; std::filesystem::exists(custom, ec)) {
-        PlaySoundW(custom.c_str(), nullptr, SND_FILENAME | SND_ASYNC | SND_NODEFAULT);
+        trophy_sound::PlayWavFile(custom);
         return;
     }
     // 3) os sons que ja vem no port
     const void* sound = kTrophySoundPlaystation;
+    size_t sound_len = kTrophySoundPlaystation_len;
     if (key.rfind("xbox", 0) == 0) {
         sound = kTrophySoundXbox;
+        sound_len = kTrophySoundXbox_len;
     } else if (key == "steam") {
         sound = kTrophySoundSteam;
+        sound_len = kTrophySoundSteam_len;
     } else if (key == "wiiu") {
         static const auto s_wiiu = Chime({{1046.5f, 0.0f}, {1318.5f, 0.09f}, {1568.0f, 0.18f}, {2093.0f, 0.27f}}, 1.1f, 5.0f);
         sound = s_wiiu.data();
+        sound_len = s_wiiu.size();
     } else if (key == "switch") {
         static const auto s_switch = Chime({{1318.5f, 0.0f}, {1975.5f, 0.075f}}, 0.55f, 9.0f);
         sound = s_switch.data();
+        sound_len = s_switch.size();
     }
-    PlaySoundW(reinterpret_cast<LPCWSTR>(sound), nullptr, SND_MEMORY | SND_ASYNC | SND_NODEFAULT);
+    trophy_sound::PlayWavMemory(sound, sound_len);
 }
 
 void TrophyManager::SetSoundType(const std::string& sound_name) {
@@ -427,13 +438,19 @@ void TrophyManager::LoadTrophyXml() {
 
 void TrophyManager::SaveTrophyXml() {
     auto atomic_replace = [](const std::filesystem::path& tmp, const std::filesystem::path& dst) {
+#ifdef _WIN32
         if (!MoveFileExW(tmp.c_str(), dst.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
             std::error_code ec;
             std::filesystem::rename(tmp, dst, ec);
         }
+#else
+        std::error_code ec;
+        std::filesystem::rename(tmp, dst, ec);
+#endif
     };
 
-    const auto xml_tmp = m_xml_path.wstring() + L".tmp";
+    std::filesystem::path xml_tmp = m_xml_path;
+    xml_tmp += ".tmp";
     {
         std::ofstream out(xml_tmp, std::ios::binary | std::ios::trunc);
         if (!out) return;

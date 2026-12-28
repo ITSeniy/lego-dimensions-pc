@@ -5,6 +5,12 @@
 #include <cstdint>
 #include <vulkan/vulkan.h>
 
+#ifdef _WIN32
+#define NGX_CALL __cdecl
+#else
+#define NGX_CALL
+#endif
+
 struct ID3D11Resource;
 struct ID3D12Resource;
 
@@ -75,7 +81,7 @@ struct PathListInfo {
     unsigned int length;
 };
 
-using AppLogCallback = void(__cdecl*)(const char* message, LoggingLevel level, Feature source);
+using AppLogCallback = void(NGX_CALL*)(const char* message, LoggingLevel level, Feature source);
 
 struct LoggingInfo {
     AppLogCallback logging_callback;
@@ -167,39 +173,43 @@ struct Parameter {
     virtual void Reset() = 0;
 };
 
-using ProgressCallback = void(__cdecl*)(float current_progress, bool& out_should_cancel);
+using ProgressCallback = void(NGX_CALL*)(float current_progress, bool& out_should_cancel);
 
-using PfnRequiredExtensions = Result(__cdecl*)(unsigned int* out_inst_count, const char*** out_inst_exts,
+using PfnRequiredExtensions = Result(NGX_CALL*)(unsigned int* out_inst_count, const char*** out_inst_exts,
                                                unsigned int* out_dev_count, const char*** out_dev_exts);
-using PfnGetFeatureInstanceExtensions = Result(__cdecl*)(const FeatureDiscoveryInfo* info, uint32_t* out_count,
+using PfnGetFeatureInstanceExtensions = Result(NGX_CALL*)(const FeatureDiscoveryInfo* info, uint32_t* out_count,
                                                          VkExtensionProperties** out_props);
-using PfnGetFeatureDeviceExtensions = Result(__cdecl*)(VkInstance instance, VkPhysicalDevice pd,
+using PfnGetFeatureDeviceExtensions = Result(NGX_CALL*)(VkInstance instance, VkPhysicalDevice pd,
                                                        const FeatureDiscoveryInfo* info, uint32_t* out_count,
                                                        VkExtensionProperties** out_props);
-using PfnGetFeatureRequirements = Result(__cdecl*)(VkInstance instance, VkPhysicalDevice pd,
+using PfnGetFeatureRequirements = Result(NGX_CALL*)(VkInstance instance, VkPhysicalDevice pd,
                                                    const FeatureDiscoveryInfo* info, FeatureRequirement* out_req);
-using PfnInitProjectIdExt = Result(__cdecl*)(const char* project_id, EngineType engine_type, const char* engine_ver,
+using PfnInitProjectIdExt = Result(NGX_CALL*)(const char* project_id, EngineType engine_type, const char* engine_ver,
                                              const wchar_t* data_path, VkInstance instance, VkPhysicalDevice pd,
                                              VkDevice device, PFN_vkGetInstanceProcAddr gipa,
                                              PFN_vkGetDeviceProcAddr gdpa, Version sdk_ver,
                                              const FeatureCommonInfo* feature_info);
-using PfnInitProjectId = Result(__cdecl*)(const char* project_id, EngineType engine_type, const char* engine_ver,
+using PfnInitProjectId = Result(NGX_CALL*)(const char* project_id, EngineType engine_type, const char* engine_ver,
                                           const wchar_t* data_path, VkInstance instance, VkPhysicalDevice pd,
                                           VkDevice device, Version sdk_ver, const FeatureCommonInfo* feature_info);
-using PfnInitExt2 = Result(__cdecl*)(unsigned long long app_id, const wchar_t* data_path, VkInstance instance,
+using PfnInitExt2 = Result(NGX_CALL*)(unsigned long long app_id, const wchar_t* data_path, VkInstance instance,
                                      VkPhysicalDevice pd, VkDevice device, PFN_vkGetInstanceProcAddr gipa,
                                      PFN_vkGetDeviceProcAddr gdpa, Version sdk_ver,
                                      const FeatureCommonInfo* feature_info);
-using PfnShutdown1 = Result(__cdecl*)(VkDevice device);
-using PfnShutdown = Result(__cdecl*)();
-using PfnGetCapabilityParameters = Result(__cdecl*)(Parameter** out_params);
-using PfnAllocateParameters = Result(__cdecl*)(Parameter** out_params);
-using PfnDestroyParameters = Result(__cdecl*)(Parameter* params);
-using PfnCreateFeature1 = Result(__cdecl*)(VkDevice device, VkCommandBuffer cmd, Feature feature,
+#ifdef _WIN32
+using PfnShutdown1 = Result(NGX_CALL*)(VkDevice device);
+#else
+using PfnShutdown1 = Result(NGX_CALL*)(VkDevice device, uint32_t* out_remaining);
+#endif
+using PfnShutdown = Result(NGX_CALL*)();
+using PfnGetCapabilityParameters = Result(NGX_CALL*)(Parameter** out_params);
+using PfnAllocateParameters = Result(NGX_CALL*)(Parameter** out_params);
+using PfnDestroyParameters = Result(NGX_CALL*)(Parameter* params);
+using PfnCreateFeature1 = Result(NGX_CALL*)(VkDevice device, VkCommandBuffer cmd, Feature feature,
                                            Parameter* params, Handle** out_handle);
-using PfnCreateFeature = Result(__cdecl*)(VkCommandBuffer cmd, Feature feature, Parameter* params, Handle** out_handle);
-using PfnReleaseFeature = Result(__cdecl*)(Handle* handle);
-using PfnEvaluateFeature = Result(__cdecl*)(VkCommandBuffer cmd, const Handle* handle, Parameter* params,
+using PfnCreateFeature = Result(NGX_CALL*)(VkCommandBuffer cmd, Feature feature, Parameter* params, Handle** out_handle);
+using PfnReleaseFeature = Result(NGX_CALL*)(Handle* handle);
+using PfnEvaluateFeature = Result(NGX_CALL*)(VkCommandBuffer cmd, const Handle* handle, Parameter* params,
                                             ProgressCallback callback);
 
 // Parameter names (NVIDIA NGX public specification)

@@ -1524,6 +1524,8 @@ int main(int argc, char** argv) {
             i += 2;
         } else if (!std::strcmp(argv[i], "--stats-overlay")) {
             hle::videoout::SetStatsOverlay(true); // Fase 65: contador de FPS / info (F10 alterna no jogo)
+        } else if (!std::strcmp(argv[i], "--gpu-profiler")) {
+            hle::videoout::SetGpuProfilerOpen(true); // GPU profiler overlay (F6 alterna no jogo)
         } else if (!std::strcmp(argv[i], "--trophy-sound") && i + 1 < argc) {
             hle::trophy::TrophyManager::Instance().SetSoundType(argv[++i]);
         } else if (!std::strcmp(argv[i], "--popup-style") && i + 1 < argc) {

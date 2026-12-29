@@ -279,6 +279,7 @@ public:
     u64 StaticBytes() const;
     u32 RenderTargets() const;
     bool HasRenderTarget(u64 address) const; // o jogo ja desenhou num alvo com este endereco?
+    u64 TargetGeneration() const;            // bumped whenever target_by_address gains/loses entries
     // Fase 25: leitura de volta de alvos minusculos (luminancia media da cena, 2x1). O jogo le
     // esses pixels pela CPU na memoria do alvo; como os alvos vivem so no Vulkan, o conteudo e
     // copiado para um buffer do host no fim do frame e entregue no frame seguinte.

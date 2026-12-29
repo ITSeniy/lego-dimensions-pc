@@ -4,6 +4,7 @@
 // lista de faixas alocadas. O mapeamento e que consome memoria de verdade, via VirtualAlloc em
 // uma faixa alta dedicada. Limitacao conhecida: mapear a mesma faixa fisica duas vezes produz
 // duas copias independentes (nao ha aliasing) - o Orbis compartilharia as paginas.
+#include <atomic>
 #include <cinttypes>
 #include <map>
 #include <mutex>
@@ -53,6 +54,7 @@ std::mutex g_mutex;
 std::map<u64, PhysRange> g_phys;   // offset fisico -> faixa alocada
 std::map<u64, Mapping> g_mappings; // endereco virtual -> mapeamento
 u64 g_virtual_cursor = kVirtualBase;
+std::atomic<u64> g_mapping_gen{1};
 
 bool IsPow2(u64 v) {
     return v && !(v & (v - 1));
@@ -187,6 +189,7 @@ HLE_IMPL(int, sceKernelMapDirectMemory, void** addr, u64 len, int prot, int flag
         mapped = ReserveVirtual(hint, len, align, prot, fixed);
         if (mapped) {
             g_mappings[reinterpret_cast<u64>(mapped)] = {len, phys_start, prot};
+            g_mapping_gen.fetch_add(1, std::memory_order_release);
             *addr = mapped;
         } else {
             result = err::kENOMEM;
@@ -213,6 +216,7 @@ int UnmapLocked(u64 addr, u64 len) {
         return err::kEINVAL;
     }
     if (addr == base && len == it->second.size) {
+        g_mapping_gen.fetch_add(1, std::memory_order_release);
 #ifdef _WIN32
         VirtualFree(reinterpret_cast<void*>(base), 0, MEM_RELEASE);
 #else
@@ -221,6 +225,7 @@ int UnmapLocked(u64 addr, u64 len) {
         g_mappings.erase(it);
     } else {
         it->second.holes = true; // antes do VirtualFree: FindGuestMapping nao responde mais por este mapeamento
+        g_mapping_gen.fetch_add(1, std::memory_order_release);
 #ifdef _WIN32
         VirtualFree(reinterpret_cast<void*>(addr), len, MEM_DECOMMIT);
 #else
@@ -259,6 +264,7 @@ HLE_IMPL(int, sceKernelReleaseDirectMemory, s64 start, u64 len) {
         for (auto it = g_mappings.begin(); it != g_mappings.end();) {
             const s64 phys = it->second.phys_start;
             if (phys >= 0 && static_cast<u64>(phys) >= begin && static_cast<u64>(phys) + it->second.size <= end) {
+                g_mapping_gen.fetch_add(1, std::memory_order_release);
 #ifdef _WIN32
                 VirtualFree(reinterpret_cast<void*>(it->first), 0, MEM_RELEASE);
 #else
@@ -317,6 +323,10 @@ bool FindGuestMapping(u64 address, u64* begin, u64* end) {
     *begin = it->first;
     *end = it->first + it->second.size;
     return true;
+}
+
+u64 MappingGeneration() {
+    return g_mapping_gen.load(std::memory_order_acquire);
 }
 
 } // namespace hle::memory

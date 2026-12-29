@@ -3,6 +3,7 @@
 #include "common/simd.h"
 #include "render/fsr1_spv.h" // 1.9.1: AMD FidelityFX FSR 1, TAA e entradas dos upscalers (SPIR-V gerado)
 #include "render/hdr_spv.h"  // HDR nativo (tools/shaders/gerar_hdr.py)
+#include "runtime/gpu_profiler.h"
 
 #include <algorithm>
 #include <array>
@@ -121,7 +122,7 @@ PFN_vkSetHdrMetadataEXT g_set_hdr_metadata = nullptr; // VK_EXT_hdr_metadata (op
     X(vkDestroySampler) X(vkCreateDescriptorSetLayout) X(vkDestroyDescriptorSetLayout)             \
     X(vkCreateDescriptorPool) X(vkDestroyDescriptorPool) X(vkAllocateDescriptorSets) X(vkFreeDescriptorSets) \
     X(vkUpdateDescriptorSets) X(vkCmdBindDescriptorSets) X(vkCmdPipelineBarrier)                   \
-    X(vkCmdCopyBufferToImage) X(vkQueueWaitIdle) X(vkResetDescriptorPool) X(vkCmdCopyImageToBuffer) X(vkCmdClearAttachments) X(vkCmdCopyImage) X(vkCmdBlitImage) \
+    X(vkCmdCopyBuffer) X(vkCmdCopyBufferToImage) X(vkQueueWaitIdle) X(vkResetDescriptorPool) X(vkCmdCopyImageToBuffer) X(vkCmdClearAttachments) X(vkCmdCopyImage) X(vkCmdBlitImage) \
     X(vkCmdSetCullMode) X(vkCmdSetFrontFace) X(vkCmdSetDepthTestEnable) X(vkCmdSetDepthWriteEnable) X(vkCmdSetDepthCompareOp)    \
     X(vkCmdSetStencilTestEnable) X(vkCmdSetStencilOp) \
     X(vkCreateQueryPool) X(vkDestroyQueryPool) X(vkCmdResetQueryPool) X(vkCmdWriteTimestamp) X(vkGetQueryPoolResults) \
@@ -173,6 +174,17 @@ constexpr u32 kMaxFramesInFlight = 2;
 constexpr u32 kFrameStagingSlices = 4;
 constexpr u32 kDepthSampleQueries = 2048;
 constexpr u64 kConservativeDepthSamples = 0x2ffffff;
+constexpr u32 kGpuProfMaxTimestamps = 1024;
+constexpr u32 kGpuProfMaxPStats = 384;
+constexpr u32 kGpuProfPStatCount = 7;
+constexpr VkQueryPipelineStatisticFlags kGpuProfPStatFlags =
+    VK_QUERY_PIPELINE_STATISTIC_INPUT_ASSEMBLY_VERTICES_BIT |
+    VK_QUERY_PIPELINE_STATISTIC_INPUT_ASSEMBLY_PRIMITIVES_BIT |
+    VK_QUERY_PIPELINE_STATISTIC_VERTEX_SHADER_INVOCATIONS_BIT |
+    VK_QUERY_PIPELINE_STATISTIC_CLIPPING_INVOCATIONS_BIT |
+    VK_QUERY_PIPELINE_STATISTIC_CLIPPING_PRIMITIVES_BIT |
+    VK_QUERY_PIPELINE_STATISTIC_FRAGMENT_SHADER_INVOCATIONS_BIT |
+    VK_QUERY_PIPELINE_STATISTIC_COMPUTE_SHADER_INVOCATIONS_BIT;
 
 struct State {
     std::mutex mutex;
@@ -234,11 +246,17 @@ struct State {
 
     // ---- geometria do jogo (Fase 17) ----
     struct HostBuffer {
-        VkBuffer buffer = VK_NULL_HANDLE;
+        VkBuffer buffer = VK_NULL_HANDLE;        // host-visible staging buffer (CPU writes via `mapped`)
         VkDeviceMemory memory = VK_NULL_HANDLE;
         u8* mapped = nullptr;
+        VkBuffer device_buffer = VK_NULL_HANDLE; // DEVICE_LOCAL VRAM mirror (or == buffer when direct/fallback)
+        VkDeviceMemory device_memory = VK_NULL_HANDLE;
+        bool mirrored = false;                   // true => GPU reads device_buffer; dirty ranges staged via vkCmdCopyBuffer
+        bool direct_vram = false;                // true => buffer itself lives in DEVICE_LOCAL | HOST_VISIBLE (ReBAR/UMA)
         u64 size = 0;
         u64 head = 0; // proxima posicao livre do anel
+        std::vector<VkBufferCopy> pending_copies;
+        VkBuffer GpuBuffer() const { return mirrored ? device_buffer : buffer; }
     };
     HostBuffer vertices; // 32 MiB, HOST_VISIBLE | HOST_COHERENT, mapeado o tempo todo
     HostBuffer indices;  // 16 MiB
@@ -307,6 +325,38 @@ struct State {
     VkQueryPool timestamps[kMaxFramesInFlight]{};
     VkQueryPool depth_samples[kMaxFramesInFlight]{};
     bool precise_depth_samples = false;
+    bool pipeline_stats_supported = false;
+    VkQueryPool gpu_prof_ts[kMaxFramesInFlight]{};
+    VkQueryPool gpu_prof_pstats[kMaxFramesInFlight]{};
+    struct GpuProfSpan {
+        u32 start_ts = 0;
+        u32 end_ts = 0;
+        u32 pstat_idx = ~0u;
+        bool classify_game_pass = false;
+        bool sampled_depth = false;
+        bool sampled_hdr = false;
+        u32 sampled_targets = 0;
+        bool has_world_camera = false;
+        bool is_tonemap = false;
+        bool after_tonemap = false;
+        bool only_small_post_draws = true;
+        runtime::gpu_profiler::PassSample pass{};
+    };
+    struct GpuProfSlot {
+        bool active = false;
+        u32 ts_count = 0;
+        u32 pstat_count = 0;
+        u32 end_ts = 0;
+        bool ts_overflow = false;
+        runtime::gpu_profiler::FrameSample meta{};
+        std::vector<GpuProfSpan> spans;
+    };
+    GpuProfSlot gpu_prof_slots[kMaxFramesInFlight]{};
+    bool gpu_prof_recording = false;
+    u32 gpu_prof_frame_barriers = 0;
+    u32 gpu_prof_frame_all_cmd = 0;
+    u32 gpu_prof_frame_transitions = 0;
+    u32 gpu_prof_pass_barriers = 0;
     struct DepthDump {
         size_t position; // entre draws na fila, entre consultas depois de gravar o frame
         u64 address;
@@ -472,6 +522,7 @@ struct State {
         VkIndexType index_type;
         u32 instance_count;
         s32 base_vertex;
+        u8 primitive;
         struct {
             u32 binding;
             u64 offset, bytes;
@@ -514,6 +565,16 @@ struct State {
     };
     TargetCacheEntry target_cache[128]{};
     u64 target_cache_gen = 1;
+    std::atomic<u64> target_generation{1};
+    // Consecutive-draw render target fast-path (95%+ of draws share the previous draw's targets).
+    u64 last_rt_gen = 0;
+    bool last_rt_boot = false;
+    u32 last_rt_color_count = 0;
+    GameDraw::Target last_rt_colors_req[8]{};
+    RenderTarget* last_rt_colors[8]{};
+    bool last_rt_has_depth = false;
+    GameDraw::Target last_rt_depth_req{};
+    RenderTarget* last_rt_depth = nullptr;
     struct PipeCacheEntry {
         u64 gen = 0, key = 0;
         VkPipeline pipeline = VK_NULL_HANDLE;
@@ -534,9 +595,12 @@ struct State {
     };
     TexCacheEntry tex_cache[2048]{};
     u64 tex_cache_gen = 1;
+    struct PairCacheEntry {
+        u64 gen = 0, key = 0;
+        const GamePair* pair = nullptr;
+    };
+    PairCacheEntry pair_cache[512]{};
     u64 pair_cache_gen = 1;
-    u64 pair_cache_key = 0;
-    const GamePair* pair_cache_ptr = nullptr;
     struct Queued { // draw do pipeline base: desenhado por cima, direto na imagem da janela
         VkPipeline pipeline;
         u64 vertex_offset, index_offset;
@@ -1298,6 +1362,8 @@ bool CreateDevice() {
     want.features.sampleRateShading = have.features.sampleRateShading;                 // modulos que leem gl_SampleID / interpolam por amostra
     want.features.occlusionQueryPrecise = have.features.occlusionQueryPrecise;
     g.precise_depth_samples = have.features.occlusionQueryPrecise;
+    want.features.pipelineStatisticsQuery = have.features.pipelineStatisticsQuery;
+    g.pipeline_stats_supported = have.features.pipelineStatisticsQuery != VK_FALSE;
     info.pNext = &want;
     if (g.game_shaders) {
         want.features.shaderInt16 = want.features.shaderInt64 = want.features.depthClamp = VK_TRUE;
@@ -1833,6 +1899,41 @@ bool CreateFrameObjects() {
         }
         if (ok) {
             g.timestamp_period_ns = g.properties.limits.timestampPeriod;
+            VkQueryPoolCreateInfo prof_ts{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
+            prof_ts.queryType = VK_QUERY_TYPE_TIMESTAMP;
+            prof_ts.queryCount = kGpuProfMaxTimestamps;
+            bool prof_ts_ok = true;
+            for (u32 i = 0; i < kMaxFramesInFlight; ++i) {
+                g.gpu_prof_slots[i] = {};
+                if (vk.vkCreateQueryPool(g.device, &prof_ts, nullptr, &g.gpu_prof_ts[i]) != VK_SUCCESS) {
+                    g.gpu_prof_ts[i] = VK_NULL_HANDLE;
+                    prof_ts_ok = false;
+                }
+            }
+            if (!prof_ts_ok) {
+                for (u32 i = 0; i < kMaxFramesInFlight; ++i) {
+                    if (g.gpu_prof_ts[i]) vk.vkDestroyQueryPool(g.device, g.gpu_prof_ts[i], nullptr);
+                    g.gpu_prof_ts[i] = VK_NULL_HANDLE;
+                }
+            } else if (g.pipeline_stats_supported) {
+                VkQueryPoolCreateInfo prof_ps{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
+                prof_ps.queryType = VK_QUERY_TYPE_PIPELINE_STATISTICS;
+                prof_ps.queryCount = kGpuProfMaxPStats;
+                prof_ps.pipelineStatistics = kGpuProfPStatFlags;
+                bool prof_ps_ok = true;
+                for (u32 i = 0; i < kMaxFramesInFlight; ++i) {
+                    if (vk.vkCreateQueryPool(g.device, &prof_ps, nullptr, &g.gpu_prof_pstats[i]) != VK_SUCCESS) {
+                        g.gpu_prof_pstats[i] = VK_NULL_HANDLE;
+                        prof_ps_ok = false;
+                    }
+                }
+                if (!prof_ps_ok) {
+                    for (u32 i = 0; i < kMaxFramesInFlight; ++i) {
+                        if (g.gpu_prof_pstats[i]) vk.vkDestroyQueryPool(g.device, g.gpu_prof_pstats[i], nullptr);
+                        g.gpu_prof_pstats[i] = VK_NULL_HANDLE;
+                    }
+                }
+            }
         } else {
             for (u32 i = 0; i < kMaxFramesInFlight; ++i) {
                 if (g.timestamps[i]) vk.vkDestroyQueryPool(g.device, g.timestamps[i], nullptr);
@@ -2318,14 +2419,164 @@ bool CreateHostBuffer(State::HostBuffer& out, u64 size, VkBufferUsageFlags usage
         return Fail("vkMapMemory", result);
     }
     out.mapped = static_cast<u8*>(mapped);
+    out.device_buffer = out.buffer;
+    out.device_memory = VK_NULL_HANDLE;
+    out.mirrored = false;
+    out.direct_vram = false;
     out.size = size;
     out.head = 0;
+    out.pending_copies.clear();
+    return true;
+}
+
+u64 TotalDeviceLocalVram() {
+    VkPhysicalDeviceMemoryProperties memory;
+    vk.vkGetPhysicalDeviceMemoryProperties(g.physical, &memory);
+    u64 total = 0;
+    for (u32 i = 0; i < memory.memoryHeapCount; ++i) {
+        if (memory.memoryHeaps[i].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) {
+            total = std::max(total, static_cast<u64>(memory.memoryHeaps[i].size));
+        }
+    }
+    return total;
+}
+
+void NoteBufferDirty(State::HostBuffer& buf, u64 offset, u64 bytes) {
+    if (!buf.mirrored || !bytes) return;
+    const u64 clamped_end = std::min(buf.size, offset + bytes);
+    if (clamped_end <= offset) return;
+    const u64 clamped_bytes = clamped_end - offset;
+    if (!buf.pending_copies.empty()) {
+        VkBufferCopy& last = buf.pending_copies.back();
+        // Coalesce contiguous or nearby monotonic allocations (within 256B alignment gap) into a single vkCmdCopyBuffer region.
+        if (offset >= last.srcOffset && offset <= last.srcOffset + last.size + 256ull) {
+            const u64 end = std::max(last.srcOffset + last.size, offset + clamped_bytes);
+            last.size = end - last.srcOffset;
+            return;
+        }
+    }
+    buf.pending_copies.push_back({offset, offset, clamped_bytes});
+}
+
+// Creates a GPU-read buffer in DEVICE_LOCAL VRAM:
+// 1) If ReBAR/UMA provides a large DEVICE_LOCAL | HOST_VISIBLE | HOST_COHERENT heap, allocates directly in VRAM (zero copy).
+// 2) Otherwise creates a HOST_VISIBLE staging buffer + a DEVICE_LOCAL VRAM mirror (copied on GPU via vkCmdCopyBuffer).
+// 3) Falls back cleanly to plain HOST_VISIBLE if VRAM allocation fails or LD_VRAM_BUFFERS=0.
+bool CreateGpuBuffer(State::HostBuffer& out, u64 size, VkBufferUsageFlags usage, const char* what) {
+    static const bool vram_enabled = [] {
+        const char* env = std::getenv("LD_VRAM_BUFFERS");
+        return !env || env[0] != '0';
+    }();
+    if (!vram_enabled) {
+        return CreateHostBuffer(out, size, usage, what);
+    }
+
+    VkPhysicalDeviceMemoryProperties memory;
+    vk.vkGetPhysicalDeviceMemoryProperties(g.physical, &memory);
+
+    // Path 1: Direct DEVICE_LOCAL | HOST_VISIBLE | HOST_COHERENT (only on true ReBAR/UMA heaps with ample headroom).
+    {
+        VkBufferCreateInfo info{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+        info.size = size;
+        info.usage = usage;
+        info.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+        VkBuffer buf = VK_NULL_HANDLE;
+        if (vk.vkCreateBuffer(g.device, &info, nullptr, &buf) == VK_SUCCESS) {
+            VkMemoryRequirements req{};
+            vk.vkGetBufferMemoryRequirements(g.device, buf, &req);
+            const VkMemoryPropertyFlags rebar_flags =
+                VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+            u32 rebar_type = ~0u;
+            for (u32 i = 0; i < memory.memoryTypeCount; ++i) {
+                if ((req.memoryTypeBits & (1u << i)) &&
+                    (memory.memoryTypes[i].propertyFlags & rebar_flags) == rebar_flags) {
+                    const u64 heap_size = memory.memoryHeaps[memory.memoryTypes[i].heapIndex].size;
+                    // Avoid exhausting a small 256 MiB BAR aperture; require >= 1 GiB + size.
+                    if (heap_size >= size + (1024ull << 20)) {
+                        rebar_type = i;
+                        break;
+                    }
+                }
+            }
+            if (rebar_type != ~0u) {
+                VkMemoryAllocateInfo alloc{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+                alloc.allocationSize = req.size;
+                alloc.memoryTypeIndex = rebar_type;
+                VkDeviceMemory mem = VK_NULL_HANDLE;
+                void* mapped = nullptr;
+                if (vk.vkAllocateMemory(g.device, &alloc, nullptr, &mem) == VK_SUCCESS) {
+                    if (vk.vkBindBufferMemory(g.device, buf, mem, 0) == VK_SUCCESS &&
+                        vk.vkMapMemory(g.device, mem, 0, size, 0, &mapped) == VK_SUCCESS) {
+                        out.buffer = buf;
+                        out.memory = mem;
+                        out.mapped = static_cast<u8*>(mapped);
+                        out.device_buffer = buf;
+                        out.device_memory = VK_NULL_HANDLE;
+                        out.mirrored = false;
+                        out.direct_vram = true;
+                        out.size = size;
+                        out.head = 0;
+                        out.pending_copies.clear();
+                        return true;
+                    }
+                    vk.vkFreeMemory(g.device, mem, nullptr);
+                }
+            }
+            vk.vkDestroyBuffer(g.device, buf, nullptr);
+        }
+    }
+
+    // Path 2: Host-visible staging buffer + DEVICE_LOCAL VRAM mirror.
+    if (!CreateHostBuffer(out, size, usage | VK_BUFFER_USAGE_TRANSFER_SRC_BIT, what)) {
+        return false;
+    }
+    VkBufferCreateInfo dev_info{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+    dev_info.size = size;
+    dev_info.usage = usage | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+    dev_info.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+    VkBuffer dev_buf = VK_NULL_HANDLE;
+    if (vk.vkCreateBuffer(g.device, &dev_info, nullptr, &dev_buf) == VK_SUCCESS) {
+        VkMemoryRequirements req{};
+        vk.vkGetBufferMemoryRequirements(g.device, dev_buf, &req);
+        u32 dev_type = ~0u;
+        for (u32 i = 0; i < memory.memoryTypeCount; ++i) {
+            if ((req.memoryTypeBits & (1u << i)) &&
+                (memory.memoryTypes[i].propertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)) {
+                dev_type = i;
+                break;
+            }
+        }
+        if (dev_type != ~0u) {
+            VkMemoryAllocateInfo alloc{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+            alloc.allocationSize = req.size;
+            alloc.memoryTypeIndex = dev_type;
+            VkDeviceMemory dev_mem = VK_NULL_HANDLE;
+            if (vk.vkAllocateMemory(g.device, &alloc, nullptr, &dev_mem) == VK_SUCCESS) {
+                if (vk.vkBindBufferMemory(g.device, dev_buf, dev_mem, 0) == VK_SUCCESS) {
+                    out.device_buffer = dev_buf;
+                    out.device_memory = dev_mem;
+                    out.mirrored = true;
+                    out.direct_vram = false;
+                    return true;
+                }
+                vk.vkFreeMemory(g.device, dev_mem, nullptr);
+            }
+        }
+        vk.vkDestroyBuffer(g.device, dev_buf, nullptr);
+    }
+    // Fallback: keep plain host-visible buffer if VRAM allocation could not be satisfied.
     return true;
 }
 
 bool CreateGeometryObjects() {
-    if (!CreateHostBuffer(g.vertices, kVertexRingBytes, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, "vkCreateBuffer (vertices, 32 MiB)") ||
-        !CreateHostBuffer(g.indices, kIndexRingBytes, VK_BUFFER_USAGE_INDEX_BUFFER_BIT, "vkCreateBuffer (indices, 16 MiB)")) {
+    const u64 vram_bytes = TotalDeviceLocalVram();
+    const u64 vtx_bytes = vram_bytes >= (12ull << 30) ? kVertexRingBytes : vram_bytes >= (6ull << 30) ? (256ull << 20) : (128ull << 20);
+    const u64 idx_bytes = vram_bytes >= (12ull << 30) ? kIndexRingBytes : vram_bytes >= (6ull << 30) ? (128ull << 20) : (64ull << 20);
+    const u64 stg_bytes = vram_bytes >= (6ull << 30) ? kStorageRingBytes : (64ull << 20);
+    const u64 sta_bytes = vram_bytes >= (6ull << 30) ? kStaticBytes : (512ull << 20);
+
+    if (!CreateGpuBuffer(g.vertices, vtx_bytes, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, "vkCreateBuffer (vertices)") ||
+        !CreateGpuBuffer(g.indices, idx_bytes, VK_BUFFER_USAGE_INDEX_BUFFER_BIT, "vkCreateBuffer (indices)")) {
         return false;
     }
     if (g.write_marker && !CreateHostBuffer(g.markers, 256, VK_BUFFER_USAGE_TRANSFER_DST_BIT, "vkCreateBuffer (markers)")) {
@@ -2337,9 +2588,11 @@ bool CreateGeometryObjects() {
     // Quad de apresentacao: posicao em coordenadas de recorte e UV; (-1, -1) e o canto de cima.
     static const float kQuad[4][5] = {{-1, -1, 0, 0, 0}, {1, -1, 0, 1, 0}, {1, 1, 0, 1, 1}, {-1, 1, 0, 0, 1}};
     std::memcpy(g.vertices.mapped + kPresentQuadOffset, kQuad, sizeof(kQuad));
+    NoteBufferDirty(g.vertices, 0, kWhiteBytes);
     static const u16 kQuadIndices[6] = {0, 1, 2, 0, 2, 3};
     std::memcpy(g.indices.mapped, kQuadIndices, sizeof(kQuadIndices));
     g.indices.head = kIndexReserved;
+    NoteBufferDirty(g.indices, 0, kIndexReserved);
     const std::vector<u32> vertex = BuildVertexShader(), fragment = BuildFragmentShader();
     VkShaderModuleCreateInfo module{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
     module.codeSize = vertex.size() * 4;
@@ -2417,13 +2670,23 @@ bool CreateGeometryObjects() {
         return Fail("vkCreatePipelineLayout", result);
     }
     // Shaders do jogo: anel de storage buffers e um pool de descriptor sets refeito a cada frame.
-    if (!CreateHostBuffer(g.storage, kStorageRingBytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, "vkCreateBuffer (storage)") ||
-        !CreateHostBuffer(g.statics, kStaticBytes, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT,
-                          "vkCreateBuffer (static geometry, 1024 MiB)")) {
+    if (!CreateGpuBuffer(g.storage, stg_bytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, "vkCreateBuffer (storage)") ||
+        !CreateGpuBuffer(g.statics, sta_bytes, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT,
+                         "vkCreateBuffer (static geometry)")) {
         return false;
     }
     std::memset(g.storage.mapped, 0, kZeroBytes);
     g.storage.head = kZeroBytes;
+    NoteBufferDirty(g.storage, 0, kZeroBytes);
+    auto buf_mode = [](const State::HostBuffer& b) -> const char* {
+        return b.direct_vram ? "VRAM-direct" : b.mirrored ? "VRAM-staged" : "HostRAM";
+    };
+    std::printf("[VULKAN] GPU buffers (VRAM %.1f GB): statics=%lluMB(%s) storage=%lluMB(%s) vertices=%lluMB(%s) indices=%lluMB(%s)\n",
+                vram_bytes / (1024.0 * 1024.0 * 1024.0),
+                static_cast<unsigned long long>(g.statics.size >> 20), buf_mode(g.statics),
+                static_cast<unsigned long long>(g.storage.size >> 20), buf_mode(g.storage),
+                static_cast<unsigned long long>(g.vertices.size >> 20), buf_mode(g.vertices),
+                static_cast<unsigned long long>(g.indices.size >> 20), buf_mode(g.indices));
     const VkDescriptorPoolSize frame_sizes[] = {{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, static_cast<u32>(kMaxDrawsPerFrame * 24)},
                                                 {VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, static_cast<u32>(kMaxDrawsPerFrame * 16)},
                                                 {VK_DESCRIPTOR_TYPE_SAMPLER, static_cast<u32>(kMaxDrawsPerFrame * 16)}};
@@ -2570,25 +2833,50 @@ bool StageFrameUpload(VkImage image, VkImageLayout old_layout, const TextureData
 void RecordFrameUploads(VkCommandBuffer command) {
     g.staged_last_frame = static_cast<u32>(g.pending_uploads.size());
     g.staged_bytes_last_frame = g.frame_head;
-    for (const State::PendingUpload& pending : g.pending_uploads) {
-        VkImageMemoryBarrier barrier{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
-        barrier.srcQueueFamilyIndex = barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-        barrier.image = pending.image;
-        barrier.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, pending.levels, 0, pending.layers};
-        barrier.oldLayout = pending.old_layout;
-        barrier.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
-        barrier.srcAccessMask = pending.old_layout == VK_IMAGE_LAYOUT_UNDEFINED ? 0 : VK_ACCESS_SHADER_READ_BIT;
-        barrier.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
-        vk.vkCmdPipelineBarrier(command, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1,
-                                &barrier);
-        vk.vkCmdCopyBufferToImage(command, pending.source ? pending.source : g.frame_staging.buffer, pending.image,
-                                  VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, pending.region_count, pending.regions);
-        barrier.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
-        barrier.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-        barrier.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
-        barrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
-        vk.vkCmdPipelineBarrier(command, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, nullptr, 0, nullptr, 1,
-                                &barrier);
+    if (!g.pending_uploads.empty()) {
+        std::vector<VkImageMemoryBarrier> pre_barriers;
+        std::vector<VkImageMemoryBarrier> post_barriers;
+        pre_barriers.reserve(g.pending_uploads.size());
+        post_barriers.reserve(g.pending_uploads.size());
+        VkPipelineStageFlags pre_src_stages = VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT;
+        for (const State::PendingUpload& pending : g.pending_uploads) {
+            VkImageMemoryBarrier pre{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
+            pre.srcQueueFamilyIndex = pre.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+            pre.image = pending.image;
+            pre.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, pending.levels, 0, pending.layers};
+            pre.oldLayout = pending.old_layout;
+            pre.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+            if (pending.old_layout == VK_IMAGE_LAYOUT_UNDEFINED) {
+                pre.srcAccessMask = 0;
+            } else {
+                pre.srcAccessMask = VK_ACCESS_SHADER_READ_BIT;
+                pre_src_stages |= VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT |
+                                  VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
+            }
+            pre.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+            pre_barriers.push_back(pre);
+
+            VkImageMemoryBarrier post = pre;
+            post.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+            post.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+            post.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+            post.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+            post_barriers.push_back(post);
+        }
+        vk.vkCmdPipelineBarrier(command, pre_src_stages, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr,
+                                static_cast<u32>(pre_barriers.size()), pre_barriers.data());
+        for (const State::PendingUpload& pending : g.pending_uploads) {
+            vk.vkCmdCopyBufferToImage(command, pending.source ? pending.source : g.frame_staging.buffer, pending.image,
+                                      VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, pending.region_count, pending.regions);
+        }
+        vk.vkCmdPipelineBarrier(command, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT |
+                                    VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                                0, 0, nullptr, 0, nullptr, static_cast<u32>(post_barriers.size()), post_barriers.data());
+        if (g.gpu_prof_recording && command == g.command) {
+            g.gpu_prof_frame_barriers += 2;
+            g.gpu_prof_frame_transitions += static_cast<u32>(pre_barriers.size() + post_barriers.size());
+        }
     }
     g.pending_uploads.clear();
     for (State::TempStaging& temp : g.temp_staging) { // Fase 59: gravados neste frame
@@ -3358,37 +3646,130 @@ u32 FindMemoryType(const VkMemoryRequirements& requirements) {
     return ~0u;
 }
 
-// Barreira de layout simples (estagios "todos os comandos" dos dois lados: correta, sem ajuste fino).
+// Precise layout -> (pipeline stage, access mask) mapping to avoid ALL_COMMANDS pipeline drains.
+struct LayoutSync {
+    VkPipelineStageFlags stage;
+    VkAccessFlags access;
+};
+
+LayoutSync LayoutSyncFor(VkImageLayout layout, bool is_src) {
+    switch (layout) {
+    case VK_IMAGE_LAYOUT_UNDEFINED:
+        return {VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, 0};
+    case VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL:
+        return {VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+                static_cast<VkAccessFlags>(is_src ? VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT
+                                                  : (VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT))};
+    case VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL:
+        return {VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT,
+                static_cast<VkAccessFlags>(is_src ? VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT
+                                                  : (VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT |
+                                                     VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT))};
+    case VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL:
+        return {VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                is_src ? 0u : static_cast<VkAccessFlags>(VK_ACCESS_SHADER_READ_BIT)};
+    case VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL:
+        return {VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT |
+                    VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                is_src ? 0u : static_cast<VkAccessFlags>(VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT)};
+    case VK_IMAGE_LAYOUT_DEPTH_READ_ONLY_STENCIL_ATTACHMENT_OPTIMAL:
+        return {VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT |
+                    VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+                static_cast<VkAccessFlags>(is_src ? VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT
+                                                  : (VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT |
+                                                     VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT))};
+    case VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL:
+        return {VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT};
+    case VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL:
+        return {VK_PIPELINE_STAGE_TRANSFER_BIT, is_src ? 0u : VK_ACCESS_TRANSFER_READ_BIT};
+    case VK_IMAGE_LAYOUT_GENERAL:
+        return {VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+                VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT};
+    case VK_IMAGE_LAYOUT_PRESENT_SRC_KHR:
+        return {VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 0};
+    default:
+        return {VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0};
+    }
+}
+
 void Transition(VkCommandBuffer command, VkImage image, VkImageAspectFlags aspect, VkImageLayout from, VkImageLayout to, u32 layers = 1) {
     if (from == to) {
         return;
     }
-    auto access = [](VkImageLayout layout) -> VkAccessFlags {
-        switch (layout) {
-        case VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL: return VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
-        case VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL:
-            return VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
-        case VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL: return VK_ACCESS_SHADER_READ_BIT;
-        case VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL: return VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT;
-        case VK_IMAGE_LAYOUT_DEPTH_READ_ONLY_STENCIL_ATTACHMENT_OPTIMAL:
-            return VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
-        case VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL: return VK_ACCESS_TRANSFER_WRITE_BIT;
-        case VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL: return VK_ACCESS_TRANSFER_READ_BIT;
-        case VK_IMAGE_LAYOUT_GENERAL: return VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
-        default: return 0;
-        }
-    };
+    const LayoutSync src = LayoutSyncFor(from, true);
+    const LayoutSync dst = LayoutSyncFor(to, false);
     VkImageMemoryBarrier barrier{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
     barrier.srcQueueFamilyIndex = barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
     barrier.image = image;
     barrier.subresourceRange = {aspect, 0, 1, 0, layers};
     barrier.oldLayout = from;
     barrier.newLayout = to;
-    barrier.srcAccessMask = access(from);
-    barrier.dstAccessMask = access(to);
-    vk.vkCmdPipelineBarrier(command, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, nullptr, 0, nullptr, 1,
-                            &barrier);
+    barrier.srcAccessMask = src.access;
+    barrier.dstAccessMask = dst.access;
+    vk.vkCmdPipelineBarrier(command, src.stage, dst.stage, 0, 0, nullptr, 0, nullptr, 1, &barrier);
+    if (g.gpu_prof_recording && command == g.command) {
+        ++g.gpu_prof_frame_barriers;
+        if ((src.stage | dst.stage) & VK_PIPELINE_STAGE_ALL_COMMANDS_BIT) {
+            ++g.gpu_prof_frame_all_cmd;
+        }
+        ++g.gpu_prof_frame_transitions;
+        ++g.gpu_prof_pass_barriers;
+    }
 }
+
+struct BarrierBatch {
+    VkImageMemoryBarrier barriers[32]{};
+    u32 count = 0;
+    VkPipelineStageFlags src_stages = 0;
+    VkPipelineStageFlags dst_stages = 0;
+
+    void Add(VkImage image, VkImageAspectFlags aspect, VkImageLayout from, VkImageLayout to, u32 layers = 1) {
+        if (from == to) return;
+        if (count >= 32) {
+            Flush(g.command);
+        }
+        const LayoutSync src = LayoutSyncFor(from, true);
+        const LayoutSync dst = LayoutSyncFor(to, false);
+        VkImageMemoryBarrier& b = barriers[count++];
+        b.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+        b.pNext = nullptr;
+        b.srcQueueFamilyIndex = b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        b.image = image;
+        b.subresourceRange = {aspect, 0, 1, 0, layers};
+        b.oldLayout = from;
+        b.newLayout = to;
+        b.srcAccessMask = src.access;
+        b.dstAccessMask = dst.access;
+        src_stages |= src.stage;
+        dst_stages |= dst.stage;
+    }
+
+    void AddTarget(State::RenderTarget* target, VkImageLayout to) {
+        if (!target || target->layout == to) return;
+        const VkImageAspectFlags aspect =
+            target->depth ? (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT) : VK_IMAGE_ASPECT_COLOR_BIT;
+        Add(target->image, aspect, target->layout, to);
+        target->layout = to;
+    }
+
+    void Flush(VkCommandBuffer command) {
+        if (!count) return;
+        vk.vkCmdPipelineBarrier(command, src_stages ? src_stages : VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+                                dst_stages ? dst_stages : VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 0, 0, nullptr, 0, nullptr,
+                                count, barriers);
+        if (g.gpu_prof_recording && command == g.command) {
+            ++g.gpu_prof_frame_barriers;
+            if ((src_stages | dst_stages) & VK_PIPELINE_STAGE_ALL_COMMANDS_BIT) {
+                ++g.gpu_prof_frame_all_cmd;
+            }
+            g.gpu_prof_frame_transitions += count;
+            ++g.gpu_prof_pass_barriers;
+        }
+        count = 0;
+        src_stages = 0;
+        dst_stages = 0;
+    }
+};
 
 void TransitionTarget(State::RenderTarget* target, VkImageLayout to) {
     Transition(g.command, target->image, target->depth ? VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT : VK_IMAGE_ASPECT_COLOR_BIT,
@@ -3684,8 +4065,12 @@ State::RenderTarget* GetTarget(const GameDraw::Target& wanted, bool depth) {
         return nullptr;
     }
     State::RenderTarget* stored = &(g.targets[key] = target);
+    const bool new_addr = g.target_by_address.find(wanted.address) == g.target_by_address.end();
     g.target_by_address[wanted.address] = stored;
     g.target_addr_cache[(wanted.address >> 8) & 127] = {g.target_cache_gen, wanted.address, stored};
+    if (new_addr) {
+        g.target_generation.fetch_add(1, std::memory_order_release);
+    }
     return stored;
 }
 
@@ -4877,9 +5262,12 @@ bool ResolveTextureView(u64 key, u32 view_type, VkImageView* view) {
     if (!key) {
         return false;
     }
+    const u64 cur_frame = g.frame_serial + 1;
     auto& tc = g.tex_cache[(key ^ (key >> 16) ^ (key >> 33) ^ (static_cast<u64>(view_type) * 131ull)) & 2047];
     if (tc.gen == g.tex_cache_gen && tc.key == key && tc.view_type == view_type) {
-        tc.tex->last_used = g.frame_serial + 1;
+        if (tc.tex->last_used != cur_frame) {
+            tc.tex->last_used = cur_frame;
+        }
         if (tc.view) {
             *view = tc.view;
         }
@@ -4889,7 +5277,7 @@ bool ResolveTextureView(u64 key, u32 view_type, VkImageView* view) {
     if (texture == g.textures.end()) {
         return false;
     }
-    texture->second.last_used = g.frame_serial + 1; // Fase 59: o frame em montagem (ainda nao contado)
+    texture->second.last_used = cur_frame; // Fase 59: o frame em montagem (ainda nao contado)
     VkImageView resolved = VK_NULL_HANDLE;
     if (texture->second.view_type == view_type) {
         resolved = texture->second.view;
@@ -4916,24 +5304,24 @@ std::atomic<float> g_upscale_mip_bias{0.0f};
 // Nivel anisotropico de um S# (1 = sem). So texturas filtradas com mipmaps e sem comparacao (os alvos da tela e as
 // sombras ficam como estao). Forcado pelo ajuste; no "padrao do jogo", a razao do dword 0 quando o filtro de reducao e
 // anisotropico (bits 22..23 do dword 2).
-u32 SamplerAnisotropy(bool point, u32 compare, u32 filter, u32 word0) {
+u32 SamplerAnisotropy(bool point, u32 compare, u32 filter, u32 word0, int forced, float mip_bias) {
     const u32 mip_filter = (filter >> 26) & 3;
     if (!g_anisotropy_supported || point || mip_filter == 0 || (compare & 7)) {
         return 1;
     }
-    const int forced = g_anisotropy.load(std::memory_order_relaxed);
     const u32 game = ((filter >> 22) & 3) >= 2 ? 1u << std::min<u32>((word0 >> 9) & 7, 4) : 1u;
     u32 level = forced > 0 ? static_cast<u32>(forced) : game;
     // Negative mipLodBias during upscaling requires anisotropic filtering to keep oblique surfaces shimmer-free.
-    if (g_upscale_mip_bias.load(std::memory_order_relaxed) < -0.01f && level < 8u) {
+    if (mip_bias < -0.01f && level < 8u) {
         level = 8u;
     }
     return std::clamp<u32>(level, 1, static_cast<u32>(g_max_anisotropy));
 }
 
-VkSampler GetGameSampler(u32 wrap_u, u32 wrap_v, bool point, u32 compare, u32 border, u32 lod, u32 filter, u32 word0) {
+VkSampler GetGameSampler(u32 wrap_u, u32 wrap_v, bool point, u32 compare, u32 border, u32 lod, u32 filter, u32 word0,
+                         int forced_aniso, float mip_bias) {
     const u32 mip_filter = (filter >> 26) & 3; // 0 = sem mip, 1 = ponto, 2 = linear
-    const u32 anisotropy = SamplerAnisotropy(point, compare, filter, word0);
+    const u32 anisotropy = SamplerAnisotropy(point, compare, filter, word0, forced_aniso, mip_bias);
     const u64 key = (wrap_u & 3) | ((wrap_v & 3) << 2) | (point ? 16u : 0u) | ((compare & 7) << 5) | ((border & 3) << 8) |
                     (static_cast<u64>(lod & 0xFFFFFF) << 12) | (static_cast<u64>(mip_filter) << 36) | (static_cast<u64>(filter & 0x3FFF) << 38) |
                     (static_cast<u64>(anisotropy & 31) << 52);
@@ -4963,10 +5351,9 @@ VkSampler GetGameSampler(u32 wrap_u, u32 wrap_v, bool point, u32 compare, u32 bo
     }
     info.mipLodBias = static_cast<float>(static_cast<s32>((filter & 0x3FFF) << 18) >> 18) / 256.0f; // 14 bits com sinal, 6.8
     if (!point && mip_filter != 0 && !(compare & 7)) {
-        const float bias = g_upscale_mip_bias.load(std::memory_order_relaxed);
-        if (bias < 0.0f) {
+        if (mip_bias < 0.0f) {
             const float max_bias = std::max(0.0f, g.properties.limits.maxSamplerLodBias);
-            info.mipLodBias = std::clamp(info.mipLodBias + bias, -max_bias, max_bias);
+            info.mipLodBias = std::clamp(info.mipLodBias + mip_bias, -max_bias, max_bias);
         }
     }
     if (anisotropy > 1) {
@@ -5015,6 +5402,7 @@ u64 RingAllocate(State::HostBuffer& ring, u64 bytes, u64 alignment, u64 reserved
         offset = (reserved + alignment - 1) / alignment * alignment;
     }
     ring.head = offset + bytes;
+    NoteBufferDirty(ring, offset, bytes);
     return offset;
 }
 
@@ -5027,8 +5415,18 @@ void DestroyAll() {
                 vk.vkDestroyQueryPool(g.device, g.timestamps[i], nullptr);
                 g.timestamps[i] = VK_NULL_HANDLE;
             }
+            if (g.gpu_prof_ts[i]) {
+                vk.vkDestroyQueryPool(g.device, g.gpu_prof_ts[i], nullptr);
+                g.gpu_prof_ts[i] = VK_NULL_HANDLE;
+            }
+            if (g.gpu_prof_pstats[i]) {
+                vk.vkDestroyQueryPool(g.device, g.gpu_prof_pstats[i], nullptr);
+                g.gpu_prof_pstats[i] = VK_NULL_HANDLE;
+            }
+            g.gpu_prof_slots[i] = {};
             g.timestamps_written[i] = false;
         }
+        g.gpu_prof_recording = false;
         if (g_vk_cache) { // Fase 70
             vk.vkDestroyPipelineCache(g.device, g_vk_cache, nullptr);
             g_vk_cache = VK_NULL_HANDLE;
@@ -5062,7 +5460,6 @@ void DestroyAll() {
         }
         g.game_pairs.clear();
         ++g.pair_cache_gen;
-        g.pair_cache_ptr = nullptr;
         {
             std::lock_guard shared_lock(g_shared_mutex); // Fase 43: modulos e layouts sao do cache
             for (auto& [hash, module] : g_module_cache) {
@@ -5109,6 +5506,7 @@ void DestroyAll() {
         g.targets.clear();
         g.target_by_address.clear();
         ++g.target_cache_gen;
+        g.target_generation.fetch_add(1, std::memory_order_release);
         g.last_screen = nullptr;
         for (VkImageView& view : g.fallback_views) {
             if (view) vk.vkDestroyImageView(g.device, view, nullptr);
@@ -5140,6 +5538,10 @@ void DestroyAll() {
         if (g.vertex_shader) vk.vkDestroyShaderModule(g.device, g.vertex_shader, nullptr);
         if (g.fragment_shader) vk.vkDestroyShaderModule(g.device, g.fragment_shader, nullptr);
         for (State::HostBuffer* buffer : {&g.vertices, &g.indices, &g.staging, &g.frame_staging, &g.storage, &g.statics, &g.readback}) {
+            if (buffer->mirrored) {
+                if (buffer->device_buffer) vk.vkDestroyBuffer(g.device, buffer->device_buffer, nullptr);
+                if (buffer->device_memory) vk.vkFreeMemory(g.device, buffer->device_memory, nullptr);
+            }
             if (buffer->buffer) vk.vkDestroyBuffer(g.device, buffer->buffer, nullptr);
             if (buffer->memory) vk.vkFreeMemory(g.device, buffer->memory, nullptr); // desfaz o mapeamento junto
             *buffer = State::HostBuffer{};
@@ -5267,6 +5669,14 @@ bool VulkanRenderer::Initialize(void* hwnd) {
     CreatePipelineCache(); // Fase 70
     g.active = true;
     g_prepare_open = true;
+    {
+        char drv[96];
+        std::snprintf(drv, sizeof(drv), "%04X:%04X v%u.%u.%u", g.properties.vendorID, g.properties.deviceID,
+                      VK_VERSION_MAJOR(g.properties.driverVersion), VK_VERSION_MINOR(g.properties.driverVersion),
+                      VK_VERSION_PATCH(g.properties.driverVersion));
+        runtime::gpu_profiler::SetGpuInfo(g.properties.deviceName, drv, g.gpu_prof_ts[0] != VK_NULL_HANDLE,
+                                          g.gpu_prof_pstats[0] != VK_NULL_HANDLE);
+    }
     return true;
 }
 
@@ -8271,6 +8681,166 @@ void PublishDepthSampleDumps(u32 slot) {
     g.submitted_depth_dumps[slot].clear();
     g.submitted_depth_queries[slot] = 0;
 }
+
+u32 GpuFormatBytesPerPixel(VkFormat fmt) {
+    switch (fmt) {
+    case VK_FORMAT_R8_UNORM: return 1;
+    case VK_FORMAT_R8G8_UNORM: case VK_FORMAT_R16_UNORM: case VK_FORMAT_R16_SFLOAT: return 2;
+    case VK_FORMAT_R8G8B8A8_UNORM: case VK_FORMAT_R8G8B8A8_SRGB: case VK_FORMAT_B8G8R8A8_UNORM: case VK_FORMAT_B8G8R8A8_SRGB:
+    case VK_FORMAT_R16G16_UNORM: case VK_FORMAT_R16G16_SFLOAT: case VK_FORMAT_R32_SFLOAT:
+    case VK_FORMAT_B10G11R11_UFLOAT_PACK32: case VK_FORMAT_A2B10G10R10_UNORM_PACK32:
+    case VK_FORMAT_D32_SFLOAT: case VK_FORMAT_D24_UNORM_S8_UINT: return 4;
+    case VK_FORMAT_R16G16B16A16_UNORM: case VK_FORMAT_R16G16B16A16_SFLOAT: case VK_FORMAT_D32_SFLOAT_S8_UINT: return 8;
+    case VK_FORMAT_R32G32B32A32_SFLOAT: return 16;
+    default: return 4;
+    }
+}
+
+u64 EstimateDrawTriangles(u32 count, u32 instances, u8 primitive) {
+    const u64 inst = std::max<u32>(1u, instances);
+    switch (static_cast<DrawCall::Primitive>(primitive)) {
+    case DrawCall::kTriangleList:  return (static_cast<u64>(count) / 3u) * inst;
+    case DrawCall::kTriangleStrip: return count >= 3 ? static_cast<u64>(count - 2u) * inst : 0ull;
+    case DrawCall::kTriangleFan:   return count >= 3 ? static_cast<u64>(count - 2u) * inst : 0ull;
+    case DrawCall::kQuadList:      return (static_cast<u64>(count) / 4u) * 2u * inst;
+    default:                       return 0ull;
+    }
+}
+
+runtime::gpu_profiler::Category ClassifyGpuPass(const State::GpuProfSpan& sp, u32 screen_w, u32 screen_h) {
+    using namespace runtime::gpu_profiler;
+    const auto& p = sp.pass;
+    if (p.is_ui_sep) return kCatGameUi;
+    const u32 sw = screen_w ? screen_w : 1920u;
+    const u32 sh = screen_h ? screen_h : 1080u;
+    if (p.color_count == 0 && p.has_depth) {
+        if (p.width != sw || p.height != sh) return kCatShadows;
+        return kCatDepthPre;
+    }
+    if (p.color_count >= 2) {
+        return kCatGBuffer;
+    }
+    const bool sub_res = p.width > 0 && p.height > 0 && (p.width * 4u <= sw * 3u || p.height * 4u <= sh * 3u);
+    if (sub_res) {
+        if (p.width == p.height && p.width >= 512 &&
+            (p.vk_format == static_cast<u32>(VK_FORMAT_R32_SFLOAT) || p.vk_format == static_cast<u32>(VK_FORMAT_R16_SFLOAT))) {
+            return kCatShadows;
+        }
+        return kCatHalfFx;
+    }
+    if (sp.is_tonemap) {
+        return kCatPostFx;
+    }
+    if (sp.after_tonemap) {
+        if (sp.only_small_post_draws && sp.sampled_targets > 0 && !sp.has_world_camera) {
+            return kCatPostFx;
+        }
+        if (sp.has_world_camera || p.depth_write) {
+            return kCatScene3D;
+        }
+        return kCatGameUi;
+    }
+    const bool hdr_fmt = p.vk_format == static_cast<u32>(VK_FORMAT_R16G16B16A16_SFLOAT) ||
+                         p.vk_format == static_cast<u32>(VK_FORMAT_B10G11R11_UFLOAT_PACK32);
+    // Pre-tonemap fullscreen clear quads (no depth, no sampled RTs, 1-2 fullscreen triangles)
+    if (!p.has_depth && !sp.has_world_camera && sp.sampled_targets == 0 && p.draws <= 2 && p.triangles <= 2) {
+        return kCatCopiesUploads;
+    }
+    if (hdr_fmt) {
+        if (!p.depth_write && (sp.sampled_depth || sp.sampled_targets >= 2) &&
+            (!sp.has_world_camera || (sp.only_small_post_draws && p.triangles <= p.draws * 2u))) {
+            return kCatLighting;
+        }
+        return kCatScene3D;
+    }
+    if (sp.only_small_post_draws && sp.sampled_targets > 0 && !sp.has_world_camera) {
+        return kCatPostFx;
+    }
+    if (p.has_depth || sp.has_world_camera) {
+        return kCatScene3D;
+    }
+    return kCatGameUi;
+}
+
+void PublishGpuProfileSlot(u32 slot) {
+    State::GpuProfSlot& ps = g.gpu_prof_slots[slot];
+    if (!ps.active) return;
+    ps.active = false;
+    if (!g.gpu_prof_ts[slot] || ps.ts_count < 2 || ps.end_ts >= ps.ts_count) {
+        ps.spans.clear();
+        return;
+    }
+    std::array<u64, kGpuProfMaxTimestamps> ts{};
+    if (vk.vkGetQueryPoolResults(g.device, g.gpu_prof_ts[slot], 0, ps.ts_count, ps.ts_count * sizeof(u64), ts.data(),
+                                 sizeof(u64), VK_QUERY_RESULT_64_BIT) != VK_SUCCESS) {
+        ps.spans.clear();
+        return;
+    }
+    std::vector<u64> pstats;
+    bool have_pstats = false;
+    if (ps.pstat_count > 0 && g.gpu_prof_pstats[slot]) {
+        pstats.resize(static_cast<size_t>(ps.pstat_count) * kGpuProfPStatCount);
+        have_pstats = vk.vkGetQueryPoolResults(g.device, g.gpu_prof_pstats[slot], 0, ps.pstat_count,
+                                               pstats.size() * sizeof(u64), pstats.data(),
+                                               kGpuProfPStatCount * sizeof(u64), VK_QUERY_RESULT_64_BIT) == VK_SUCCESS;
+    }
+
+    const double scale = g.timestamp_period_ns / 1e6;
+    runtime::gpu_profiler::FrameSample frame = std::move(ps.meta);
+    frame.total_gpu_ms = ts[ps.end_ts] >= ts[0] ? (ts[ps.end_ts] - ts[0]) * scale : 0.0;
+    frame.has_pstats = have_pstats;
+    frame.timestamps_overflow = ps.ts_overflow;
+    frame.passes.reserve(ps.spans.size());
+
+    const u32 screen_w = frame.render_w ? frame.render_w : (frame.swap_w ? frame.swap_w : 1920u);
+    const u32 screen_h = frame.render_h ? frame.render_h : (frame.swap_h ? frame.swap_h : 1080u);
+    u32 prev_end_ts = 0;
+    double sum_spans_ms = 0.0;
+
+    for (State::GpuProfSpan& sp : ps.spans) {
+        if (sp.start_ts < ps.ts_count && sp.end_ts < ps.ts_count && ts[sp.end_ts] >= ts[sp.start_ts]) {
+            sp.pass.gpu_ms = (ts[sp.end_ts] - ts[sp.start_ts]) * scale;
+        } else {
+            sp.pass.gpu_ms = 0.0;
+        }
+        if (sp.start_ts < ps.ts_count && prev_end_ts < ps.ts_count && ts[sp.start_ts] >= ts[prev_end_ts]) {
+            sp.pass.pre_gap_ms = (ts[sp.start_ts] - ts[prev_end_ts]) * scale;
+        } else {
+            sp.pass.pre_gap_ms = 0.0;
+        }
+        if (sp.end_ts < ps.ts_count && ts[sp.end_ts] >= ts[prev_end_ts]) {
+            prev_end_ts = sp.end_ts;
+        }
+        if (have_pstats && sp.pstat_idx < ps.pstat_count) {
+            const u64* row = &pstats[static_cast<size_t>(sp.pstat_idx) * kGpuProfPStatCount];
+            sp.pass.has_pstats = true;
+            sp.pass.ia_vertices = row[0];
+            sp.pass.ia_primitives = row[1];
+            sp.pass.vs_invocations = row[2];
+            sp.pass.clip_invocations = row[3];
+            sp.pass.clip_primitives = row[4];
+            sp.pass.fs_invocations = row[5];
+            sp.pass.cs_invocations = row[6];
+            frame.ia_vertices += row[0];
+            frame.ia_primitives += row[1];
+            frame.vs_invocations += row[2];
+            frame.clip_invocations += row[3];
+            frame.clip_primitives += row[4];
+            frame.fs_invocations += row[5];
+            frame.cs_invocations += row[6];
+        }
+        if (sp.classify_game_pass) {
+            sp.pass.category = ClassifyGpuPass(sp, screen_w, screen_h);
+        }
+        frame.cat_ms[sp.pass.category] += sp.pass.gpu_ms;
+        sum_spans_ms += sp.pass.gpu_ms;
+        frame.passes.push_back(sp.pass);
+    }
+    frame.cat_ms[runtime::gpu_profiler::kCatBarrierGap] = std::max(0.0, frame.total_gpu_ms - sum_spans_ms);
+    frame.overlap_ms = std::max(0.0, sum_spans_ms - frame.total_gpu_ms);
+    ps.spans.clear();
+    runtime::gpu_profiler::PushFrame(std::move(frame));
+}
 } // namespace
 
 bool VulkanRenderer::DrawFrame(u64 display_address, u64 pace_deadline_ns) {
@@ -8525,6 +9095,88 @@ bool VulkanRenderer::DrawFrame(u64 display_address, u64 pace_deadline_ns) {
         }
         g.timestamps_written[slot] = false;
     }
+    PublishGpuProfileSlot(slot);
+
+    const bool gpu_prof_active = runtime::gpu_profiler::IsEnabled() && g.gpu_prof_ts[slot] != VK_NULL_HANDLE;
+    State::GpuProfSlot& gprof = g.gpu_prof_slots[slot];
+    gprof.active = false;
+    gprof.ts_count = 0;
+    gprof.pstat_count = 0;
+    gprof.end_ts = 0;
+    gprof.ts_overflow = false;
+    gprof.meta = {};
+    gprof.spans.clear();
+    g.gpu_prof_recording = gpu_prof_active;
+    g.gpu_prof_frame_barriers = 0;
+    g.gpu_prof_frame_all_cmd = 0;
+    g.gpu_prof_frame_transitions = 0;
+    g.gpu_prof_pass_barriers = 0;
+    u32 gprof_pass_seq = 0;
+    bool gprof_pstat_open = false;
+    u32 gprof_open_pstat_idx = ~0u;
+    int gprof_open_game_span = -1;
+    std::unordered_set<u64> gprof_frame_pairs;
+    if (gpu_prof_active) {
+        gprof.spans.reserve(128);
+        gprof_frame_pairs.reserve(128);
+    }
+    auto prof_write_ts = [&](VkPipelineStageFlagBits stage) -> u32 {
+        if (!gpu_prof_active) return ~0u;
+        if (gprof.ts_count >= kGpuProfMaxTimestamps) {
+            gprof.ts_overflow = true;
+            return ~0u;
+        }
+        const u32 idx = gprof.ts_count++;
+        vk.vkCmdWriteTimestamp(g.command, stage, g.gpu_prof_ts[slot], idx);
+        return idx;
+    };
+    auto prof_begin_pstat = [&]() -> u32 {
+        if (!gpu_prof_active || !g.gpu_prof_pstats[slot] || gprof_pstat_open || gprof.pstat_count >= kGpuProfMaxPStats) {
+            return ~0u;
+        }
+        const u32 idx = gprof.pstat_count++;
+        vk.vkCmdBeginQuery(g.command, g.gpu_prof_pstats[slot], idx, 0);
+        gprof_pstat_open = true;
+        gprof_open_pstat_idx = idx;
+        return idx;
+    };
+    auto prof_end_pstat = [&]() {
+        if (gprof_pstat_open && g.gpu_prof_pstats[slot]) {
+            vk.vkCmdEndQuery(g.command, g.gpu_prof_pstats[slot], gprof_open_pstat_idx);
+            gprof_pstat_open = false;
+            gprof_open_pstat_idx = ~0u;
+        }
+    };
+    auto prof_start_span = [&](runtime::gpu_profiler::Category cat, u32 w, u32 h, VkFormat fmt, u8 colors, bool has_depth,
+                               bool classify_game, bool is_ui_sep = false, u64 rt_addr = 0) -> int {
+        if (!gpu_prof_active) return -1;
+        const u32 start_ts = prof_write_ts(VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT);
+        if (start_ts == ~0u) return -1;
+        State::GpuProfSpan sp{};
+        sp.start_ts = start_ts;
+        sp.end_ts = start_ts;
+        sp.classify_game_pass = classify_game;
+        sp.pass.pass_index = gprof_pass_seq++;
+        sp.pass.category = cat;
+        sp.pass.width = w;
+        sp.pass.height = h;
+        sp.pass.vk_format = static_cast<u32>(fmt);
+        sp.pass.color_count = colors;
+        sp.pass.has_depth = has_depth;
+        sp.pass.is_ui_sep = is_ui_sep;
+        sp.pass.rt_address = rt_addr;
+        sp.pass.barriers_before = g.gpu_prof_pass_barriers;
+        g.gpu_prof_pass_barriers = 0;
+        gprof.spans.push_back(sp);
+        return static_cast<int>(gprof.spans.size()) - 1;
+    };
+    auto prof_finish_span = [&](int span_idx) {
+        if (!gpu_prof_active || span_idx < 0 || static_cast<size_t>(span_idx) >= gprof.spans.size()) return;
+        const u32 end_ts = prof_write_ts(VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT);
+        if (end_ts != ~0u) {
+            gprof.spans[static_cast<size_t>(span_idx)].end_ts = end_ts;
+        }
+    };
 
     g.command = g.commands[slot];
     g.frame_pool = g.frame_pools[slot];
@@ -8536,22 +9188,82 @@ bool VulkanRenderer::DrawFrame(u64 display_address, u64 pace_deadline_ns) {
         // Cross-frame GPU barrier: shared render targets / post buffers are reused by frame N right after frame N-1
         // finishes on the same queue, preventing WAW/RAW hazards without stalling the CPU recording thread.
         VkMemoryBarrier frame_barrier{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
-        frame_barrier.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT;
-        frame_barrier.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
-        vk.vkCmdPipelineBarrier(g.command, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0,
-                                1, &frame_barrier, 0, nullptr, 0, nullptr);
+        frame_barrier.srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT |
+                                      VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
+        frame_barrier.dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT |
+                                      VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT |
+                                      VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT |
+                                      VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
+        vk.vkCmdPipelineBarrier(
+            g.command,
+            VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT |
+                VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
+            VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT |
+                VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT |
+                VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
+            0, 1, &frame_barrier, 0, nullptr, 0, nullptr);
+        if (gpu_prof_active) {
+            ++g.gpu_prof_frame_barriers;
+        }
     }
     if (g.timestamps[slot]) {
         vk.vkCmdResetQueryPool(g.command, g.timestamps[slot], 0, 5);
         vk.vkCmdWriteTimestamp(g.command, g.frames_in_flight > 1 ? VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT : VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
                                g.timestamps[slot], 0);
     }
+    if (gpu_prof_active) {
+        vk.vkCmdResetQueryPool(g.command, g.gpu_prof_ts[slot], 0, kGpuProfMaxTimestamps);
+        if (g.gpu_prof_pstats[slot]) {
+            vk.vkCmdResetQueryPool(g.command, g.gpu_prof_pstats[slot], 0, kGpuProfMaxPStats);
+        }
+        prof_write_ts(g.frames_in_flight > 1 ? VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT : VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT);
+    }
     if (!g.draw_depth_dumps.empty()) {
         vk.vkCmdResetQueryPool(g.command, g.depth_samples[slot], 0, kDepthSampleQueries);
     }
     vk.vkResetDescriptorPool(g.device, g.frame_pool, 0); // o frame deste slot ja terminou (fence)
     const u32 upload_half = g.frame_half; // Fase 59: fatia do staging que este frame envia
+    State::HostBuffer* const vram_bufs[4] = {&g.statics, &g.vertices, &g.indices, &g.storage};
+    std::vector<VkBufferCopy> staged_buf_copies[4];
+    u64 staged_buf_bytes = 0;
+    u32 staged_buf_regions = 0;
+    for (int bi = 0; bi < 4; ++bi) {
+        if (vram_bufs[bi]->mirrored && !vram_bufs[bi]->pending_copies.empty()) {
+            staged_buf_copies[bi].swap(vram_bufs[bi]->pending_copies);
+            staged_buf_regions += static_cast<u32>(staged_buf_copies[bi].size());
+            for (const VkBufferCopy& cpy : staged_buf_copies[bi]) staged_buf_bytes += cpy.size;
+        }
+    }
+    const bool has_frame_uploads = !g.pending_uploads.empty() || staged_buf_regions > 0;
+    const int upload_span = has_frame_uploads
+                                ? prof_start_span(runtime::gpu_profiler::kCatCopiesUploads, 0, 0, VK_FORMAT_UNDEFINED, 0, false, false)
+                                : -1;
     RecordFrameUploads(g.command); // Fase 39: texturas criadas / reescritas desde o ultimo frame
+    if (staged_buf_regions > 0) {
+        for (int bi = 0; bi < 4; ++bi) {
+            if (!staged_buf_copies[bi].empty()) {
+                vk.vkCmdCopyBuffer(g.command, vram_bufs[bi]->buffer, vram_bufs[bi]->device_buffer,
+                                   static_cast<u32>(staged_buf_copies[bi].size()), staged_buf_copies[bi].data());
+            }
+        }
+        VkMemoryBarrier buf_bar{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+        buf_bar.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+        buf_bar.dstAccessMask = VK_ACCESS_VERTEX_ATTRIBUTE_READ_BIT | VK_ACCESS_INDEX_READ_BIT | VK_ACCESS_SHADER_READ_BIT;
+        vk.vkCmdPipelineBarrier(g.command, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                VK_PIPELINE_STAGE_VERTEX_INPUT_BIT | VK_PIPELINE_STAGE_VERTEX_SHADER_BIT |
+                                    VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+                                0, 1, &buf_bar, 0, nullptr, 0, nullptr);
+        if (gpu_prof_active) {
+            ++g.gpu_prof_frame_barriers;
+        }
+    }
+    if (upload_span >= 0) {
+        gprof.spans[static_cast<size_t>(upload_span)].pass.is_compute_or_copy = true;
+        gprof.spans[static_cast<size_t>(upload_span)].pass.draws = g.staged_last_frame + staged_buf_regions;
+        prof_finish_span(upload_span);
+        gprof.meta.tex_uploads += g.staged_last_frame;
+        gprof.meta.tex_upload_bytes += g.staged_bytes_last_frame + staged_buf_bytes;
+    }
     if (g.timestamps[slot]) {
         vk.vkCmdWriteTimestamp(g.command, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, g.timestamps[slot], 1);
     }
@@ -8587,7 +9299,12 @@ bool VulkanRenderer::DrawFrame(u64 display_address, u64 pace_deadline_ns) {
     auto end_pass = [&] {
         if (open) {
             end_depth_query();
+            prof_end_pstat();
             vk.vkCmdEndRendering(g.command);
+            if (gprof_open_game_span >= 0) {
+                prof_finish_span(gprof_open_game_span);
+                gprof_open_game_span = -1;
+            }
             open = false;
         }
     };
@@ -8730,6 +9447,7 @@ bool VulkanRenderer::DrawFrame(u64 display_address, u64 pace_deadline_ns) {
     } ui_sep{};
     bool ui_sep_ts_written = false;
     bool temporal_updated = false;
+    bool prof_seen_tonemap = false;
     // DIAGNOSTICO (LD_HDR_LOG=<n>): a cada n quadros, os draws depois do tonemap
     static const u32 hdr_log_every = std::getenv("LD_HDR_LOG") ? std::atoi(std::getenv("LD_HDR_LOG")) : 0;
     const bool hdr_log = hdr_track && hdr_log_every && g.frame_serial % hdr_log_every == 0;
@@ -8751,7 +9469,13 @@ bool VulkanRenderer::DrawFrame(u64 display_address, u64 pace_deadline_ns) {
             if (draw.clear_depth) {
                 if (scene_depth_draws >= 20) { // a cena ja foi desenhada: esta limpeza e a do HUD
                     end_pass();
+                    const int dsnap_span = prof_start_span(runtime::gpu_profiler::kCatCopiesUploads, draw.depth->width,
+                                                           draw.depth->height, draw.depth->format, 0, true, false, false, draw.depth->address);
                     SnapshotSceneDepth(draw.depth);
+                    if (dsnap_span >= 0) {
+                        gprof.spans[static_cast<size_t>(dsnap_span)].pass.is_compute_or_copy = true;
+                        prof_finish_span(dsnap_span);
+                    }
                     scene_depth_saved = true;
                 }
                 scene_depth_draws = 0;
@@ -8781,6 +9505,7 @@ bool VulkanRenderer::DrawFrame(u64 display_address, u64 pace_deadline_ns) {
                 }
                 u32 up_w = 0, up_h = 0;
                 ComputeUpscaleExtent(out->width, out->height, &up_w, &up_h);
+                const int ui_up_span = prof_start_span(runtime::gpu_profiler::kCatUpscaleAa, up_w, up_h, out->format, 1, false, false, true);
                 VkImage src_img = VK_NULL_HANDLE;
                 VkImageLayout src_layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
                 u32 src_out_w = up_w, src_out_h = up_h;
@@ -8820,6 +9545,12 @@ bool VulkanRenderer::DrawFrame(u64 display_address, u64 pace_deadline_ns) {
                         src_out_h = g_spatial_output.height;
                     }
                 }
+                if (ui_up_span >= 0) {
+                    gprof.spans[static_cast<size_t>(ui_up_span)].pass.is_compute_or_copy = true;
+                    gprof.spans[static_cast<size_t>(ui_up_span)].pass.width = src_out_w;
+                    gprof.spans[static_cast<size_t>(ui_up_span)].pass.height = src_out_h;
+                    prof_finish_span(ui_up_span);
+                }
                 if (g.timestamps[slot]) {
                     vk.vkCmdWriteTimestamp(g.command, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, g.timestamps[slot], 3);
                     ui_sep_ts_written = true;
@@ -8829,6 +9560,8 @@ bool VulkanRenderer::DrawFrame(u64 display_address, u64 pace_deadline_ns) {
                 const u32 gw = out->game_width ? out->game_width : 1920u;
                 const u32 gh = out->game_height ? out->game_height : 1080u;
                 if (src_img != VK_NULL_HANDLE && EnsureUiSepCanvas(src_out_w, src_out_h, gw, gh)) {
+                    const int blit_span = prof_start_span(runtime::gpu_profiler::kCatCopiesUploads, src_out_w, src_out_h,
+                                                          VK_FORMAT_R8G8B8A8_UNORM, 1, false, false, true);
                     Transition(g.command, src_img, VK_IMAGE_ASPECT_COLOR_BIT, src_layout, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
                     Transition(g.command, g_ui_sep.canvas[0].image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_UNDEFINED,
                                VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
@@ -8842,6 +9575,10 @@ bool VulkanRenderer::DrawFrame(u64 display_address, u64 pace_deadline_ns) {
                     vk.vkCmdBlitImage(g.command, src_img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, g_ui_sep.canvas[0].image,
                                       VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &blit, blit_filter);
                     Transition(g.command, src_img, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, src_layout);
+                    if (blit_span >= 0) {
+                        gprof.spans[static_cast<size_t>(blit_span)].pass.is_compute_or_copy = true;
+                        prof_finish_span(blit_span);
+                    }
                     g_ui_sep.canvas[0].layout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
                     g_ui_sep.canvas[0].copy_fresh = false;
                     g_ui_sep.canvas[1].layout = VK_IMAGE_LAYOUT_UNDEFINED;
@@ -9038,10 +9775,14 @@ bool VulkanRenderer::DrawFrame(u64 display_address, u64 pace_deadline_ns) {
                 continue;
             }
             end_pass();
+            const int fb_span = prof_start_span(runtime::gpu_profiler::kCatCopiesUploads, sampled->width, sampled->height,
+                                                sampled->format, sampled->depth ? 0 : 1, sampled->depth, false, false, sampled->address);
             const VkImageAspectFlags aspect = sampled->depth ? VK_IMAGE_ASPECT_DEPTH_BIT : VK_IMAGE_ASPECT_COLOR_BIT;
-            TransitionTarget(sampled, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
             const VkImageAspectFlags whole = sampled->depth ? VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT : aspect;
-            Transition(g.command, sampled->copy_image, whole, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+            BarrierBatch fb_bar;
+            fb_bar.AddTarget(sampled, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+            fb_bar.Add(sampled->copy_image, whole, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+            fb_bar.Flush(g.command);
             VkImageCopy region{};
             region.srcSubresource = {aspect, 0, 0, 1};
             region.dstSubresource = {aspect, 0, 0, 1};
@@ -9052,6 +9793,13 @@ bool VulkanRenderer::DrawFrame(u64 display_address, u64 pace_deadline_ns) {
             sampled->copy_layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
             sampled->copy_fresh = true;
             ++g.feedback_copies;
+            if (fb_span >= 0) {
+                gprof.spans[static_cast<size_t>(fb_span)].pass.is_compute_or_copy = true;
+                gprof.spans[static_cast<size_t>(fb_span)].pass.draws = 1;
+                prof_finish_span(fb_span);
+                ++gprof.meta.feedback_copies;
+                gprof.meta.feedback_copy_bytes += static_cast<u64>(sampled->width) * sampled->height * GpuFormatBytesPerPixel(sampled->format);
+            }
         }
         g.feedback_draws += copy_mask != 0;
         // quem grava num alvo sem estar usando a copia dele a deixa desatualizada
@@ -9087,9 +9835,10 @@ bool VulkanRenderer::DrawFrame(u64 display_address, u64 pace_deadline_ns) {
         }
         if (!same) {
             end_pass();
+            BarrierBatch pass_barriers;
             for (u32 i = 0; i < draw.image_count; ++i) {
                 if (eff_img_targets[i] && eff_img_targets[i] != eff_depth && !((copy_mask >> i) & 1)) {
-                    TransitionTarget(eff_img_targets[i], VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+                    pass_barriers.AddTarget(eff_img_targets[i], VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
                 }
             }
             VkRenderingAttachmentInfo colors[8]{};
@@ -9101,7 +9850,7 @@ bool VulkanRenderer::DrawFrame(u64 display_address, u64 pace_deadline_ns) {
                 colors[k].imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
                 colors[k].loadOp = target->layout == VK_IMAGE_LAYOUT_UNDEFINED ? VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_LOAD;
                 colors[k].storeOp = VK_ATTACHMENT_STORE_OP_STORE;
-                TransitionTarget(target, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+                pass_barriers.AddTarget(target, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
                 area.width = std::min(area.width, target->width);
                 area.height = std::min(area.height, target->height);
                 current_colors[k] = target;
@@ -9119,10 +9868,11 @@ bool VulkanRenderer::DrawFrame(u64 display_address, u64 pace_deadline_ns) {
                     draw.clear_stencil ? draw.clear_stencil_value
                                        : (eff_depth == &g_ui_sep.depth ? ui_sep_hud_clear_stencil : 0u),
                 };
-                TransitionTarget(eff_depth, depth_layout);
+                pass_barriers.AddTarget(eff_depth, depth_layout);
                 area.width = std::min(area.width, eff_depth->width);
                 area.height = std::min(area.height, eff_depth->height);
             }
+            pass_barriers.Flush(g.command);
             current_count = draw.color_count;
             current_depth = eff_depth;
             current_depth_layout = wanted_depth_layout;
@@ -9133,7 +9883,23 @@ bool VulkanRenderer::DrawFrame(u64 display_address, u64 pace_deadline_ns) {
             rendering.pColorAttachments = colors;
             rendering.pDepthAttachment = eff_depth ? &depth : nullptr;
             rendering.pStencilAttachment = eff_depth ? &depth : nullptr;
+            if (gpu_prof_active) {
+                const State::RenderTarget* primary_rt = draw.color_count ? eff_colors[0] : eff_depth;
+                const bool pass_is_ui = ui_sep.active && draw.color_count == 1 &&
+                                        (eff_colors[0] == &g_ui_sep.canvas[0] || eff_colors[0] == &g_ui_sep.canvas[1]);
+                gprof_open_game_span = prof_start_span(
+                    runtime::gpu_profiler::kCatScene3D, area.width, area.height,
+                    primary_rt ? primary_rt->format : VK_FORMAT_UNDEFINED,
+                    static_cast<u8>(draw.color_count), eff_depth != nullptr, true, pass_is_ui,
+                    primary_rt ? primary_rt->address : 0);
+                if (gprof_open_game_span >= 0) {
+                    gprof.spans[static_cast<size_t>(gprof_open_game_span)].after_tonemap = prof_seen_tonemap;
+                }
+            }
             vk.vkCmdBeginRendering(g.command, &rendering);
+            if (gprof_open_game_span >= 0) {
+                gprof.spans[static_cast<size_t>(gprof_open_game_span)].pstat_idx = prof_begin_pstat();
+            }
             open = true;
             ++passes;
             dynamic = {};
@@ -9142,6 +9908,10 @@ bool VulkanRenderer::DrawFrame(u64 display_address, u64 pace_deadline_ns) {
             vk.vkCmdBindPipeline(g.command, VK_PIPELINE_BIND_POINT_GRAPHICS, draw.pipeline);
             bound = draw.pipeline;
             dynamic.fixed_valid = false;
+            if (gpu_prof_active) {
+                ++gprof.meta.pipeline_binds;
+                if (gprof_open_game_span >= 0) ++gprof.spans[static_cast<size_t>(gprof_open_game_span)].pass.pipeline_binds;
+            }
         }
         // 1.9.1: alvo criado em outra resolucao (g_target_scale_*): viewport e scissor do jogo (em pixels de 1080p) escalados
         VkViewport viewport = draw.viewport;
@@ -9203,6 +9973,7 @@ bool VulkanRenderer::DrawFrame(u64 display_address, u64 pace_deadline_ns) {
                 const VkClearRect rect{scissor, 0, 1};
                 if (clear.aspectMask) {
                     vk.vkCmdClearAttachments(g.command, 1, &clear, 1, &rect);
+                    if (gprof_open_game_span >= 0) ++gprof.spans[static_cast<size_t>(gprof_open_game_span)].pass.clears;
                 }
             }
             if (draw.color_count == 0) {
@@ -9262,7 +10033,7 @@ bool VulkanRenderer::DrawFrame(u64 display_address, u64 pace_deadline_ns) {
         u64 ds_hash = 0xcbf29ce484222325ull ^ reinterpret_cast<u64>(draw.pair->set_layout);
         ds_hash = (ds_hash ^ (draw.buffer_count | (draw.image_count << 8) | (draw.sampler_count << 16))) * 0x100000001b3ull;
         for (u32 i = 0; i < draw.buffer_count; ++i) {
-            buffer_infos[i] = {g.storage.buffer, draw.buffers[i].offset, draw.buffers[i].bytes};
+            buffer_infos[i] = {g.storage.GpuBuffer(), draw.buffers[i].offset, draw.buffers[i].bytes};
             ds_hash = (ds_hash ^ (draw.buffers[i].offset ^ (static_cast<u64>(draw.buffers[i].binding) << 48) ^
                                   (static_cast<u64>(draw.buffers[i].bytes) << 32))) * 0x100000001b3ull;
         }
@@ -9301,6 +10072,10 @@ bool VulkanRenderer::DrawFrame(u64 display_address, u64 pace_deadline_ns) {
             }
             if (eq) {
                 set = dsc.set;
+                if (gpu_prof_active) {
+                    ++gprof.meta.ds_hits;
+                    if (gprof_open_game_span >= 0) ++gprof.spans[static_cast<size_t>(gprof_open_game_span)].pass.ds_hits;
+                }
             }
         }
         if (set == VK_NULL_HANDLE) {
@@ -9311,6 +10086,10 @@ bool VulkanRenderer::DrawFrame(u64 display_address, u64 pace_deadline_ns) {
             if (vk.vkAllocateDescriptorSets(g.device, &allocate, &set) != VK_SUCCESS) {
                 unmeasured += count_samples;
                 continue;
+            }
+            if (gpu_prof_active) {
+                ++gprof.meta.ds_allocs;
+                if (gprof_open_game_span >= 0) ++gprof.spans[static_cast<size_t>(gprof_open_game_span)].pass.ds_allocs;
             }
             VkWriteDescriptorSet writes[56];
             u32 write_count = 0;
@@ -9386,7 +10165,7 @@ bool VulkanRenderer::DrawFrame(u64 display_address, u64 pace_deadline_ns) {
             VkBuffer buffers[8];
             bool vb_same = dynamic.vb_count == draw.binding_count;
             for (u32 i = 0; i < draw.binding_count; ++i) {
-                buffers[i] = draw.vertex_static[i] ? g.statics.buffer : g.vertices.buffer;
+                buffers[i] = draw.vertex_static[i] ? g.statics.GpuBuffer() : g.vertices.GpuBuffer();
                 if (vb_same && (dynamic.vb_buffers[i] != buffers[i] || dynamic.vb_offsets[i] != draw.vertex_offsets[i])) {
                     vb_same = false;
                 }
@@ -9467,10 +10246,81 @@ bool VulkanRenderer::DrawFrame(u64 display_address, u64 pace_deadline_ns) {
             }
         }
         if (draw.indexed) {
-            vk.vkCmdBindIndexBuffer(g.command, draw.index_static ? g.statics.buffer : g.indices.buffer, draw.index_offset, draw.index_type);
+            vk.vkCmdBindIndexBuffer(g.command, draw.index_static ? g.statics.GpuBuffer() : g.indices.GpuBuffer(), draw.index_offset, draw.index_type);
             vk.vkCmdDrawIndexed(g.command, draw.count, draw.instance_count, 0, draw.base_vertex, 0);
         } else {
             vk.vkCmdDraw(g.command, draw.count, draw.instance_count, 0, 0);
+        }
+        if (gpu_prof_active && gprof_open_game_span >= 0) {
+            State::GpuProfSpan& sp = gprof.spans[static_cast<size_t>(gprof_open_game_span)];
+            const u64 draw_verts = static_cast<u64>(draw.count) * std::max(1u, draw.instance_count);
+            const u64 draw_tris = EstimateDrawTriangles(draw.count, draw.instance_count, draw.primitive);
+            ++sp.pass.draws;
+            sp.pass.vertices += draw_verts;
+            sp.pass.triangles += draw_tris;
+            sp.pass.instances += std::max(1u, draw.instance_count);
+            sp.pass.depth_write |= draw.depth_write;
+            sp.has_world_camera |= draw.world_camera;
+            if (draw.count > 6 && draw.pair_key != kHdrScreenWarpPair) sp.only_small_post_draws = false;
+            u32 t_cnt = 0;
+            for (u32 i = 0; i < draw.image_count; ++i) {
+                const State::RenderTarget* st = eff_img_targets[i];
+                if (!st) continue;
+                ++t_cnt;
+                if (st->depth) sp.sampled_depth = true;
+                if (!st->depth && (st->format == VK_FORMAT_R16G16B16A16_SFLOAT || st->format == VK_FORMAT_B10G11R11_UFLOAT_PACK32)) {
+                    sp.sampled_hdr = true;
+                    if (!prof_seen_tonemap && draw.color_count == 1 && eff_colors[0]->format == VK_FORMAT_R8G8B8A8_UNORM &&
+                        eff_colors[0]->width == st->width && eff_colors[0]->height == st->height &&
+                        eff_colors[0]->width >= 640 && eff_colors[0]->height >= 360) {
+                        sp.is_tonemap = true;
+                        prof_seen_tonemap = true;
+                    }
+                }
+            }
+            if (t_cnt > sp.sampled_targets) sp.sampled_targets = t_cnt;
+            if (draw.pair_key) {
+                gprof_frame_pairs.insert(draw.pair_key);
+                bool found_pair = false;
+                for (u32 j = 0; j < sp.pass.pair_share_count; ++j) {
+                    if (sp.pass.pair_shares[j].pair_key == draw.pair_key) {
+                        sp.pass.pair_shares[j].draws += 1;
+                        sp.pass.pair_shares[j].vertices += draw_verts;
+                        sp.pass.pair_shares[j].triangles += draw_tris;
+                        found_pair = true;
+                        break;
+                    }
+                }
+                if (!found_pair) {
+                    ++sp.pass.unique_pairs;
+                    if (sp.pass.pair_share_count < 8) {
+                        auto& sh = sp.pass.pair_shares[sp.pass.pair_share_count++];
+                        sh = {draw.pair_key, 1, draw_verts, draw_tris};
+                    } else {
+                        // Replace smallest entry if this draw has more vertices
+                        u32 min_i = 0;
+                        for (u32 j = 1; j < 8; ++j) {
+                            if (sp.pass.pair_shares[j].vertices < sp.pass.pair_shares[min_i].vertices) min_i = j;
+                        }
+                        if (draw_verts > sp.pass.pair_shares[min_i].vertices) {
+                            sp.pass.pair_shares[min_i] = {draw.pair_key, 1, draw_verts, draw_tris};
+                        }
+                    }
+                }
+                // Keep dominant_pair updated (highest vertex count, tiebreak draws)
+                u32 best_i = 0;
+                for (u32 j = 1; j < sp.pass.pair_share_count; ++j) {
+                    if (sp.pass.pair_shares[j].vertices > sp.pass.pair_shares[best_i].vertices ||
+                        (sp.pass.pair_shares[j].vertices == sp.pass.pair_shares[best_i].vertices &&
+                         sp.pass.pair_shares[j].draws > sp.pass.pair_shares[best_i].draws)) {
+                        best_i = j;
+                    }
+                }
+                sp.pass.dominant_pair = sp.pass.pair_shares[best_i].pair_key;
+            }
+            ++gprof.meta.game_draws;
+            gprof.meta.vertices += draw_verts;
+            gprof.meta.triangles += draw_tris;
         }
         if (g.write_marker) {
             g.write_marker(g.command, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, g.markers.buffer, 4, marker);
@@ -9492,6 +10342,9 @@ bool VulkanRenderer::DrawFrame(u64 display_address, u64 pace_deadline_ns) {
     g.tail.targets_new = static_cast<u32>(g.targets.size()) - std::min<u32>(g.targets_before_frame, static_cast<u32>(g.targets.size()));
     g.targets_before_frame = static_cast<u32>(g.targets.size());
     // ---------- 1b. leitura de volta dos alvos minusculos (luminancia) ----------
+    const int rb_span = (gpu_prof_active && g.readback_count > 0)
+                            ? prof_start_span(runtime::gpu_profiler::kCatCopiesUploads, 0, 0, VK_FORMAT_UNDEFINED, 0, false, false)
+                            : -1;
     for (u32 i = 0; i < g.readback_count; ++i) {
         State::Readback& readback = g.readbacks[i];
         const auto found = g.target_by_address.find(readback.address);
@@ -9523,6 +10376,16 @@ bool VulkanRenderer::DrawFrame(u64 display_address, u64 pace_deadline_ns) {
         TransitionTarget(target, before);
         g.readback_slots[slot][i] = {readback.address, width, height, bytes, true};
         ++g.tail.readbacks;
+    }
+    if (rb_span >= 0) {
+        if (g.tail.readbacks > 0) {
+            gprof.spans[static_cast<size_t>(rb_span)].pass.is_compute_or_copy = true;
+            gprof.spans[static_cast<size_t>(rb_span)].pass.draws = g.tail.readbacks;
+            prof_finish_span(rb_span);
+            gprof.meta.readbacks = g.tail.readbacks;
+        } else {
+            prof_finish_span(rb_span);
+        }
     }
     TailMarker(2);
 
@@ -9639,6 +10502,11 @@ bool VulkanRenderer::DrawFrame(u64 display_address, u64 pace_deadline_ns) {
         taa = ui_sep.taa;
         ui_sep_present = true;
     } else if (!ui_sep_ran_upscaler) {
+        const int post_up_span = (gpu_prof_active && present_pipeline && shown &&
+                                  (g_dlss_wanted.load(std::memory_order_relaxed) || g_ffx_wanted.load(std::memory_order_relaxed) != 0 ||
+                                   g_xess_wanted.load(std::memory_order_relaxed) || g_aa_mode.load(std::memory_order_relaxed) == 1))
+                                     ? prof_start_span(runtime::gpu_profiler::kCatUpscaleAa, upscale_w, upscale_h, shown->format, 1, false, false)
+                                     : -1;
         if (VkImageView dlss_view = VK_NULL_HANDLE;
             present_pipeline && DlssPass(shown, upscale_w, upscale_h, &dlss_view, &present_set)) {
             present_view = dlss_view;
@@ -9654,6 +10522,10 @@ bool VulkanRenderer::DrawFrame(u64 display_address, u64 pace_deadline_ns) {
         } else if (VkImageView taa_view = VK_NULL_HANDLE; TaaPass(present_pipeline ? shown : nullptr, &taa_view, &present_set)) {
             present_view = taa_view;
             taa = true;
+        }
+        if (post_up_span >= 0) {
+            gprof.spans[static_cast<size_t>(post_up_span)].pass.is_compute_or_copy = true;
+            prof_finish_span(post_up_span);
         }
     }
     if (!dlss && !ffx && !xess && !taa && !ui_sep_ran_upscaler) {
@@ -9671,8 +10543,13 @@ bool VulkanRenderer::DrawFrame(u64 display_address, u64 pace_deadline_ns) {
     const bool allow_spatial_upscale = g_upscaler || (!GameMenuPaused() &&
                                        ((g_ffx_wanted && !native_ffx) || (g_xess_wanted && !native_xess) ||
                                         (g_dlss_wanted && !native_dlss)));
-    bool fsr = shown && present_pipeline && allow_spatial_upscale && !ui_sep_ran_upscaler && !dlss && !ffx && !xess &&
-               FsrEasuPass(present_view, shown->width, shown->height, upscale_w, upscale_h);
+    const bool try_fsr1 = shown && present_pipeline && allow_spatial_upscale && !ui_sep_ran_upscaler && !dlss && !ffx && !xess;
+    const int fsr1_span = try_fsr1 ? prof_start_span(runtime::gpu_profiler::kCatUpscaleAa, upscale_w, upscale_h, shown->format, 1, false, false) : -1;
+    bool fsr = try_fsr1 && FsrEasuPass(present_view, shown->width, shown->height, upscale_w, upscale_h);
+    if (fsr1_span >= 0) {
+        gprof.spans[static_cast<size_t>(fsr1_span)].pass.is_compute_or_copy = true;
+        prof_finish_span(fsr1_span);
+    }
     bool spatial_output = ui_sep_present && ui_sep.fsr1;
     if (fsr && (upscale_w != static_cast<u32>(out_w) || upscale_h != static_cast<u32>(out_h))) {
         spatial_output = FsrOutput(&present_view, &present_set);
@@ -9716,14 +10593,24 @@ bool VulkanRenderer::DrawFrame(u64 display_address, u64 pace_deadline_ns) {
             rt_info.layerCount = 1;
             rt_info.colorAttachmentCount = 1;
             rt_info.pColorAttachments = &rt_att;
+            const int grade_rt_span = prof_start_span(runtime::gpu_profiler::kCatPresentHdr, uw, uh,
+                                                      VK_FORMAT_R8G8B8A8_UNORM, 1, false, false);
             vk.vkCmdBeginRendering(g.command, &rt_info);
+            if (grade_rt_span >= 0) {
+                gprof.spans[static_cast<size_t>(grade_rt_span)].pstat_idx = prof_begin_pstat();
+                gprof.spans[static_cast<size_t>(grade_rt_span)].pass.draws = 1;
+            }
             ResetDynamicPipelineState();
             if (fsr) {
                 FsrRcasDraw(0.0f, 0.0f, static_cast<float>(uw), static_cast<float>(uh), g_fsr.rcas_rt);
             } else {
                 DownscaleDraw(present_view, present_w, present_h, 0.0f, 0.0f, static_cast<float>(uw), static_cast<float>(uh), g_down.pipeline_rt);
             }
+            prof_end_pstat();
             vk.vkCmdEndRendering(g.command);
+            if (grade_rt_span >= 0) {
+                prof_finish_span(grade_rt_span);
+            }
             Transition(g.command, g_grade.rt.image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
                        VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
             grade_view = g_grade.rt.view;
@@ -9745,7 +10632,14 @@ bool VulkanRenderer::DrawFrame(u64 display_address, u64 pace_deadline_ns) {
     const bool hdr_out = HdrOutputActive() && EnsureHdrPasses() &&
                          EnsureOwnImage(g_hdrp.window, g.extent.width, g.extent.height, VK_FORMAT_B8G8R8A8_UNORM, hdr_usage) &&
                          EnsureOwnImage(g_hdrp.overlay, g.extent.width, g.extent.height, VK_FORMAT_B8G8R8A8_UNORM, hdr_usage);
+    const int hdr_prep_span = (gpu_prof_active && hdr_out && present_pipeline)
+                                  ? prof_start_span(runtime::gpu_profiler::kCatPresentHdr, g.extent.width, g.extent.height,
+                                                    VK_FORMAT_B8G8R8A8_UNORM, 1, false, false)
+                                  : -1;
     const bool hdr_delta = hdr_out && present_pipeline && HdrPrepare(shown);
+    if (hdr_prep_span >= 0) {
+        prof_finish_span(hdr_prep_span);
+    }
     if (g.timestamps[slot] && !ui_sep_ts_written) {
         vk.vkCmdWriteTimestamp(g.command, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, g.timestamps[slot], 3);
     }
@@ -9770,14 +10664,20 @@ bool VulkanRenderer::DrawFrame(u64 display_address, u64 pace_deadline_ns) {
     rendering.layerCount = 1;
     rendering.colorAttachmentCount = 1;
     rendering.pColorAttachments = &window;
+    const int present_span = prof_start_span(runtime::gpu_profiler::kCatPresentHdr, g.extent.width, g.extent.height,
+                                             hdr_out ? VK_FORMAT_B8G8R8A8_UNORM : g.format.format, 1, false, false);
     vk.vkCmdBeginRendering(g.command, &rendering);
+    if (present_span >= 0) {
+        gprof.spans[static_cast<size_t>(present_span)].pstat_idx = prof_begin_pstat();
+        gprof.spans[static_cast<size_t>(present_span)].pass.draws = (present_pipeline ? 1u : 0u) + static_cast<u32>(g.draw_queue_draws.size());
+    }
     // Fase 41: o driver nao restaura o estado estatico de um pipeline ligado depois de vkCmdSet*:
     // sem isto o quad de apresentacao herdava o cull / profundidade do ultimo draw do jogo (tela
     // preta ou branca). Volta aos valores dos pipelines estaticos daqui (sem cull, sem profundidade).
     ResetDynamicPipelineState();
     static const float kTint[4] = {1.0f, 1.0f, 1.0f, 1.0f};
     static const float kIdentity[16] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
-    const VkBuffer vertex_buffers[2] = {g.vertices.buffer, g.vertices.buffer};
+    const VkBuffer vertex_buffers[2] = {g.vertices.GpuBuffer(), g.vertices.GpuBuffer()};
     if (grade) {
         ColorGradeDraw(grade_view, grade_src_w, grade_src_h, out_x, out_y, out_w, out_h, grade_cfg, spatial_aa);
     } else if (fsr) {
@@ -9797,11 +10697,12 @@ bool VulkanRenderer::DrawFrame(u64 display_address, u64 pace_deadline_ns) {
         vk.vkCmdPushConstants(g.command, g.pipeline_layout, VK_SHADER_STAGE_VERTEX_BIT, 64, 16, kTint);
         vk.vkCmdBindDescriptorSets(g.command, VK_PIPELINE_BIND_POINT_GRAPHICS, g.pipeline_layout, 0, 1, &present_set, 0, nullptr);
         vk.vkCmdBindVertexBuffers(g.command, 0, 2, vertex_buffers, offsets);
-        vk.vkCmdBindIndexBuffer(g.command, g.indices.buffer, 0, VK_INDEX_TYPE_UINT16);
+        vk.vkCmdBindIndexBuffer(g.command, g.indices.GpuBuffer(), 0, VK_INDEX_TYPE_UINT16);
         vk.vkCmdDrawIndexed(g.command, 6, 1, 0, 0, 0);
     }
     bound = grade ? g_grade.pipeline : fsr ? g_fsr.rcas : down ? g_down.pipeline : present_pipeline;
     if (hdr_out) {
+        prof_end_pstat();
         vk.vkCmdEndRendering(g.command);
         MoveOwnImage(g_hdrp.window, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
         g_hdrp.overlay.layout = VK_IMAGE_LAYOUT_UNDEFINED;
@@ -9832,13 +10733,17 @@ bool VulkanRenderer::DrawFrame(u64 display_address, u64 pace_deadline_ns) {
         vk.vkCmdBindDescriptorSets(g.command, VK_PIPELINE_BIND_POINT_GRAPHICS, g.pipeline_layout, 0, 1, &draw.texture, 0, nullptr);
         const VkDeviceSize offsets[2] = {draw.vertex_offset, 0}; // binding 1 = branco fixo, no inicio do anel
         vk.vkCmdBindVertexBuffers(g.command, 0, draw.extra_binding ? 2 : 1, vertex_buffers, offsets);
-        vk.vkCmdBindIndexBuffer(g.command, g.indices.buffer, draw.index_offset, draw.index_type);
+        vk.vkCmdBindIndexBuffer(g.command, g.indices.GpuBuffer(), draw.index_offset, draw.index_type);
         vk.vkCmdDrawIndexed(g.command, draw.index_count, 1, 0, 0, 0);
     }
+    prof_end_pstat();
     vk.vkCmdEndRendering(g.command);
     if (hdr_out) {
         MoveOwnImage(g_hdrp.overlay, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
         HdrOutput(image_index, hdr_delta, out_x, out_y, out_w, out_h);
+    }
+    if (present_span >= 0) {
+        prof_finish_span(present_span);
     }
     TailMarker(3);
     if (grab_window && hdr_out && hdr_delta && g_hdr_frame.scene->format == VK_FORMAT_R16G16B16A16_SFLOAT) {
@@ -9866,6 +10771,28 @@ bool VulkanRenderer::DrawFrame(u64 display_address, u64 pace_deadline_ns) {
     if (g.timestamps[slot]) {
         vk.vkCmdWriteTimestamp(g.command, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, g.timestamps[slot], 4);
         g.timestamps_written[slot] = true;
+    }
+    if (gpu_prof_active) {
+        gprof.end_ts = prof_write_ts(VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT);
+        gprof.meta.frame_serial = g.frame_serial;
+        gprof.meta.render_passes = passes;
+        gprof.meta.overlay_draws = static_cast<u32>(g.last_frame_draws - std::min<u32>(g.last_frame_draws, gprof.meta.game_draws));
+        gprof.meta.unique_pairs = static_cast<u32>(gprof_frame_pairs.size());
+        gprof.meta.barriers_total = g.gpu_prof_frame_barriers;
+        gprof.meta.barriers_all_cmd = g.gpu_prof_frame_all_cmd;
+        gprof.meta.layout_transitions = g.gpu_prof_frame_transitions;
+        gprof.meta.ring_bytes = g.last_frame_ring_bytes.load(std::memory_order_relaxed);
+        gprof.meta.active_targets = static_cast<u32>(g.targets.size());
+        gprof.meta.render_w = shown ? shown->width : g.extent.width;
+        gprof.meta.render_h = shown ? shown->height : g.extent.height;
+        gprof.meta.swap_w = g.extent.width;
+        gprof.meta.swap_h = g.extent.height;
+        gprof.meta.upscaler = static_cast<u32>(std::max(0, g_active_upscaler.load(std::memory_order_relaxed)));
+        gprof.meta.aa_mode = static_cast<u32>(std::max(0, g_active_aa.load(std::memory_order_relaxed)));
+        gprof.meta.hdr_active = hdr_out;
+        gprof.meta.ui_sep_active = ui_sep.active;
+        gprof.active = (gprof.end_ts != ~0u && gprof.ts_count >= 2);
+        g.gpu_prof_recording = false;
     }
     vk.vkEndCommandBuffer(g.command);
 
@@ -9895,6 +10822,14 @@ bool VulkanRenderer::DrawFrame(u64 display_address, u64 pace_deadline_ns) {
     }
     if (result != VK_SUCCESS) {
         g.draw_depth_dumps.clear();
+        gprof.active = false;
+        gprof.spans.clear();
+        for (int bi = 0; bi < 4; ++bi) {
+            if (!staged_buf_copies[bi].empty()) {
+                vram_bufs[bi]->pending_copies.insert(vram_bufs[bi]->pending_copies.begin(),
+                                                     staged_buf_copies[bi].begin(), staged_buf_copies[bi].end());
+            }
+        }
         Fail("vkQueueSubmit", result);
         std::printf("[VULKAN] ERROR: vkQueueSubmit for frame %u failed: %s\n", g.frame_serial, g.error.c_str()); // Fase 54b
         if (result == VK_ERROR_DEVICE_LOST && !g.device_lost) { // Fase 54c: relatorio na hora
@@ -9914,6 +10849,7 @@ bool VulkanRenderer::DrawFrame(u64 display_address, u64 pace_deadline_ns) {
         // HasPendingReset() == true, serializes until DrawFrame(N) finishes with g.queue_game empty, and resets cleanly.
         QueueWaitIdle();
         g.statics.head = 0;
+        g.statics.pending_copies.clear();
         g.static_reset.store(false, std::memory_order_release);
         ++g.static_generation;
     }
@@ -9969,6 +10905,7 @@ bool VulkanRenderer::DrawFrame(u64 display_address, u64 pace_deadline_ns) {
                     g.target_by_address[target.address] = &target;
                 }
                 ++g.target_cache_gen;
+                g.target_generation.fetch_add(1, std::memory_order_release);
                 g.last_screen = nullptr;
                 g_depth_snap.valid = false;
                 g_taa.history_valid = false;
@@ -10074,7 +11011,7 @@ bool UploadGeometry(State::Queued& queued, const void* vertex_data, u32 vertex_c
     const u32 index_size = copy_direct ? draw_index_size : 4;
     const u64 vertex_bytes = static_cast<u64>(vertex_count) * stride;
     const u64 index_bytes = static_cast<u64>(index_count) * index_size;
-    if (!index_count || vertex_bytes > kVertexRingBytes / 4 || index_bytes > kIndexRingBytes / 4) {
+    if (!index_count || vertex_bytes > g.vertices.size / 4 || index_bytes > g.indices.size / 4) {
         return false;
     }
     queued.vertex_offset = RingAllocate(g.vertices, vertex_bytes, 4, kWhiteBytes);
@@ -10409,7 +11346,7 @@ bool VulkanRenderer::RegisterGamePair(u64 key, const GamePairLayout& layout) {
     }
     const TimedLock lock(g.mutex);
     g.game_pairs[key] = std::move(pair);
-    g.pair_cache_ptr = nullptr;
+    ++g.pair_cache_gen;
     return true;
 }
 
@@ -10484,16 +11421,16 @@ bool VulkanRenderer::QueueGameDraw(const GameDraw& draw, u64* out_storage_offset
         return false;
     }
     const State::GamePair* pair_ptr = nullptr;
-    if (g.pair_cache_ptr && g.pair_cache_key == draw.pair) {
-        pair_ptr = g.pair_cache_ptr;
+    auto& pslot = g.pair_cache[(draw.pair ^ (draw.pair >> 17) ^ (draw.pair >> 34)) & 511u];
+    if (pslot.gen == g.pair_cache_gen && pslot.key == draw.pair) {
+        pair_ptr = pslot.pair;
     } else {
         const auto pair = g.game_pairs.find(draw.pair);
         if (pair == g.game_pairs.end()) {
             return false;
         }
         pair_ptr = &pair->second;
-        g.pair_cache_key = draw.pair;
-        g.pair_cache_ptr = pair_ptr;
+        pslot = {g.pair_cache_gen, draw.pair, pair_ptr};
     }
     if (g.queue_game.capacity() < 4096) {
         g.queue_game.reserve(4096);
@@ -10517,19 +11454,51 @@ bool VulkanRenderer::QueueGameDraw(const GameDraw& draw, u64* out_storage_offset
     queued.image_count = 0;
     queued.sampler_count = 0;
     // ---- alvos ----
-    for (u32 i = 0; i < draw.color_count; ++i) {
-        queued.colors[i] = GetTarget(draw.colors[i], false);
-        if (!queued.colors[i]) {
-            return false;
+    const bool boot_raster = g.native_boot_raster.load(std::memory_order_relaxed);
+    auto same_target = [](const GameDraw::Target& a, const GameDraw::Target& b) {
+        return a.address == b.address && a.width == b.width && a.height == b.height && a.format == b.format;
+    };
+    const bool rt_cache_valid = g.last_rt_gen == g.target_cache_gen && g.last_rt_boot == boot_raster;
+    bool same_colors = rt_cache_valid && g.last_rt_color_count == draw.color_count;
+    for (u32 i = 0; same_colors && i < draw.color_count; ++i) {
+        same_colors = same_target(draw.colors[i], g.last_rt_colors_req[i]);
+    }
+    if (same_colors) {
+        for (u32 i = 0; i < draw.color_count; ++i) {
+            queued.colors[i] = g.last_rt_colors[i];
+        }
+    } else {
+        for (u32 i = 0; i < draw.color_count; ++i) {
+            queued.colors[i] = GetTarget(draw.colors[i], false);
+            if (!queued.colors[i]) {
+                return false;
+            }
+        }
+        g.last_rt_color_count = draw.color_count;
+        for (u32 i = 0; i < draw.color_count; ++i) {
+            g.last_rt_colors_req[i] = draw.colors[i];
+            g.last_rt_colors[i] = queued.colors[i];
         }
     }
     queued.color_count = draw.color_count;
     if (draw.has_depth) {
-        queued.depth = GetTarget(draw.depth, true);
-        if (!queued.depth) {
-            return false;
+        if (rt_cache_valid && g.last_rt_has_depth && same_target(draw.depth, g.last_rt_depth_req)) {
+            queued.depth = g.last_rt_depth;
+        } else {
+            queued.depth = GetTarget(draw.depth, true);
+            if (!queued.depth) {
+                return false;
+            }
+            g.last_rt_has_depth = true;
+            g.last_rt_depth_req = draw.depth;
+            g.last_rt_depth = queued.depth;
         }
+    } else {
+        g.last_rt_has_depth = false;
+        g.last_rt_depth = nullptr;
     }
+    g.last_rt_gen = g.target_cache_gen;
+    g.last_rt_boot = boot_raster;
     queued.clear_depth = draw.clear_depth && queued.depth;
     queued.world_camera = draw.world_camera;
     queued.depth_write = queued.depth && ((draw.depth_control >> 1) & 1) && ((draw.depth_control >> 2) & 1);
@@ -10551,7 +11520,11 @@ bool VulkanRenderer::QueueGameDraw(const GameDraw& draw, u64* out_storage_offset
     bool pipeline_pending = false;
     queued.pipeline_key = 0;
     queued.pipeline = GetGamePipeline(draw, *pair_ptr, queued.colors, queued.depth, &queued.pipeline_key, &pipeline_pending);
-    queued.fixed = MakeFixedState(draw, queued.depth != nullptr);
+    if (g.gpl) {
+        queued.fixed = MakeFixedState(draw, queued.depth != nullptr);
+    } else {
+        queued.fixed.depth_write = queued.depth_write ? VK_TRUE : VK_FALSE;
+    }
     if (!queued.pipeline && !pipeline_pending) {
         return false;
     }
@@ -10575,7 +11548,7 @@ bool VulkanRenderer::QueueGameDraw(const GameDraw& draw, u64* out_storage_offset
         if ((!draw.bindings[i].data && !is_static && !is_ring_cached) || !draw.bindings[i].stride || !draw.bindings[i].bytes) {
             return false;
         }
-        if (!is_static && !is_ring_cached && draw.bindings[i].bytes + 16 > RingMaxAllocation(kVertexRingBytes)) {
+        if (!is_static && !is_ring_cached && draw.bindings[i].bytes + 16 > RingMaxAllocation(g.vertices.size)) {
             ++g.ring_rejected; // Fase 54f: um buffer so maior que 1/16 do anel
             return false;
         }
@@ -10588,20 +11561,20 @@ bool VulkanRenderer::QueueGameDraw(const GameDraw& draw, u64* out_storage_offset
         }
     }
     // Fase 54f: metade de cada anel por frame (o frame anterior ainda esta sendo lido pela GPU)
-    if (!out_count || index_bytes + 8 > RingMaxAllocation(kIndexRingBytes) ||
-        g.frame_vertex_bytes + vertex_bytes > RingFrameBudget(kVertexRingBytes, kWhiteBytes) ||
-        g.frame_index_bytes + index_bytes + 8 > RingFrameBudget(kIndexRingBytes, kIndexReserved) ||
-        g.frame_storage_bytes + storage_bytes > RingFrameBudget(kStorageRingBytes, kZeroBytes)) {
+    if (!out_count || index_bytes + 8 > RingMaxAllocation(g.indices.size) ||
+        g.frame_vertex_bytes + vertex_bytes > RingFrameBudget(g.vertices.size, kWhiteBytes) ||
+        g.frame_index_bytes + index_bytes + 8 > RingFrameBudget(g.indices.size, kIndexReserved) ||
+        g.frame_storage_bytes + storage_bytes > RingFrameBudget(g.storage.size, kZeroBytes)) {
         ++g.ring_rejected; // nao cabe no que resta dos aneis para este frame
         static u32 ring_rej_logged = 0;
         if (ring_rej_logged++ < 10) {
             std::printf("[VULKAN] ring_rejected: vtx %.1f/%.1f MB, idx %.1f/%.1f MB, stg %.1f/%.1f MB (draws=%zu)\n",
                         (g.frame_vertex_bytes + vertex_bytes) / 1048576.0,
-                        RingFrameBudget(kVertexRingBytes, kWhiteBytes) / 1048576.0,
+                        RingFrameBudget(g.vertices.size, kWhiteBytes) / 1048576.0,
                         (g.frame_index_bytes + index_bytes + 8) / 1048576.0,
-                        RingFrameBudget(kIndexRingBytes, kIndexReserved) / 1048576.0,
+                        RingFrameBudget(g.indices.size, kIndexReserved) / 1048576.0,
                         (g.frame_storage_bytes + storage_bytes) / 1048576.0,
-                        RingFrameBudget(kStorageRingBytes, kZeroBytes) / 1048576.0, g.queue_game.size());
+                        RingFrameBudget(g.storage.size, kZeroBytes) / 1048576.0, g.queue_game.size());
         }
         return false;
     }
@@ -10632,6 +11605,7 @@ bool VulkanRenderer::QueueGameDraw(const GameDraw& draw, u64* out_storage_offset
     queued.count = out_count;
     queued.instance_count = std::max(1u, draw.instance_count);
     queued.base_vertex = draw.base_vertex - static_cast<s32>(draw.first_vertex);
+    queued.primitive = static_cast<u8>(quads ? DrawCall::kTriangleList : draw.primitive);
     queued.index_static = static_indices;
     if (out_index_offset) *out_index_offset = ~0ull;
     if (static_indices) {
@@ -10667,13 +11641,13 @@ bool VulkanRenderer::QueueGameDraw(const GameDraw& draw, u64* out_storage_offset
         const GameDraw::Buffer& buffer = draw.buffers[i];
         auto& out = queued.buffers[queued.buffer_count++];
         out.binding = buffer.binding;
-        if (buffer.storage_offset != ~0ull && buffer.bytes && buffer.bytes <= kStorageRingBytes / 16) {
+        if (buffer.storage_offset != ~0ull && buffer.bytes && buffer.bytes <= g.storage.size / 16) {
             out.offset = buffer.storage_offset;
             out.bytes = (buffer.bytes + 3ull) & ~3ull;
             if (out_storage_offsets) out_storage_offsets[i] = out.offset;
             continue;
         }
-        if (!buffer.data || !buffer.bytes || buffer.bytes > kStorageRingBytes / 16) {
+        if (!buffer.data || !buffer.bytes || buffer.bytes > g.storage.size / 16) {
             out.offset = 0; // zeros
             out.bytes = kZeroBytes;
             if (out_storage_offsets) out_storage_offsets[i] = ~0ull;
@@ -10744,10 +11718,24 @@ bool VulkanRenderer::QueueGameDraw(const GameDraw& draw, u64* out_storage_offset
             out.view = image.view_type >= 1 && image.view_type <= 3 ? g.fallback_views[image.view_type] : g.white_view;
         }
     }
+    const int forced_aniso = g_anisotropy.load(std::memory_order_relaxed);
+    const float mip_bias = g_upscale_mip_bias.load(std::memory_order_relaxed);
+    const bool record_sampler_raw = g.write_marker != nullptr;
     for (u32 i = 0; i < draw.sampler_count; ++i) {
         const GameDraw::Sampler& sm = draw.samplers[i];
-        queued.samplers[queued.sampler_count++] = {sm.binding, GetGameSampler(sm.wrap_u, sm.wrap_v, sm.point, sm.compare, sm.border, sm.lod, sm.filter, sm.word0),
-                                                   {sm.wrap_u, sm.wrap_v, sm.point ? 1u : 0u, sm.compare, sm.border, sm.lod, sm.filter}};
+        auto& out = queued.samplers[queued.sampler_count++];
+        out.binding = sm.binding;
+        out.sampler = GetGameSampler(sm.wrap_u, sm.wrap_v, sm.point, sm.compare, sm.border, sm.lod, sm.filter, sm.word0,
+                                     forced_aniso, mip_bias);
+        if (record_sampler_raw) {
+            out.raw[0] = sm.wrap_u;
+            out.raw[1] = sm.wrap_v;
+            out.raw[2] = sm.point ? 1u : 0u;
+            out.raw[3] = sm.compare;
+            out.raw[4] = sm.border;
+            out.raw[5] = sm.lod;
+            out.raw[6] = sm.filter;
+        }
     }
     std::memcpy(queued.push, draw.push, sizeof(queued.push));
     g.pending_textured_draws += textured;
@@ -10774,6 +11762,7 @@ u64 VulkanRenderer::StaticUpload(const void* data, u64 bytes) {
     }
     std::memcpy(g.statics.mapped + offset, data, bytes);
     g.statics.head = offset + bytes;
+    NoteBufferDirty(g.statics, offset, bytes);
     return offset;
 }
 
@@ -10835,6 +11824,10 @@ u32 VulkanRenderer::CollectReadbacks(ReadbackSink sink) {
 bool VulkanRenderer::HasRenderTarget(u64 address) const {
     const TimedLock lock(g.mutex);
     return g.target_by_address.count(address) != 0;
+}
+
+u64 VulkanRenderer::TargetGeneration() const {
+    return g.target_generation.load(std::memory_order_acquire);
 }
 
 u32 VulkanRenderer::LastFramePasses() const {

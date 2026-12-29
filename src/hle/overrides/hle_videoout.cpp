@@ -15,6 +15,7 @@
 #include "runtime/multiplayer.h"
 #include "runtime/mp_net.h"
 #include "runtime/perf_profiler.h"
+#include "runtime/gpu_profiler.h"
 #include "render/vulkan_backend.h"
 #include "runtime/lang.h"
 #include "hle/trophy_manager.h"
@@ -373,6 +374,8 @@ std::atomic<u32> g_window_width{1920}, g_window_height{1080};
 bool g_fullscreen = false;
 std::atomic<bool> g_stats_overlay{false};
 std::atomic<bool> g_perf_profiler_open{false};
+std::atomic<bool> g_gpu_profiler_open{false};
+std::atomic<int> g_gpu_profiler_tab{0}; // 0=OVERVIEW, 1=PASSES, 2=SHADERS
 std::mutex g_perf_toast_mutex;
 std::string g_perf_toast_text;
 std::chrono::steady_clock::time_point g_perf_toast_until{};
@@ -3652,6 +3655,21 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) {
             return 0;
         }
         break;
+    case WM_SYSKEYDOWN:
+        if (wparam == VK_F6 && !(lparam & (1 << 30))) {
+            const bool open = g_gpu_profiler_open.load(std::memory_order_relaxed);
+            if (!open) {
+                g_perf_profiler_open.store(false, std::memory_order_relaxed);
+                g_gpu_profiler_open.store(true, std::memory_order_relaxed);
+                runtime::gpu_profiler::SetEnabled(true);
+                runtime::hwmon::Start();
+            } else {
+                const int next_tab = (g_gpu_profiler_tab.load(std::memory_order_relaxed) + 1) % 3;
+                g_gpu_profiler_tab.store(next_tab, std::memory_order_relaxed);
+            }
+            return 0;
+        }
+        return DefWindowProcA(hwnd, msg, wparam, lparam);
     case WM_KEYDOWN:
         if (wparam == VK_TAB && !(lparam & (1LL << 30)) && !ToypadOwnsInput() &&
             RequestToypadCatalog((GetKeyState(VK_SHIFT) & 0x8000) == 0)) return 0;
@@ -3692,10 +3710,35 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) {
             ToggleMpRoomMenu();
             return 0;
         }
-        if (wparam == VK_F6 && !(lparam & (1 << 30)) && std::getenv("LD_MP_EVENTS")) { // pesquisa: marca no registro
-            static int mark = 0;
-            std::printf("[MARCA] %d t=%.2f ======================================================\n", ++mark, runtime::mp_net::Now());
-            std::fflush(stdout);
+        if (wparam == VK_F6 && !(lparam & (1 << 30))) {
+            const bool ctrl = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
+            const bool shift = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
+            if (!ctrl && !shift && std::getenv("LD_MP_EVENTS")) { // pesquisa: marca no registro
+                static int mark = 0;
+                std::printf("[MARCA] %d t=%.2f ======================================================\n", ++mark, runtime::mp_net::Now());
+                std::fflush(stdout);
+                return 0;
+            }
+            if (ctrl) {
+                std::string saved_path;
+                const bool ok = runtime::gpu_profiler::SaveReport(&saved_path);
+                std::lock_guard lock(g_perf_toast_mutex);
+                g_perf_toast_text = ok ? ("SAVED " + saved_path) : "SAVE FAILED";
+                g_perf_toast_until = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+            } else if (shift) {
+                runtime::gpu_profiler::Reset();
+                std::lock_guard lock(g_perf_toast_mutex);
+                g_perf_toast_text = "GPU STATS RESET";
+                g_perf_toast_until = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+            } else {
+                const bool next = !g_gpu_profiler_open.load(std::memory_order_relaxed);
+                if (next) {
+                    g_perf_profiler_open.store(false, std::memory_order_relaxed);
+                    runtime::hwmon::Start();
+                }
+                g_gpu_profiler_open.store(next, std::memory_order_relaxed);
+                runtime::gpu_profiler::SetEnabled(next);
+            }
             return 0;
         }
         if (wparam == VK_F5 && !(lparam & (1 << 30))) { // 4.1.1: painel de imagem (era F3, que agora e a sala)
@@ -3717,7 +3760,12 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) {
                 g_perf_toast_text = "STATS RESET";
                 g_perf_toast_until = std::chrono::steady_clock::now() + std::chrono::seconds(2);
             } else {
-                g_perf_profiler_open.store(!g_perf_profiler_open.load(std::memory_order_relaxed), std::memory_order_relaxed);
+                const bool next = !g_perf_profiler_open.load(std::memory_order_relaxed);
+                if (next && g_gpu_profiler_open.load(std::memory_order_relaxed)) {
+                    g_gpu_profiler_open.store(false, std::memory_order_relaxed);
+                    runtime::gpu_profiler::SetEnabled(false);
+                }
+                g_perf_profiler_open.store(next, std::memory_order_relaxed);
             }
             return 0;
         }
@@ -4281,6 +4329,41 @@ void HandleSdlKeyDown(SDL_Window* win, const SDL_KeyboardEvent& kev) {
     if (sc == SDL_SCANCODE_F3 && fresh) { OpenMpRoomDialog(); return; }
     if (sc == SDL_SCANCODE_F4 && fresh) { ToggleMpRoomMenu(); return; }
     if (sc == SDL_SCANCODE_F5 && fresh) { ToggleImageSettingsMenu(); return; }
+    if (sc == SDL_SCANCODE_F6 && fresh) {
+        const SDL_Keymod mods = SDL_GetModState();
+        if (mods & SDL_KMOD_ALT) {
+            const bool open = g_gpu_profiler_open.load(std::memory_order_relaxed);
+            if (!open) {
+                g_perf_profiler_open.store(false, std::memory_order_relaxed);
+                g_gpu_profiler_open.store(true, std::memory_order_relaxed);
+                runtime::gpu_profiler::SetEnabled(true);
+                runtime::hwmon::Start();
+            } else {
+                const int next_tab = (g_gpu_profiler_tab.load(std::memory_order_relaxed) + 1) % 3;
+                g_gpu_profiler_tab.store(next_tab, std::memory_order_relaxed);
+            }
+        } else if (mods & SDL_KMOD_CTRL) {
+            std::string saved_path;
+            const bool ok = runtime::gpu_profiler::SaveReport(&saved_path);
+            std::lock_guard lock(g_perf_toast_mutex);
+            g_perf_toast_text = ok ? ("SAVED " + saved_path) : "SAVE FAILED";
+            g_perf_toast_until = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+        } else if (mods & SDL_KMOD_SHIFT) {
+            runtime::gpu_profiler::Reset();
+            std::lock_guard lock(g_perf_toast_mutex);
+            g_perf_toast_text = "GPU STATS RESET";
+            g_perf_toast_until = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+        } else {
+            const bool next = !g_gpu_profiler_open.load(std::memory_order_relaxed);
+            if (next) {
+                g_perf_profiler_open.store(false, std::memory_order_relaxed);
+                runtime::hwmon::Start();
+            }
+            g_gpu_profiler_open.store(next, std::memory_order_relaxed);
+            runtime::gpu_profiler::SetEnabled(next);
+        }
+        return;
+    }
     if (sc == SDL_SCANCODE_F7 && fresh) {
         const SDL_Keymod mods = SDL_GetModState();
         if (mods & SDL_KMOD_CTRL) {
@@ -4295,7 +4378,12 @@ void HandleSdlKeyDown(SDL_Window* win, const SDL_KeyboardEvent& kev) {
             g_perf_toast_text = "STATS RESET";
             g_perf_toast_until = std::chrono::steady_clock::now() + std::chrono::seconds(2);
         } else {
-            g_perf_profiler_open.store(!g_perf_profiler_open.load(std::memory_order_relaxed), std::memory_order_relaxed);
+            const bool next = !g_perf_profiler_open.load(std::memory_order_relaxed);
+            if (next && g_gpu_profiler_open.load(std::memory_order_relaxed)) {
+                g_gpu_profiler_open.store(false, std::memory_order_relaxed);
+                runtime::gpu_profiler::SetEnabled(false);
+            }
+            g_perf_profiler_open.store(next, std::memory_order_relaxed);
         }
         return;
     }
@@ -5862,6 +5950,15 @@ void SetStatsOverlay(bool enabled) {
     }
 }
 
+void SetGpuProfilerOpen(bool enabled) {
+    if (enabled) {
+        g_perf_profiler_open.store(false, std::memory_order_relaxed);
+        runtime::hwmon::Start();
+    }
+    g_gpu_profiler_open.store(enabled, std::memory_order_relaxed);
+    runtime::gpu_profiler::SetEnabled(enabled);
+}
+
 namespace {
 
 constexpr u64 kGraphicsFontTexture = 0x4c444e75466f6e74;
@@ -6075,7 +6172,7 @@ void QueueStatsOverlay() {
         s_welcome_since = now;
     }
     const bool show_welcome = s_welcome_done && now - s_welcome_since < std::chrono::seconds(12);
-    if (!g_stats_overlay.load() && !g_perf_profiler_open.load() && !g_video_menu_open.load() && !g_image_menu_open.load() &&
+    if (!g_stats_overlay.load() && !g_perf_profiler_open.load() && !g_gpu_profiler_open.load() && !g_video_menu_open.load() && !g_image_menu_open.load() &&
         !g_achievements_overlay_open.load() && !g_logs_overlay_open.load() && !has_toast &&
         tags.empty() && !g_mp_panel_open.load() && !g_mp_chat_typing && !show_refused && !show_chat && !show_welcome
 #ifndef _WIN32
@@ -6496,6 +6593,445 @@ void QueueStatsOverlay() {
         text(buf, lx, y, f_sm, col_dim);
         } // if (need_rebuild)
         vertices.insert(vertices.end(), s_perf_verts.begin(), s_perf_verts.end());
+    }
+    if (g_gpu_profiler_open.load(std::memory_order_relaxed)) {
+        // Cache GPU profiler overlay geometry and refresh at 10 Hz (VRAM query at 2 Hz),
+        // mirroring F7's flat-glyph rendering for negligible overlay overhead.
+        static std::vector<LoadingVertex> s_gpu_verts;
+        static auto s_gpu_time = std::chrono::steady_clock::time_point{};
+        static auto s_gpu_vram_time = std::chrono::steady_clock::time_point{};
+        static decltype(client.right) s_gpu_w = 0, s_gpu_h = 0;
+        static int s_gpu_prev_tab = -1;
+        static std::string s_gpu_prev_toast;
+        static u64 s_gpu_vram_used = 0, s_gpu_vram_budget = 0;
+        static bool s_gpu_has_vram = false;
+
+        std::string toast;
+        {
+            std::lock_guard lock(g_perf_toast_mutex);
+            if (now < g_perf_toast_until && !g_perf_toast_text.empty()) {
+                toast = g_perf_toast_text;
+            }
+        }
+        const int tab = g_gpu_profiler_tab.load(std::memory_order_relaxed);
+        const auto snap_now = std::chrono::steady_clock::now();
+        const bool need_rebuild = s_gpu_verts.empty() || s_gpu_w != client.right || s_gpu_h != client.bottom ||
+                                  tab != s_gpu_prev_tab || toast != s_gpu_prev_toast ||
+                                  std::chrono::duration<double, std::milli>(snap_now - s_gpu_time).count() >= 100.0;
+        if (need_rebuild) {
+            s_gpu_time = snap_now;
+            s_gpu_w = client.right;
+            s_gpu_h = client.bottom;
+            s_gpu_prev_tab = tab;
+            s_gpu_prev_toast = toast;
+            s_gpu_verts.clear();
+            OverlayCanvas gc{s_gpu_verts, static_cast<float>(client.right), static_cast<float>(client.bottom)};
+            auto text = [&](const std::string& t, float tx, float ty, float px, u32 col) {
+                gc.Glyphs(t, tx, ty, px, col);
+                return tx + TextWidth(t, px);
+            };
+            auto write_r = [&](const std::string& t, float right_x, float ry, float px, u32 col) {
+                text(t, right_x - TextWidth(t, px), ry, px, col);
+            };
+
+            const auto snap = runtime::gpu_profiler::GetSnapshot();
+            const auto hw = runtime::hwmon::Get();
+            auto& renderer = render::VulkanRenderer::Instance();
+            if (std::chrono::duration<double, std::milli>(snap_now - s_gpu_vram_time).count() >= 500.0 || !s_gpu_has_vram) {
+                s_gpu_has_vram = renderer.VideoMemory(&s_gpu_vram_used, &s_gpu_vram_budget);
+                s_gpu_vram_time = snap_now;
+            }
+
+            const float s = std::clamp(static_cast<float>(client.bottom) / 1080.0f, 0.72f, 1.55f);
+            const float pw = std::min(636.0f * s, static_cast<float>(client.right) - 24.0f * s);
+            const float px1 = static_cast<float>(client.right) - 12.0f * s;
+            const float px0 = px1 - pw;
+            const float py0 = 12.0f * s;
+            const float panel_h = (tab == 0 ? 556.0f : 526.0f) * s;
+            const float py1 = std::min(py0 + panel_h, static_cast<float>(client.bottom) - 10.0f * s);
+
+            const float f_hdr = 1.60f * s;
+            const float f_sec = 1.22f * s;
+            const float f_row = 1.20f * s;
+            const float f_sm = 1.06f * s;
+
+            // Backdrop + cyan-tinted border to distinguish from F7 Perf Profiler
+            gc.Rect(px0 - 1.5f * s, py0 - 1.5f * s, px1 + 1.5f * s, py1 + 1.5f * s, Rgba(46, 108, 128, 240));
+            gc.Rect(px0, py0, px1, py1, Rgba(10, 16, 24, 232));
+
+            const u32 col_white = Rgba(242, 246, 255);
+            const u32 col_dim = Rgba(148, 166, 188);
+            const u32 col_sec = Rgba(74, 224, 218);
+            const u32 col_geom = Rgba(92, 174, 255);
+            const u32 col_shdw = Rgba(136, 132, 255);
+            const u32 col_lfx = Rgba(255, 194, 62);
+            const u32 col_post = Rgba(214, 120, 255);
+            const u32 col_up = Rgba(56, 230, 198);
+            const u32 col_sync = Rgba(255, 104, 104);
+            const u32 col_ok = Rgba(86, 224, 126);
+            const u32 col_warn = Rgba(255, 200, 64);
+            const u32 col_bad = Rgba(255, 86, 86);
+
+            const float lx = px0 + 12.0f * s;
+            const float rx = px1 - 12.0f * s;
+            float y = py0 + 9.0f * s;
+
+            const char* const tab_names[3] = {"OVERVIEW", "PASSES", "SHADERS"};
+            char hdr[64];
+            std::snprintf(hdr, sizeof(hdr), "GPU PROFILER [%s]", tab_names[std::clamp(tab, 0, 2)]);
+            text(hdr, lx, y, f_hdr, col_white);
+            const std::string hint = toast.empty() ? "[F6] HIDE  [ALT+F6] TAB  [SHF+F6] RST  [CTL+F6] SAVE" : toast;
+            text(hint, rx - TextWidth(hint, f_sm), y + 2.0f * s, f_sm, toast.empty() ? col_dim : col_ok);
+            y += 18.0f * s;
+
+            // Summary stats + GPU Bottleneck Pill
+            char buf[192];
+            if (hw.gpu_load >= 0) {
+                std::snprintf(buf, sizeof(buf), "GPU AVG %5.2f | P95 %5.2f | P99 %5.2f | MAX %5.1f MS | LOAD %d%%",
+                              snap.avg_gpu_ms, snap.p95_gpu_ms, snap.p99_gpu_ms, snap.max_gpu_ms, hw.gpu_load);
+            } else {
+                std::snprintf(buf, sizeof(buf), "GPU AVG %5.2f | P95 %5.2f | P99 %5.2f | MAX %5.1f MS",
+                              snap.avg_gpu_ms, snap.p95_gpu_ms, snap.p99_gpu_ms, snap.max_gpu_ms);
+            }
+            text(buf, lx, y + 2.0f * s, f_row, col_white);
+
+            u32 badge_bg = Rgba(30, 82, 56, 240);
+            u32 badge_fg = col_ok;
+            switch (snap.bottleneck) {
+            case runtime::gpu_profiler::Bottleneck::kPixelShader:
+                badge_bg = Rgba(106, 56, 20, 240); badge_fg = Rgba(255, 178, 92); break;
+            case runtime::gpu_profiler::Bottleneck::kOverdraw:
+            case runtime::gpu_profiler::Bottleneck::kBarrierChurn:
+                badge_bg = Rgba(118, 28, 32, 245); badge_fg = col_bad; break;
+            case runtime::gpu_profiler::Bottleneck::kShadows:
+                badge_bg = Rgba(56, 44, 112, 240); badge_fg = col_shdw; break;
+            case runtime::gpu_profiler::Bottleneck::kGeometry:
+                badge_bg = Rgba(26, 62, 112, 240); badge_fg = col_geom; break;
+            case runtime::gpu_profiler::Bottleneck::kUpscalePost:
+                badge_bg = Rgba(84, 34, 108, 240); badge_fg = col_post; break;
+            case runtime::gpu_profiler::Bottleneck::kBandwidthCopy:
+                badge_bg = Rgba(102, 74, 18, 240); badge_fg = col_warn; break;
+            case runtime::gpu_profiler::Bottleneck::kLowLoad:
+                badge_bg = Rgba(20, 74, 92, 240); badge_fg = col_up; break;
+            default: break;
+            }
+            const std::string badge = snap.bottleneck_label;
+            const float bw = TextWidth(badge, f_sm) + 12.0f * s;
+            gc.Rect(rx - bw, y - 1.0f * s, rx, y + 13.0f * s, badge_bg);
+            text(badge, rx - bw + 6.0f * s, y + 2.0f * s, f_sm, badge_fg);
+            y += 16.0f * s;
+
+            // Compact diagnostic note line
+            if (!snap.diagnosis_note.empty()) {
+                std::string diag = snap.diagnosis_note;
+                if (diag.size() > 86) diag.resize(86);
+                text(diag, lx, y, f_sm, col_dim);
+                y += 12.5f * s;
+            }
+
+            // 180-frame stacked GPU frametime graph
+            const float gx0 = lx, gx1 = rx, gy0 = y, gy1 = y + 58.0f * s;
+            const float g_max_ms = snap.p99_gpu_ms > 24.0 ? 50.0f : (snap.p99_gpu_ms > 12.0 ? 25.0f : 16.7f);
+            gc.Rect(gx0, gy0, gx1, gy1, Rgba(16, 24, 34, 238));
+            auto draw_ref = [&](float ms_val, const char* lbl, u32 col) {
+                if (ms_val > g_max_ms + 0.1f) return;
+                const float ry = gy1 - (gy1 - gy0) * (ms_val / g_max_ms);
+                gc.Rect(gx0, ry, gx1, ry + std::max(1.0f, 0.75f * s), col);
+                text(lbl, gx1 - TextWidth(lbl, f_sm * 0.85f) - 3.0f * s, ry - 7.0f * s, f_sm * 0.85f, col);
+            };
+            draw_ref(4.17f, "4.2", Rgba(52, 92, 76, 150));
+            draw_ref(8.33f, "8.3", Rgba(58, 108, 86, 180));
+            draw_ref(16.67f, "16.7", Rgba(148, 118, 48, 200));
+            if (g_max_ms > 34.0f) draw_ref(33.33f, "33.3", Rgba(150, 56, 56, 200));
+            const float gw = gx1 - gx0;
+            const float gh = gy1 - gy0;
+            const u32 gn = snap.graph_count;
+            const float bar_w = gw / static_cast<float>(runtime::gpu_profiler::kGraphFrames);
+            for (u32 i = 0; i < gn; ++i) {
+                const auto& b = snap.graph[i];
+                const float bx0 = gx0 + (runtime::gpu_profiler::kGraphFrames - gn + i) * bar_w;
+                const float bx1 = bx0 + std::max(1.0f, bar_w - 0.35f);
+                float cur = gy1;
+                auto stack = [&](float ms_seg, u32 col) {
+                    if (ms_seg <= 0.005f || cur <= gy0) return;
+                    const float h = (ms_seg / g_max_ms) * gh;
+                    const float next = std::max(gy0, cur - h);
+                    gc.Rect(bx0, next, bx1, cur, col);
+                    cur = next;
+                };
+                stack(b.geom_ms, Rgba(74, 150, 240, 220));
+                stack(b.light_fx_ms, Rgba(240, 178, 48, 225));
+                stack(b.post_up_ms, Rgba(192, 98, 238, 225));
+                stack(b.copy_sync_ms, Rgba(225, 76, 86, 215));
+            }
+            y = gy1 + 3.0f * s;
+
+            // Legend
+            float leg_x = lx;
+            auto legend_item = [&](const char* name, u32 col) {
+                gc.Rect(leg_x, y + 1.5f * s, leg_x + 7.0f * s, y + 7.5f * s, col);
+                leg_x += 9.5f * s;
+                leg_x = text(name, leg_x, y, f_sm * 0.90f, col_dim) + 10.0f * s;
+            };
+            legend_item("GEOM+SHDW", col_geom);
+            legend_item("LIGHT+HALF", col_lfx);
+            legend_item("POST+UP+UI", col_post);
+            legend_item("COPY+SYNC", col_sync);
+            if (snap.timestamps_overflow) {
+                write_r("TS POOL CAP!", rx, y, f_sm * 0.90f, col_warn);
+            }
+            y += 13.5f * s;
+
+            if (tab == 0) {
+                // ---------------- TAB 0: OVERVIEW ----------------
+                const float col_bar_x0 = lx + 148.0f * s;
+                const float col_bar_w = 248.0f * s;
+                const float col_avg_r = rx - 118.0f * s;
+                const float col_max_r = rx - 50.0f * s;
+                const float col_pct_r = rx;
+                const float row_h = 12.6f * s;
+                const double base_ms = std::max(0.1, snap.avg_gpu_ms);
+
+                gc.Rect(lx, y + 1.0f * s, rx, y + 2.0f * s, Rgba(42, 68, 86, 215));
+                y += 4.5f * s;
+                text("GPU STAGES (PER-PASS VK TIMESTAMPS)", lx, y, f_sec, col_sec);
+                write_r("AVG MS", col_avg_r, y, f_sm, col_dim);
+                write_r("PEAK", col_max_r, y, f_sm, col_dim);
+                write_r("SHARE", col_pct_r, y, f_sm, col_dim);
+                y += 12.5f * s;
+
+                auto draw_stage_row = [&](const char* name, double avg_v, double peak_v, u32 bar_col, bool main_row) {
+                    if (y + row_h > py1 - 4.0f * s) return;
+                    text(name, lx + (main_row ? 0.0f : 6.0f * s), y, f_row, main_row ? col_white : col_dim);
+                    const float by0 = y + 1.5f * s, by1 = y + 8.0f * s;
+                    gc.Rect(col_bar_x0, by0, col_bar_x0 + col_bar_w, by1, Rgba(22, 32, 46, 220));
+                    const float frac = static_cast<float>(std::clamp(avg_v / base_ms, 0.0, 1.0));
+                    if (frac > 0.002f) {
+                        gc.Rect(col_bar_x0, by0, col_bar_x0 + col_bar_w * frac, by1, bar_col);
+                    }
+                    const float wfrac = static_cast<float>(std::clamp(peak_v / base_ms, 0.0, 1.0));
+                    if (wfrac > 0.01f) {
+                        const float wx = col_bar_x0 + col_bar_w * wfrac;
+                        gc.Rect(wx - 1.0f, by0 - 1.0f, wx + 1.0f, by1 + 1.0f, Rgba(255, 255, 255, 185));
+                    }
+                    char t_avg[24], t_max[24], t_pct[24];
+                    std::snprintf(t_avg, sizeof(t_avg), "%5.2f", avg_v);
+                    std::snprintf(t_max, sizeof(t_max), "%5.1f", peak_v);
+                    const double pct = 100.0 * avg_v / base_ms;
+                    std::snprintf(t_pct, sizeof(t_pct), "%4.0f%%", std::min(pct, 999.0));
+                    write_r(t_avg, col_avg_r, y, f_row, main_row ? col_white : (avg_v > 4.0 ? col_warn : col_white));
+                    write_r(t_max, col_max_r, y, f_row, peak_v > 12.0 ? col_bad : (peak_v > 6.0 ? col_warn : col_dim));
+                    write_r(t_pct, col_pct_r, y, f_row, main_row ? col_sec : bar_col);
+                    y += row_h;
+                };
+
+                draw_stage_row("GPU TOTAL", snap.avg_gpu_ms, snap.max_gpu_ms, col_sec, true);
+                const u32 cat_cols[runtime::gpu_profiler::kCatCount] = {
+                    col_shdw, Rgba(110, 152, 224), col_geom, col_lfx, Rgba(86, 206, 240), Rgba(245, 160, 72),
+                    col_post, Rgba(184, 152, 232), col_up, Rgba(118, 214, 172), Rgba(242, 134, 92), col_sync,
+                };
+                for (int c = 0; c < runtime::gpu_profiler::kCatCount; ++c) {
+                    draw_stage_row(runtime::gpu_profiler::kCategoryNames[c], snap.cat_avg_ms[c], snap.cat_worst_ms[c], cat_cols[c], false);
+                }
+
+                // Top 5 Hottest Passes preview
+                y += 3.0f * s;
+                gc.Rect(lx, y + 1.0f * s, rx, y + 2.0f * s, Rgba(42, 68, 86, 215));
+                y += 4.5f * s;
+                text("TOP 5 GPU PASSES (ALT+F6 FOR FULL LIST)", lx, y, f_sec, col_sec);
+                write_r("DRW", rx - 180.0f * s, y, f_sm, col_dim);
+                write_r("OVD", rx - 126.0f * s, y, f_sm, col_dim);
+                write_r("AVG MS", rx - 56.0f * s, y, f_sm, col_dim);
+                write_r("SHARE", rx, y, f_sm, col_dim);
+                y += 12.5f * s;
+
+                const u32 show_p = std::min<u32>(snap.top_pass_count, 5u);
+                for (u32 i = 0; i < show_p && y + 12.0f * s <= py1 - 62.0f * s; ++i) {
+                    const auto& pa = snap.top_passes[i];
+                    char desc[96], c_drw[16], c_ovd[16], c_ms[16], c_pct[16];
+                    if (pa.width && pa.height) {
+                        std::snprintf(desc, sizeof(desc), "%u. %-4s %ux%u %s %u%s", i + 1,
+                                      runtime::gpu_profiler::kCategoryShort[pa.category], pa.width, pa.height,
+                                      runtime::gpu_profiler::ShortFormatName(pa.vk_format), pa.color_count,
+                                      pa.has_depth ? "+D" : "");
+                    } else {
+                        std::snprintf(desc, sizeof(desc), "%u. %-4s (COPY/SYNC)", i + 1,
+                                      runtime::gpu_profiler::kCategoryShort[pa.category]);
+                    }
+                    std::snprintf(c_drw, sizeof(c_drw), "%.0f", pa.avg_draws);
+                    if (pa.has_pstats && pa.avg_overdraw > 0.01) {
+                        std::snprintf(c_ovd, sizeof(c_ovd), "%.1fX", pa.avg_overdraw);
+                    } else {
+                        std::snprintf(c_ovd, sizeof(c_ovd), "-");
+                    }
+                    std::snprintf(c_ms, sizeof(c_ms), "%5.2f", pa.avg_ms);
+                    std::snprintf(c_pct, sizeof(c_pct), "%4.0f%%", std::min(pa.share_pct, 999.0));
+                    text(desc, lx, y, f_sm, i == 0 ? col_white : col_dim);
+                    write_r(c_drw, rx - 180.0f * s, y, f_sm, col_dim);
+                    write_r(c_ovd, rx - 126.0f * s, y, f_sm, pa.avg_overdraw >= 4.0 ? col_warn : col_dim);
+                    write_r(c_ms, rx - 56.0f * s, y, f_sm, pa.avg_ms >= 2.5 ? col_warn : col_white);
+                    write_r(c_pct, rx, y, f_sm, cat_cols[pa.category]);
+                    y += 12.2f * s;
+                }
+                if (show_p == 0) {
+                    text("COLLECTING PASS TIMESTAMPS...", lx, y, f_sm, col_dim);
+                    y += 12.2f * s;
+                }
+
+                // Hardware Pipeline Statistics + Vulkan Overhead + HW Footer
+                y += 3.0f * s;
+                gc.Rect(lx, y + 1.0f * s, rx, y + 2.0f * s, Rgba(42, 68, 86, 215));
+                y += 4.5f * s;
+                if (snap.has_pstats) {
+                    std::snprintf(buf, sizeof(buf), "HW STATS: PRIM %.2fM  VS %.2fM  CULL %.0f%%  FS %.1fM (3D %.1fX, %.1fGP/S)",
+                                  snap.avg_ia_primitives / 1e6, snap.avg_vs_invocations / 1e6, snap.avg_clip_cull_pct,
+                                  snap.avg_fs_invocations / 1e6, snap.avg_scene_overdraw, snap.est_gpix_per_sec);
+                    text(buf, lx, y, f_sm, snap.avg_scene_overdraw >= 3.5 ? col_warn : col_white);
+                } else {
+                    std::snprintf(buf, sizeof(buf), "WORKLOAD: DRAWS %.0f  TRIS %.2fM  PAIRS %.0f  (HW PSTATS UNAVAIL)",
+                                  snap.avg_draws, snap.avg_triangles / 1e6, snap.avg_unique_pairs);
+                    text(buf, lx, y, f_sm, col_white);
+                }
+                y += 12.2f * s;
+
+                const double ds_tot = snap.avg_ds_allocs + snap.avg_ds_hits;
+                const double ds_pct = ds_tot > 0.5 ? (100.0 * snap.avg_ds_hits / ds_tot) : 0.0;
+                std::snprintf(buf, sizeof(buf), "PASS:%.0f  BAR:%.0f(ALL:%.0f)  FB-CPY:%.1f(%.1fMB)  DS-HIT:%.0f%%  BIND:%.0f",
+                              snap.avg_passes, snap.avg_barriers, snap.avg_barriers_all_cmd, snap.avg_feedback_copies,
+                              snap.avg_feedback_mb, ds_pct, snap.avg_pipeline_binds);
+                text(buf, lx, y, f_sm, snap.avg_barriers_all_cmd >= 120.0 ? col_warn : col_dim);
+                y += 12.2f * s;
+
+                if (s_gpu_has_vram) {
+                    std::snprintf(buf, sizeof(buf), "VRAM:%llu/%lluMB  RT:%u  UPLD:%.1fMB  RING:%.1fMB  RES:%uX%u->%uX%u",
+                                  static_cast<unsigned long long>(s_gpu_vram_used >> 20),
+                                  static_cast<unsigned long long>(s_gpu_vram_budget >> 20), snap.active_targets,
+                                  snap.avg_upload_mb, snap.avg_ring_mb, snap.render_w, snap.render_h, snap.swap_w, snap.swap_h);
+                } else {
+                    std::snprintf(buf, sizeof(buf), "RT:%u  UPLD:%.1fMB  RING:%.1fMB  RES:%uX%u->%uX%u",
+                                  snap.active_targets, snap.avg_upload_mb, snap.avg_ring_mb,
+                                  snap.render_w, snap.render_h, snap.swap_w, snap.swap_h);
+                }
+                text(buf, lx, y, f_sm, col_dim);
+                y += 12.2f * s;
+
+                const char* const ups_names[] = {"NONE", "FSR1", "FSR2", "FSR3", "FSR4", "XESS", "DLSS"};
+                const char* const aa_names[] = {"OFF", "TAA", "FSR3AA", "FSR4AA", "XESSAA", "SPATIAL", "DLAA"};
+                if (!hw.gpu_name.empty()) {
+                    std::snprintf(buf, sizeof(buf), "HW:%d%% %dMHZ %d^C %.0fW  UPS:%s  AA:%s  HDR:%s  UISEP:%s",
+                                  hw.gpu_load, hw.gpu_clock, hw.gpu_temp, hw.gpu_power,
+                                  ups_names[std::min<u32>(snap.upscaler, 6)], aa_names[std::min<u32>(snap.aa_mode, 6)],
+                                  snap.hdr_active ? "ON" : "OFF", snap.ui_sep_active ? "ON" : "OFF");
+                } else {
+                    std::snprintf(buf, sizeof(buf), "UPS:%s  AA:%s  HDR:%s  UISEP:%s  >8MS:%llu  >16MS:%llu",
+                                  ups_names[std::min<u32>(snap.upscaler, 6)], aa_names[std::min<u32>(snap.aa_mode, 6)],
+                                  snap.hdr_active ? "ON" : "OFF", snap.ui_sep_active ? "ON" : "OFF",
+                                  static_cast<unsigned long long>(snap.frames_over_8),
+                                  static_cast<unsigned long long>(snap.frames_over_16));
+                }
+                text(buf, lx, y, f_sm, col_dim);
+            } else if (tab == 1) {
+                // ---------------- TAB 1: TOP PASSES ----------------
+                gc.Rect(lx, y + 1.0f * s, rx, y + 2.0f * s, Rgba(42, 68, 86, 215));
+                y += 4.5f * s;
+                text("TOP SLOWEST GPU PASSES (60F AVG)", lx, y, f_sec, col_sec);
+                write_r("DRW", rx - 246.0f * s, y, f_sm, col_dim);
+                write_r("BAR", rx - 204.0f * s, y, f_sm, col_dim);
+                write_r("OVD", rx - 154.0f * s, y, f_sm, col_dim);
+                write_r("AVG", rx - 102.0f * s, y, f_sm, col_dim);
+                write_r("WRS", rx - 48.0f * s, y, f_sm, col_dim);
+                write_r("%", rx, y, f_sm, col_dim);
+                y += 13.0f * s;
+
+                const float row_h = 13.8f * s;
+                for (u32 i = 0; i < snap.top_pass_count && y + row_h <= py1 - 32.0f * s; ++i) {
+                    const auto& pa = snap.top_passes[i];
+                    char desc[96], c_drw[16], c_bar[16], c_ovd[16], c_avg[16], c_wrs[16], c_pct[16];
+                    if (pa.width && pa.height) {
+                        std::snprintf(desc, sizeof(desc), "%2u %-4s %ux%u %s %u%s", i + 1,
+                                      runtime::gpu_profiler::kCategoryShort[pa.category], pa.width, pa.height,
+                                      runtime::gpu_profiler::ShortFormatName(pa.vk_format), pa.color_count,
+                                      pa.has_depth ? "+D" : "");
+                    } else {
+                        std::snprintf(desc, sizeof(desc), "%2u %-4s COPY/UPLOAD", i + 1,
+                                      runtime::gpu_profiler::kCategoryShort[pa.category]);
+                    }
+                    std::snprintf(c_drw, sizeof(c_drw), "%.0f", pa.avg_draws);
+                    std::snprintf(c_bar, sizeof(c_bar), "%.0f", pa.avg_barriers);
+                    if (pa.has_pstats && pa.avg_overdraw > 0.01) {
+                        std::snprintf(c_ovd, sizeof(c_ovd), "%.1fX", pa.avg_overdraw);
+                    } else {
+                        std::snprintf(c_ovd, sizeof(c_ovd), "-");
+                    }
+                    std::snprintf(c_avg, sizeof(c_avg), "%5.2f", pa.avg_ms);
+                    std::snprintf(c_wrs, sizeof(c_wrs), "%5.1f", pa.worst_ms);
+                    std::snprintf(c_pct, sizeof(c_pct), "%3.0f%%", std::min(pa.share_pct, 999.0));
+                    text(desc, lx, y, f_sm, i < 3 ? col_white : col_dim);
+                    write_r(c_drw, rx - 246.0f * s, y, f_sm, col_dim);
+                    write_r(c_bar, rx - 204.0f * s, y, f_sm, pa.avg_barriers >= 4.0 ? col_warn : col_dim);
+                    write_r(c_ovd, rx - 154.0f * s, y, f_sm, pa.avg_overdraw >= 4.0 ? col_warn : col_dim);
+                    write_r(c_avg, rx - 102.0f * s, y, f_sm, pa.avg_ms >= 2.5 ? col_warn : col_white);
+                    write_r(c_wrs, rx - 48.0f * s, y, f_sm, pa.worst_ms >= 6.0 ? col_bad : col_dim);
+                    write_r(c_pct, rx, y, f_sm, col_sec);
+                    y += row_h;
+                }
+                if (snap.top_pass_count > 0) {
+                    const auto& p0 = snap.top_passes[0];
+                    y = std::min(y + 4.0f * s, py1 - 26.0f * s);
+                    gc.Rect(lx, y, rx, y + 1.0f * s, Rgba(42, 68, 86, 215));
+                    y += 5.0f * s;
+                    std::snprintf(buf, sizeof(buf), "#1 PASS: PAIR %016llX  RT %010llX  TRIS %.0fK  FS %.2fM",
+                                  static_cast<unsigned long long>(p0.dominant_pair),
+                                  static_cast<unsigned long long>(p0.sample_rt_address), p0.avg_triangles / 1e3,
+                                  p0.avg_fs_invocations / 1e6);
+                    text(buf, lx, y, f_sm, col_white);
+                }
+            } else {
+                // ---------------- TAB 2: HOTTEST SHADER PAIRS ----------------
+                gc.Rect(lx, y + 1.0f * s, rx, y + 2.0f * s, Rgba(42, 68, 86, 215));
+                y += 4.5f * s;
+                text("TOP HOTTEST SHADER PAIRS (60F AVG)", lx, y, f_sec, col_sec);
+                write_r("CAT", rx - 308.0f * s, y, f_sm, col_dim);
+                write_r("RES", rx - 228.0f * s, y, f_sm, col_dim);
+                write_r("DRW", rx - 178.0f * s, y, f_sm, col_dim);
+                write_r("AVG", rx - 124.0f * s, y, f_sm, col_dim);
+                write_r("WRS", rx - 72.0f * s, y, f_sm, col_dim);
+                write_r("%", rx - 34.0f * s, y, f_sm, col_dim);
+                write_r("SRC", rx, y, f_sm, col_dim);
+                y += 13.0f * s;
+
+                const float row_h = 14.2f * s;
+                for (u32 i = 0; i < snap.top_shader_count && y + row_h <= py1 - 32.0f * s; ++i) {
+                    const auto& sh = snap.top_shaders[i];
+                    char hash_s[32], res_s[24], c_drw[16], c_avg[16], c_wrs[16], c_pct[16];
+                    std::snprintf(hash_s, sizeof(hash_s), "%2u %016llX", i + 1, static_cast<unsigned long long>(sh.pair_key));
+                    if (sh.width && sh.height) std::snprintf(res_s, sizeof(res_s), "%ux%u", sh.width, sh.height);
+                    else std::snprintf(res_s, sizeof(res_s), "-");
+                    std::snprintf(c_drw, sizeof(c_drw), "%.0f", sh.avg_draws);
+                    std::snprintf(c_avg, sizeof(c_avg), "%5.2f", sh.avg_ms);
+                    std::snprintf(c_wrs, sizeof(c_wrs), "%5.1f", sh.worst_ms);
+                    std::snprintf(c_pct, sizeof(c_pct), "%3.0f%%", std::min(sh.share_pct, 999.0));
+                    text(hash_s, lx, y, f_sm, i < 3 ? col_white : col_dim);
+                    write_r(runtime::gpu_profiler::kCategoryShort[sh.primary_category], rx - 308.0f * s, y, f_sm, col_sec);
+                    write_r(res_s, rx - 228.0f * s, y, f_sm, col_dim);
+                    write_r(c_drw, rx - 178.0f * s, y, f_sm, col_dim);
+                    write_r(c_avg, rx - 124.0f * s, y, f_sm, sh.avg_ms >= 2.0 ? col_warn : col_white);
+                    write_r(c_wrs, rx - 72.0f * s, y, f_sm, sh.worst_ms >= 5.0 ? col_bad : col_dim);
+                    write_r(c_pct, rx - 34.0f * s, y, f_sm, col_sec);
+                    write_r(sh.mostly_exact ? "EXA" : "EST", rx, y, f_sm, sh.mostly_exact ? col_ok : col_dim);
+                    y += row_h;
+                }
+                y = std::min(y + 4.0f * s, py1 - 26.0f * s);
+                gc.Rect(lx, y, rx, y + 1.0f * s, Rgba(42, 68, 86, 215));
+                y += 5.0f * s;
+                const double ds_tot = snap.avg_ds_allocs + snap.avg_ds_hits;
+                const double ds_pct = ds_tot > 0.5 ? (100.0 * snap.avg_ds_hits / ds_tot) : 0.0;
+                std::snprintf(buf, sizeof(buf), "EXA=SINGLE-PAIR PASS  EST=SHARED PASS | PAIRS:%.0f  BINDS:%.0f  DS-HIT:%.0f%%",
+                              snap.avg_unique_pairs, snap.avg_pipeline_binds, ds_pct);
+                text(buf, lx, y, f_sm, col_dim);
+            }
+        } // if (need_rebuild)
+        vertices.insert(vertices.end(), s_gpu_verts.begin(), s_gpu_verts.end());
     }
     auto draw_tabs = [&](float bx0, float by0, float bw, float s, bool image_active) {
         const float ty0 = by0 + 10.0f * s;

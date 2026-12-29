@@ -88,6 +88,7 @@ add_executable(lego_dimensions
     src/runtime/mp_net.cpp
     src/runtime/hwmon.cpp
     src/runtime/perf_profiler.cpp
+    src/runtime/gpu_profiler.cpp
     src/hle/hle_log.cpp
     src/hle/hle_perf.cpp
     src/hle/overrides/hle_override.cpp
@@ -270,4 +271,8 @@ if(BUILD_TESTING)
         target_compile_definitions(pkg_io_test PRIVATE _CRT_SECURE_NO_WARNINGS NOMINMAX WIN32_LEAN_AND_MEAN)
     endif()
     add_test(NAME pkg_io_test COMMAND pkg_io_test)
+    add_executable(gpu_profiler_test tools/gpu_profiler_test.cpp src/runtime/gpu_profiler.cpp src/runtime/hwmon.cpp)
+    target_compile_definitions(gpu_profiler_test PRIVATE _CRT_SECURE_NO_WARNINGS NOMINMAX WIN32_LEAN_AND_MEAN)
+    target_include_directories(gpu_profiler_test PRIVATE src)
+    add_test(NAME gpu_profiler_test COMMAND gpu_profiler_test)
 endif()

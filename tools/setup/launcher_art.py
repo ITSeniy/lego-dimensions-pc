@@ -25,6 +25,7 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('--app0', required=True)
     parser.add_argument('--patch', default='')
+    parser.add_argument('--out', default=OUT)
     args = parser.parse_args()
     found = None
     errors = collections.Counter()
@@ -36,8 +37,9 @@ def main():
     if found is None:
         print('ERRO font %s not found in the .DAT archives' % FONT, flush=True)
         return 1
-    os.makedirs(OUT, exist_ok=True)
-    target = os.path.join(OUT, 'font.ft2')
+    out_dir = args.out or OUT
+    os.makedirs(out_dir, exist_ok=True)
+    target = os.path.join(out_dir, 'font.ft2')
     with open(target + '.novo', 'wb') as f:
         f.write(found[1])
     os.replace(target + '.novo', target)

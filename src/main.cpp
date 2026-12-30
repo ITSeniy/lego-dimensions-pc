@@ -1919,15 +1919,15 @@ int main(int argc, char** argv) {
         _exit(rc);
 #endif
     }
-    hle::SetVirtualToypadConnected(toypad);
+    hle::SetVirtualToypadConnected(toypad && !prewarm_only);
     // Carrega o catalogo em paralelo com os shaders, mesmo quando o jogo abre sem o launcher.
-    if (toypad && !selftest && real_toypad && hle::UseRealToypad()) {
+    if (toypad && !selftest && !prewarm_only && real_toypad && hle::UseRealToypad()) {
         std::printf("portal     : Physical Toy Pad (USB); --no-real-toypad uses virtual portal\n");
-    } else if (toypad && !selftest) {
+    } else if (toypad && !selftest && !prewarm_only) {
         hle::StartPortalWatcher(portal_file);
         std::printf("portal     : %s  (reread every 500 ms)\n", hle::fs::PathText(portal_file).c_str());
         hle::StartToypadListener(toypad_port);
-        if (window && !prewarm_only) hle::videoout::ConfigureToypadCatalog(root, toypad_port);
+        if (window) hle::videoout::ConfigureToypadCatalog(root, toypad_port);
     }
     if (!selftest) {
         hle::gnm::SetFrameDumpDirectory(frame_dump_dir);
@@ -1986,7 +1986,12 @@ int main(int argc, char** argv) {
     loader::ElfPieLoader elf;
     if (!elf.Load(elf_path)) {
         std::printf("ERROR loading %s: %s\n", hle::fs::PathText(elf_path).c_str(), elf.error().c_str());
+        std::fflush(stdout);
+#ifdef _WIN32
         return 1;
+#else
+        _exit(1);
+#endif
     }
     runtime::SetGuestImage(elf.base_address(), elf.image_size(), loader::ElfPieLoader::kReserveSize);
     std::printf("ELF        : %s\n", hle::fs::PathText(elf_path).c_str());
@@ -2044,7 +2049,12 @@ int main(int argc, char** argv) {
     }
     if (!elf.Protect()) {
         std::printf("ERROR: %s\n", elf.error().c_str());
+        std::fflush(stdout);
+#ifdef _WIN32
         return 1;
+#else
+        _exit(1);
+#endif
     }
     if (selftest) {
         // Depois da carga: os testes de thread precisam do TLS do eboot ja montado.
@@ -2070,7 +2080,12 @@ int main(int argc, char** argv) {
         auto& renderer = render::VulkanRenderer::Instance();
         if (!hle::videoout::OpenWindowEarly(15000)) {
             std::printf("[PREWARM] ERROR: no Vulkan window (%s)\n", renderer.LastError().c_str());
+            std::fflush(stdout);
+#ifdef _WIN32
             return 2;
+#else
+            _exit(2);
+#endif
         }
         const auto start = std::chrono::steady_clock::now();
         const bool finished = hle::videoout::RunLoadingScreen(3600, true);

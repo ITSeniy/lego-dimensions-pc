@@ -245,7 +245,8 @@ else()
 
         add_executable(LegoDimensionsLauncher tools/launcher_linux/main.cpp)
         set_target_properties(LegoDimensionsLauncher PROPERTIES AUTOMOC ON)
-        target_link_libraries(LegoDimensionsLauncher PRIVATE Qt6::Widgets)
+        target_include_directories(LegoDimensionsLauncher PRIVATE src)
+        target_link_libraries(LegoDimensionsLauncher PRIVATE Qt6::Widgets Qt6::Network PkgConfig::SDL3)
     endif()
 endif()
 

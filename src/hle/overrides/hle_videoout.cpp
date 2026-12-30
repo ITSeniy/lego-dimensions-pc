@@ -4529,14 +4529,32 @@ void WindowThread() {
     }
 
     u64 last_title_ms = platform::TickMs();
+    u64 last_mouse_move_ms = 0;
     bool chat_text_active = false;
+    bool cursor_visible = true;
+    auto sync_cursor = [&](bool force) {
+        const bool focused = g_window_focused.load(std::memory_order_relaxed);
+        const bool modal_open = g_save_modal_open.load(std::memory_order_acquire) ||
+                                g_mp_modal_open.load(std::memory_order_acquire);
+        const bool recent_mouse = !g_fullscreen && last_mouse_move_ms != 0 &&
+                                  (platform::TickMs() - last_mouse_move_ms) < 2500;
+        const bool want_visible = !focused || modal_open || recent_mouse;
+        if (force || want_visible != cursor_visible) {
+            cursor_visible = want_visible;
+            if (cursor_visible) SDL_ShowCursor();
+            else SDL_HideCursor();
+        }
+    };
+    sync_cursor(true);
     for (;;) {
         const int req_fs = g_req_fullscreen.exchange(-1, std::memory_order_acq_rel);
         if (req_fs >= 0) {
             SDL_SetWindowFullscreen(win, req_fs != 0);
-            if (req_fs != 0) SDL_HideCursor(); else SDL_ShowCursor();
+            g_fullscreen = (req_fs != 0);
+            sync_cursor(true);
             renderer.RequestSwapchainRebuild();
         }
+        sync_cursor(false);
         const u64 req_sz = g_req_resize.exchange(0, std::memory_order_acq_rel);
         if (req_sz) {
             SDL_SetWindowSize(win, static_cast<int>(req_sz >> 32), static_cast<int>(req_sz & 0xFFFFFFFFu));
@@ -4567,10 +4585,21 @@ void WindowThread() {
                 break;
             case SDL_EVENT_WINDOW_FOCUS_GAINED:
                 g_window_focused.store(true, std::memory_order_relaxed);
+                sync_cursor(true);
                 break;
             case SDL_EVENT_WINDOW_FOCUS_LOST:
                 g_window_focused.store(false, std::memory_order_relaxed);
                 padsdl::ClearKeys();
+                sync_cursor(true);
+                break;
+            case SDL_EVENT_WINDOW_MOUSE_ENTER:
+                sync_cursor(true);
+                break;
+            case SDL_EVENT_MOUSE_MOTION:
+                if (!g_fullscreen) {
+                    last_mouse_move_ms = platform::TickMs();
+                    sync_cursor(false);
+                }
                 break;
             case SDL_EVENT_KEY_DOWN:
                 padsdl::SetKeyDown(ev.key.scancode, true);
@@ -8377,8 +8406,11 @@ void ConfigureToypadCatalog(const std::filesystem::path& root, int port) {
     if (const ssize_t n = ::readlink("/proc/self/exe", self_buf, sizeof(self_buf) - 1); n > 0) {
         exe_dir = std::filesystem::path(std::string(self_buf, static_cast<size_t>(n))).parent_path();
     }
+    const std::filesystem::path repo_dir = exe_dir.parent_path();
     const std::filesystem::path candidates[] = {
         root / "tools" / "LegoToypad",
+        repo_dir / "tools" / "LegoToypad",
+        repo_dir.parent_path() / "LegoToypad" / "build" / "LegoToypad",
         exe_dir / "LegoToypad",
         root / "build-linux" / "LegoToypad",
         root / "LegoToypad",

@@ -40,6 +40,7 @@ import gcn  # noqa: E402
 import pssl_reflect  # noqa: E402
 import nu2dat  # noqa: E402
 
+REPO_ROOT = nu2dat.REPO_ROOT
 ROOT = nu2dat.ROOT
 AOT = os.path.join(ROOT, 'assets', 'shaders_aot')
 BIN = os.path.join(AOT, 'bin')
@@ -53,12 +54,17 @@ def _find_compiler_tool():
         candidates = [
             os.path.join(ROOT, 'tools', 'shader_compiler_tool', 'build', 'shader_compiler_tool.exe'),
             os.path.join(ROOT, 'tools', 'shader_compiler_tool', 'prebuilt', 'shader_compiler_tool.exe'),
+            os.path.join(REPO_ROOT, 'tools', 'shader_compiler_tool', 'build', 'shader_compiler_tool.exe'),
+            os.path.join(REPO_ROOT, 'tools', 'shader_compiler_tool', 'prebuilt', 'shader_compiler_tool.exe'),
         ]
     else:
         candidates = [
             os.path.join(ROOT, 'tools', 'shader_compiler_tool', 'build-linux', 'shader_compiler_tool'),
             os.path.join(ROOT, 'tools', 'shader_compiler_tool', 'build', 'shader_compiler_tool'),
             os.path.join(ROOT, 'tools', 'shader_compiler_tool', 'prebuilt', 'shader_compiler_tool'),
+            os.path.join(REPO_ROOT, 'tools', 'shader_compiler_tool', 'build-linux', 'shader_compiler_tool'),
+            os.path.join(REPO_ROOT, 'tools', 'shader_compiler_tool', 'build', 'shader_compiler_tool'),
+            os.path.join(REPO_ROOT, 'tools', 'shader_compiler_tool', 'prebuilt', 'shader_compiler_tool'),
         ]
     for path in candidates:
         if os.path.isfile(path):
@@ -95,7 +101,7 @@ FAKE_POINTER = (0xB0000000, 0x10)  # so precisa ser nao nulo: a ferramenta troca
 nu2dat_errors = collections.Counter()
 
 
-EBOOT_PAIRS = os.path.join(ROOT, 'tools', 'data', 'pares_eboot.txt')
+EBOOT_PAIRS = os.path.join(REPO_ROOT, 'tools', 'data', 'pares_eboot.txt')
 
 
 def known_eboot_pairs():
@@ -497,7 +503,7 @@ def variants_for_pair(dictionary, shaders, vs, ps, k):
     return out, source
 
 
-DICTIONARY_JSON = os.path.join(ROOT, 'tools', 'data', 'layout_dictionary.json')
+DICTIONARY_JSON = os.path.join(REPO_ROOT, 'tools', 'data', 'layout_dictionary.json')
 
 
 def learn_from_snapshots(shaders):
@@ -593,7 +599,7 @@ def cmd_export_dictionary(args):
                                                                 DICTIONARY_JSON))
 
 
-REAIS_TXT = os.path.join(ROOT, 'tools', 'data', 'vs_reais.txt')
+REAIS_TXT = os.path.join(REPO_ROOT, 'tools', 'data', 'vs_reais.txt')
 
 
 def _vs_real_layouts(path):

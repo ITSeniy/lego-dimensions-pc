@@ -15,11 +15,12 @@ import sys
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import game_regions
 
-ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), '..', '..'))
+REPO_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), '..', '..'))
+ROOT = os.path.abspath(os.environ.get('LD_DATA_ROOT') or REPO_ROOT)
 DEFAULT_APP0 = r'C:\Jogos\CUSA01176'
 # Fase 47: DLCs (uma pasta por DLC com DLCnn.DAT2 + DLCnn.HDR2), a mesma pasta de addcont do shadPS4
 DEFAULT_ADDCONT = None
-INDEX_DIR = os.path.join(ROOT, 'tools', 'data', 'dat_index')
+INDEX_DIR = os.path.join(REPO_ROOT, 'tools', 'data', 'dat_index')
 
 
 def find_patch(app0):

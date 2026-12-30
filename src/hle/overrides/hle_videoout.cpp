@@ -4321,6 +4321,10 @@ void HandleSdlKeyDown(SDL_Window* win, const SDL_KeyboardEvent& kev) {
         g_mp_chat_typing = false;
         g_mp_chat_buf.clear();
     }
+    if (sc == SDL_SCANCODE_TAB && fresh && !ToypadOwnsInput()) {
+        if (RequestToypadCatalog((SDL_GetModState() & SDL_KMOD_SHIFT) == 0)) return;
+    }
+    if (ToypadOwnsInput()) return;
     if (sc == SDL_SCANCODE_F1 && fresh) { ToggleVideoSettingsMenu(); return; }
     if (sc == SDL_SCANCODE_F2 && fresh && !g_video_menu_open.load() && !g_image_menu_open.load()) {
         TogglePadKeyboardPlayer();
@@ -8308,7 +8312,28 @@ bool ToypadOwnsInput() {
     if (ev && WaitForSingleObject(ev, 0) == WAIT_OBJECT_0) return true;
     return false;
 #else
-    return false;
+    static std::atomic<u64> last_check_ms{0};
+    static std::atomic<bool> cached_owned{false};
+    const u64 now = platform::TickMs();
+    const u64 prev = last_check_ms.load(std::memory_order_relaxed);
+    if (now - prev < 8) {
+        return cached_owned.load(std::memory_order_relaxed);
+    }
+    last_check_ms.store(now, std::memory_order_relaxed);
+    bool owned = false;
+    std::ifstream in("/tmp/lego_toypad_input_active");
+    if (in) {
+        long pid = 0;
+        if (in >> pid && pid > 1) {
+            if (::kill(static_cast<pid_t>(pid), 0) == 0 || errno == EPERM) {
+                owned = true;
+            } else {
+                ::unlink("/tmp/lego_toypad_input_active");
+            }
+        }
+    }
+    cached_owned.store(owned, std::memory_order_relaxed);
+    return owned;
 #endif
 }
 
@@ -8353,8 +8378,8 @@ void ConfigureToypadCatalog(const std::filesystem::path& root, int port) {
         exe_dir = std::filesystem::path(std::string(self_buf, static_cast<size_t>(n))).parent_path();
     }
     const std::filesystem::path candidates[] = {
-        exe_dir / "LegoToypad",
         root / "tools" / "LegoToypad",
+        exe_dir / "LegoToypad",
         root / "build-linux" / "LegoToypad",
         root / "LegoToypad",
     };
@@ -8367,13 +8392,16 @@ void ConfigureToypadCatalog(const std::filesystem::path& root, int port) {
             const auto ini = root / "launcher.ini";
             const bool auto_start = GetPrivateProfileIntW(L"launcher", L"toypad_auto", 1, ini.wstring().c_str()) != 0;
             if (auto_start && !toypad_proc::IsRunning()) {
+                const pid_t parent_pid = ::getpid();
                 const pid_t pid = ::fork();
                 if (pid == 0) {
                     ::setsid();
                     const std::string exe_s = candidate.string();
                     const std::string port_s = std::to_string(port);
                     const std::string root_s = root.string();
-                    ::execl(exe_s.c_str(), exe_s.c_str(), "--port", port_s.c_str(), "--root", root_s.c_str(), "--hidden", nullptr);
+                    const std::string ppid_s = std::to_string(parent_pid);
+                    ::execl(exe_s.c_str(), exe_s.c_str(), "--port", port_s.c_str(), "--root", root_s.c_str(),
+                            "--parent-pid", ppid_s.c_str(), "--hidden", nullptr);
                     _exit(127);
                 }
             }
@@ -8427,12 +8455,15 @@ bool RequestToypadCatalog(bool quick_swap) {
         return true;
     }
     if (g_toypad_catalog_path.empty()) return false;
+    const pid_t parent_pid = ::getpid();
     const pid_t pid = ::fork();
     if (pid == 0) {
         ::setsid();
         const std::string exe_s = g_toypad_catalog_path.string();
         const std::string port_s = std::to_string(g_toypad_catalog_port);
-        ::execl(exe_s.c_str(), exe_s.c_str(), "--port", port_s.c_str(), nullptr);
+        const std::string ppid_s = std::to_string(parent_pid);
+        ::execl(exe_s.c_str(), exe_s.c_str(), "--port", port_s.c_str(), "--parent-pid", ppid_s.c_str(),
+                quick_swap ? "--quick" : "--show", nullptr);
         _exit(127);
     }
     return pid > 0;

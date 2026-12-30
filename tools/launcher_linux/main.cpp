@@ -758,13 +758,18 @@ private:
     }
 
     void LaunchToypad() {
-        const fs::path bin = FindBinary("LegoToypad");
+        std::error_code ec;
+        fs::path bin;
+        for (const fs::path& cand : {root_dir_ / "tools" / "LegoToypad", repo_dir_ / "tools" / "LegoToypad"}) {
+            if (fs::is_regular_file(cand, ec)) { bin = cand; break; }
+        }
+        if (bin.empty()) bin = FindBinary("LegoToypad");
         if (bin.empty()) {
             QMessageBox::warning(this, "Toy Pad", "Native Linux LegoToypad binary not found.");
             return;
         }
         QProcess::startDetached(QString::fromStdString(bin.string()),
-                                {"--root", QString::fromStdString(root_dir_.string())},
+                                {"--root", QString::fromStdString(root_dir_.string()), "--show"},
                                 QString::fromStdString(bin.parent_path().string()));
         Log("Launched Virtual Toy Pad: " + QString::fromStdString(bin.string()));
     }

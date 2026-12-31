@@ -39,8 +39,13 @@ jobs:
 
       - name: Build Port (lego_dimensions.exe)
         run: |
-          cmake -S . -B build -G Ninja -DCMAKE_C_COMPILER=clang-cl -DCMAKE_CXX_COMPILER=clang-cl -DCMAKE_BUILD_TYPE=RelWithDebInfo
+          cmake -S . -B build -G Ninja -DCMAKE_C_COMPILER=clang-cl -DCMAKE_CXX_COMPILER=clang-cl -DCMAKE_BUILD_TYPE=RelWithDebInfo -DBUILD_TESTING=ON
           cmake --build build
+
+      - name: Run Unit Tests & Python Checks
+        run: |
+          ctest --test-dir build --output-on-failure
+          python -m py_compile tools/setup/atualizar.py tools/setup/ld_transfer.py tools/setup/mods.py tools/setup/preparar.py tools/setup/toypad_catalog.py tools/dist/montar.py
 
       - name: Build Tools (Launcher, Transfer, Installer)
         run: |

@@ -1937,7 +1937,7 @@ bool LaunchLegoToypad(bool notify_if_running) {
                         ui::T(L"O executável do LegoToypad não foi encontrado em tools\\LegoToypad.exe.\n\nDeseja abrir a página do LegoToypad v1.9 para baixar?",
                               L"LegoToypad executable not found in tools\\LegoToypad.exe.\n\nDo you want to open the LegoToypad v1.9 download page?"),
                         L"LEGO Dimensions PC", MB_YESNO | MB_ICONQUESTION) == IDYES) {
-            ShellExecuteW(nullptr, L"open", L"https://github.com/harrysof/LegoToypad/releases/tag/v1.9_web_app_extended", nullptr, nullptr, SW_SHOWNORMAL);
+            ShellExecuteW(nullptr, L"open", L"https://github.com/ITSeniy/LegoToypad/releases", nullptr, nullptr, SW_SHOWNORMAL);
         }
         return false;
     }

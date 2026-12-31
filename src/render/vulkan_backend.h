@@ -279,6 +279,7 @@ public:
     u64 StaticBytes() const;
     u32 RenderTargets() const;
     bool HasRenderTarget(u64 address) const; // o jogo ja desenhou num alvo com este endereco?
+    u64 TargetGeneration() const;            // bumped whenever target_by_address gains/loses entries
     // Fase 25: leitura de volta de alvos minusculos (luminancia media da cena, 2x1). O jogo le
     // esses pixels pela CPU na memoria do alvo; como os alvos vivem so no Vulkan, o conteudo e
     // copiado para um buffer do host no fim do frame e entregue no frame seguinte.
@@ -450,6 +451,8 @@ private:
 bool IsScreenTarget(u32 width, u32 height);
 // 1.9.1: quanto multiplicar o x e o y do recorte da camera para a imagem encher uma tela que nao e 16:9 (1 = nada)
 void CameraAspectScale(float* x, float* y);
+// Current render-target scale relative to 1920x1080 (1, 1 during native boot raster).
+void TargetScale(float* x, float* y);
 // 1.9.1: TAA. A camera da cena de um desenho (matriz sem o deslocamento, alvo de profundidade), o deslocamento deste
 // quadro em NDC (0 com o TAA desligado) e o modo (0 = nenhum, 1 = TAA).
 void NoteSceneCamera(const float matrix[16], u64 depth_address);

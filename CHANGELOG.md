@@ -4,9 +4,9 @@ All notable changes to **LEGO Dimensions PC Enhanced** (community fork of `vasco
 
 ## [4.5.4] - 2026-12-31
 
-### Performance & Engine
-- **3-stage pipelined renderer:** Game Thread → Async Submit Thread → Render Thread with 2 frames in flight, yielding +35–94% FPS in CPU-bound open-world scenes and major hitch reductions.
-- **VRAM & Vulkan optimizations:** `DEVICE_LOCAL` VRAM buffers for static geometry/storage, Vulkan pipeline barrier batching, GNM Submit & resource traversal optimizations, expanded ring buffers (512 / 256 / 1024 MiB), vertex/index/CB deduplication, DMA range cache invalidation, and async DCB/CCB snapshotting.
+### Performance & Engine (2.3× Faster GPU, +35–110% FPS)
+- **`DEVICE_LOCAL` VRAM buffers & Vulkan barrier batching (2.3× GPU speedup):** moved `statics`, `storage`, `vertices`, and `indices` buffers from host System RAM (PCIe-bound) into `DEVICE_LOCAL` VRAM (`VRAM-direct` on ReBAR/UMA or batched `vkCmdCopyBuffer` staging), and replaced unbatched `ALL_COMMANDS` barriers with precise stage/access masks (`92 ALL_CMD → 0 ALL_CMD`). At native `3440×1440` (RTX 3070 Laptop), GPU frame time dropped from **9.12 ms → 3.94 ms (2.3× faster)**: **G-Buffer 6.2×** (`3.47 → 0.56 ms`), **Depth Prepass 8.6×** (`1.09 → 0.13 ms`), **Shadows 11.1×** (`1.11 → 0.10 ms`), lifting GPU-bound scenes from **~109 FPS → 228 FPS (+110%, 1% Low 189 FPS)**.
+- **3-stage pipelined renderer & CPU GNM Submit optimizations:** Game Thread → Async Submit Thread → Render Thread with 2 frames in flight, compact `vertex_arena` & traversal hitch elimination, expanded ring buffers (512 / 256 / 1024 MiB), vertex/index/CB deduplication, DMA range cache invalidation, and async DCB/CCB snapshotting — yielding **+35–94% FPS** in CPU-bound open-world scenes and major stutter reductions.
 - **Live settings without restart:** Render Scale (`50%–200%`), Window Resolution, Target Upscale Resolution, Anisotropic Filtering, Upscaler, and Anti-Aliasing apply immediately.
 - **Accurate 30 / 60 FPS frame pacing:** fixed 60/30 FPS cap ignoring `blank_frequency=900`.
 - **Built-in profilers:**

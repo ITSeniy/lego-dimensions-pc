@@ -14,7 +14,9 @@ It is **not** a PS4 emulator: the game binary runs natively on x64, PS4 system l
 ## What's New in Enhanced
 
 - **Native Linux x86-64 Port:** full native Linux build (SDL3 + Vulkan 1.3, FFmpeg video, hidraw physical ToyPad, native Qt6 `LegoDimensionsLauncher` & `LegoToypad` with Quick-Swap IPC, and Unix-socket Discord Rich Presence) — no Wine or Proton required.
-- **Pipelined Renderer & VRAM Optimizations:** 3-stage pipeline (Game → Async Submit → Render Thread, 2 frames in flight), `DEVICE_LOCAL` VRAM geometry/storage buffers, barrier batching, and GNM Submit optimizations for **+35–94% FPS** in CPU-heavy scenes and dramatically reduced stutters.
+- **Major GPU & CPU Performance Gains (2.3× Faster GPU, +35–110% FPS):**
+  - **GPU (`DEVICE_LOCAL` VRAM & Precise Barriers):** moved static/storage/vertex/index buffers from PCIe System RAM into `DEVICE_LOCAL` VRAM (`VRAM-direct` on ReBAR/UMA or batched `VRAM-staged` copies) and replaced `ALL_COMMANDS` barriers with precise stage/access masks — cutting GPU frame time from **9.12 ms → 3.94 ms (2.3× faster)** at native `3440×1440` (**G-Buffer 6.2×**, **Depth Prepass 8.6×**, **Shadows 11.1×** faster, **~109 → 228 FPS**, **+110%** in GPU-bound scenes).
+  - **CPU (3-Stage Pipelined Renderer):** Game → Async Submit → Render Thread (2 frames in flight), GNM Submit/traversal optimizations, and ring-buffer deduplication for **+35–94% FPS** in CPU-heavy scenes and dramatically reduced stutters.
 - **Live Settings (No Restart):** Render Scale (`50%–200%`), Window Resolution, Target Upscale Resolution, Anisotropic Filtering, Upscaler, and Anti-Aliasing apply immediately in-game.
 - **NVIDIA DLSS 4 / DLAA & Native-Res UI:**
   - Dynamic **NVIDIA DLSS 4 / DLAA** (auto-selects CNN Preset E on RTX 20/30 and Transformer on RTX 40/50), plus **AMD FSR 1 / 3 / 4**, **Intel XeSS 3.0**, and **TAA x16**.

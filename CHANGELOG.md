@@ -13,15 +13,21 @@ All notable changes to **LEGO Dimensions PC Enhanced** (community fork of `vasco
   - **F6 GPU Profiler:** per-pass GPU timing, draw/triangle/bandwidth breakdown (`Shift+F6` reset, `Ctrl+F6` dump).
   - **F7 CPU & Frame-Pipeline Profiler:** full CPU/GPU bottleneck breakdown and hitch diagnostics (`Shift+F7` reset, `Ctrl+F7` dump).
 
-### Upscalers, DLSS 4 & Native-Resolution UI
-- **Dynamic NVIDIA DLSS 4 & DLAA:** loads user-supplied `nvngx_dlss.dll` from `build\`; auto-selects CNN Preset E on RTX 20/30 and Transformer on RTX 40/50. Added DLSS 4 / DLAA options to both the in-game menu and `LegoDimensionsLauncher.exe`.
-- **Native-Resolution UI Separation (UI-SEP):** runs DLSS 4 / DLAA / FSR 3 / 4 / XeSS / TAA / FSR 1 on the 3D scene before HUD/UI draws, keeping subtitles, menus, portraits, and 3D HUD hearts razor-sharp during motion.
-- Automatic negative `mipLodBias` scaling, dynamic hiding of unavailable upscalers in the in-game menu, thread-safe menu option refresh, deferred UI-SEP image retirement, and CLI `--upscaler`/`--aa` ordering fix.
+### Upscalers, DLSS 4, HDR & Native-Resolution UI
+- **Dynamic NVIDIA DLSS 4 & DLAA:** loads user-supplied `nvngx_dlss.dll` from `build\`; auto-selects CNN Preset E on RTX 20/30 and Transformer on RTX 40/50. Added DLSS 4 / DLAA options to both the in-game menu and `LegoDimensionsLauncher`.
+- **Native-Resolution UI Separation (UI-SEP) for SDR & Native HDR:** runs DLSS 4 / DLAA / FSR 3 / 4 / XeSS / TAA / FSR 1 on the 3D scene before HUD/UI draws (including pixel-accurate pre/post-UI masking in `hdr_output.frag` for Native HDR, #23), keeping subtitles, menus, portraits, and 3D HUD hearts razor-sharp during motion.
+- **Anti-ringing Lanczos2 downscaler:** replaced tent `downscale.frag` with exact-texel Lanczos2 filtering (#27), plus automatic negative `mipLodBias` scaling, dynamic hiding of unavailable upscalers in `F1`, thread-safe menu option refresh, and CLI `--upscaler`/`--aa` ordering fix.
+- **Vulkan GPU accuracy & 2-FIF hardening:** deferred mid-frame retirement for FSR/Own/Depth/TAA images, per-slot 2-FIF descriptor sets, hardened static geometry promotion gate, `PA_CL_CLIP_CNTL` depth clamp, `PA_SU_POLY_OFFSET_*` dynamic depth bias, 3D sampler `addressModeW` & separate min/mag filters, `dualSrcBlend` factors 15..18 (#20), and 30-frame 3D scene gate before disabling `native_boot_raster` (#21).
 
 ### Ultrawide (21:9+) & Graphics Fixes
 - Fixed Adventure Time / Teen Titans Go cel-outline shader (`VS dfc4db6e27485ce5`) producing dashed/broken outlines at resolutions other than 1080p by scaling `cb0[4..7]` to the active render target scale.
 - Fixed 1440p dark horizontal SSAO banding on distant terrain via half-res depth downsample viewport offset.
 - Fixed ultrawide dialog portrait frame clipping, stretched boot/shader loading screen, minimap oval distortion, and build-manual background flicker; excluded 3D world cameras from HUD sub-scissor narrowing.
+
+### Native Linux x86-64 Port
+- Added full native Linux x86-64 support (`src/common/platform.h`, POSIX TLS/crash handler, SDL3 windowing/input/audio compatible with SDL 3.2+, FFmpeg video playback, Cairo/Pango trophy popups, OpenSSL/libcurl networking, `hidapi-hidraw` physical ToyPad, and Unix-socket Discord Rich Presence IPC).
+- Added native Qt6 Linux launcher (`tools/launcher_linux`) with 1:1 Windows feature parity and native Qt6 Linux `LegoToypad` (`tools/toypad_linux`) with persistent keep-alive TCP, Quick-Swap IPC, `--parent-pid` lifecycle tracking, and cursor auto-hide.
+- Added automated `ubuntu-24.04` native Linux CI build & test job alongside Windows CI.
 
 ### Native LegoToypad Integration
 - Bundled updated `LegoToypad.exe` with zero focus-loss native IPC and non-blocking concurrent TCP listener (up to 16 clients).
@@ -29,22 +35,18 @@ All notable changes to **LEGO Dimensions PC Enhanced** (community fork of `vasco
 - Fixed SDL gamepad `BUTTON_DOWN` race and kept `MAILBOX` present mode at 30/60 FPS so fullscreen overlays remain visible on NVIDIA GPUs.
 - Fixed English character/vehicle display-name typos in `toypad_portraits.tsv` (e.g. `Unikitty`, `Beetlejuice`).
 
-### Native Linux x86-64 Port
-- Added full native Linux x86-64 support (`src/common/platform.h`, POSIX TLS/crash handler, SDL3 windowing/input/audio, FFmpeg video playback, Cairo/Pango trophy popups, OpenSSL/libcurl networking, `hidapi-hidraw` physical ToyPad, and Unix-socket Discord Rich Presence IPC).
-- Added native Qt6 Linux launcher (`tools/launcher_linux`) with 1:1 Windows feature parity and native Qt6 Linux `LegoToypad` (`tools/toypad_linux`) with Quick-Swap IPC and cursor auto-hide.
-
 ### Discord Rich Presence, Input & QoL
 - Added zero-dependency native IPC **Discord Rich Presence** (`src/runtime/discord_rpc.cpp`, Windows Named Pipe & Linux Unix socket): maps 100% of base + Year 1/2 DLC worlds, story/level/story-pack levels, and battle arenas, shows live Toy Pad figures, online multiplayer party size (without exposing room code/password), and trophy progress.
 - Added live `DISCORD RICH PRESENCE` toggle in the `F1` menu, Advanced tab toggle in `LegoDimensionsLauncher` (Windows & Linux), `--no-discord-rpc` CLI flag, and optional `launcher.ini` customization keys.
 - Added `NvOptimusEnablement` and `AmdPowerXpressRequestHighPerformance` exports to prefer the discrete GPU on hybrid laptops.
-- Added cross-platform **Crash Report Dialog** (`--crash-report` in `src/runtime/crash_popup.cpp`): on unhandled crash, offers to open a pre-filled GitHub Issue (with version, OS, GPU, crash address, and log excerpt) and reveal the session log.
+- Added async-signal-safe cross-platform **Crash Report Dialog** (`--crash-report` in `src/runtime/crash_popup.cpp`): on unhandled crash, offers to open a pre-filled GitHub Issue (with version, OS, GPU, crash address, and log excerpt) and reveal the session log.
 - Added **`QUIT TO DESKTOP`** to the `F1` menu for clean keyboard/gamepad shutdown.
-- Added customizable **`[keys]` keyboard bindings** in `launcher.ini` (Windows & Linux) and live **`MOUSE LOOK`** (`OFF` / `HOLD RMB` / `ALWAYS`) + **`MOUSE SENSITIVITY`** (`25%–250%`) in `F1`.
+- Added customizable **`[keys]` keyboard bindings** in `launcher.ini` (Windows & Linux, with UTF-16LE/comment/mouse-button support) and live **`MOUSE LOOK`** (`OFF` / `HOLD RMB` / `ALWAYS`) + **`MOUSE SENSITIVITY`** (`25%–250%`) in `F1`.
 
 ### Stability, Saves, Trophies, Localization & Packaging
-- Fixed `Ngs2WatchThread` dangling-handle crash (#19), boot `MEM1_out_of_memory` crash with corrupt/modded DLC archives (#45), black/stale streaming textures (#30), and HLE thread-safety races.
+- Fixed `Ngs2WatchThread` dangling-handle crash (#19), boot `MEM1_out_of_memory` crash with corrupt/modded DLC archives (#45), Windows `clang-cl` SEH elision in `GuardedMemcpy`/`GuardedMemset`, black/stale streaming textures (#30), `mp_net` UDP/WebSocket & `crash_handler` DbgHelp concurrency races, and HLE handle/transfer leaks.
 - Fixed GitHub updater HTTP 403/429 rate-limit handling (ETag caching + web-redirect fallback), preserved user settings/trophies during updates, OR-merged all `trophies.dat` locations, added Latin American Spanish (`es-mx`, #42), fixed save sorting/mtime (#20), and regional DLC detection (#46).
-- Pointed fork auto-updater to `ITSeniy/lego-dimensions-pc` by default (`LD_REPO` override supported).
-- Made bundling the ~1.08 GB ES/IT localization mod opt-in (`--include-es-it`) in `montar.py` so default release packages stay compact (~200 MB) while keeping existing users' installed mod intact.
+- Upgraded Windows `LegoDimensionsLauncher.exe` to crisp ClearTypeGridFit text + `WM_DPICHANGED` handling (#27) and pointed the fork auto-updater to `ITSeniy/lego-dimensions-pc` by default (`LD_REPO` override supported).
+- Made bundling the ~1.08 GB ES/IT localization mod opt-in (`--include-es-it`) in `montar.py` (with auto VC redist discovery) so default release packages stay compact (~202 MB) while keeping existing users' installed mod intact.
 - Upgraded `LEGO_Dimensions_PC_Setup.exe` (`installer.cpp`) for 1-click migration from upstream `vascon-es`: auto-detects existing install path from registry, fixes `Browse...` nested folder bug, switches to **UPDATE** mode preserving saves/trophies/mods/configs/prepared shaders (no re-Prepare needed), checks for running game/launcher/ToyPad processes, and cleans legacy `tools\python` before extracting.
-- Enabled unit tests (`ctest`) and Python syntax checks in GitHub Actions CI.
+- Enabled unit tests (`ctest`) and Python syntax checks in GitHub Actions CI (Windows & Linux).

@@ -139,7 +139,11 @@ void HandleEvent(const SDL_Event& event) {
                 case SDL_GAMEPAD_TYPE_NINTENDO_SWITCH_JOYCON_LEFT:
                 case SDL_GAMEPAD_TYPE_NINTENDO_SWITCH_JOYCON_RIGHT:
                 case SDL_GAMEPAD_TYPE_NINTENDO_SWITCH_JOYCON_PAIR:
-                case SDL_GAMEPAD_TYPE_GAMECUBE: slot.icons = "wiiu"; break;
+#if SDL_VERSION_ATLEAST(3, 4, 0)
+                case SDL_GAMEPAD_TYPE_GAMECUBE:
+#endif
+                    slot.icons = "wiiu";
+                    break;
                 default: slot.icons = "xboxone"; break;
                 }
             }

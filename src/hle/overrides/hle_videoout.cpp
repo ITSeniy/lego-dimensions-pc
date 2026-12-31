@@ -2566,9 +2566,6 @@ void OpenMpRoomDialog(bool new_network) {
 bool IsMpDialogOpen() {
     return s_mp_dialog != nullptr && IsWindow(s_mp_dialog);
 }
-bool IsSaveDialogOpen() {
-    return false;
-}
 #else
 // ---- Linux F3 Multiplayer Room modal (Cairo+Vulkan overlay with SDL3 text input & clipboard) ----
 struct SavedNetworkLinux {
@@ -4230,9 +4227,6 @@ struct SaveModalState {
 
 SaveModalState g_save_modal;
 std::atomic<bool> g_save_modal_open{false};
-bool IsSaveDialogOpen() {
-    return g_save_modal_open.load(std::memory_order_acquire);
-}
 
 void SaveModalFinishLocked(bool canceled) {
     g_save_modal.result = (canceled || g_save_modal.req.rows.empty()) ? -1 : g_save_modal.selected;
@@ -7019,7 +7013,7 @@ void QueueStatsOverlay() {
                     col_shdw, Rgba(110, 152, 224), col_geom, col_lfx, Rgba(86, 206, 240), Rgba(245, 160, 72),
                     col_post, Rgba(184, 152, 232), col_up, Rgba(118, 214, 172), Rgba(242, 134, 92), col_sync,
                 };
-                for (int c = 0; c < runtime::gpu_profiler::kCatCount; ++c) {
+                for (int c = 0; c < static_cast<int>(runtime::gpu_profiler::kCatCount); ++c) {
                     draw_stage_row(runtime::gpu_profiler::kCategoryNames[c], snap.cat_avg_ms[c], snap.cat_worst_ms[c], cat_cols[c], false);
                 }
 
@@ -8453,6 +8447,14 @@ bool WindowHasFocus() {
     return hwnd && GetForegroundWindow() == hwnd;
 #else
     return g_hwnd.load() != nullptr && g_window_focused.load(std::memory_order_relaxed);
+#endif
+}
+
+bool IsSaveDialogOpen() {
+#ifdef _WIN32
+    return false;
+#else
+    return g_save_modal_open.load(std::memory_order_acquire);
 #endif
 }
 

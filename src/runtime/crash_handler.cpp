@@ -41,9 +41,22 @@
 namespace platform {
 
 namespace {
+__declspec(noinline) void RawMemcpyWin(void* dst, const void* src, size_t n) {
+    std::memcpy(dst, src, n);
+}
+__declspec(noinline) void RawMemsetWin(void* dst, int val, size_t n) {
+    std::memset(dst, val, n);
+}
+// Volatile indirection prevents clang-cl (/EHsc /O2) from treating memcpy/memset as
+// nounwind intrinsics and optimizing away the __try / __except SEH frame!
+using RawMemcpyFn = void (*)(void*, const void*, size_t);
+using RawMemsetFn = void (*)(void*, int, size_t);
+volatile RawMemcpyFn g_raw_memcpy_win = &RawMemcpyWin;
+volatile RawMemsetFn g_raw_memset_win = &RawMemsetWin;
+
 __declspec(noinline) bool GuardedMemcpyWinInner(void* dst, const void* src, size_t n) {
     __try {
-        std::memcpy(dst, src, n);
+        g_raw_memcpy_win(dst, src, n);
         return true;
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         return false;
@@ -51,7 +64,7 @@ __declspec(noinline) bool GuardedMemcpyWinInner(void* dst, const void* src, size
 }
 __declspec(noinline) bool GuardedMemsetWinInner(void* dst, int val, size_t n) {
     __try {
-        std::memset(dst, val, n);
+        g_raw_memset_win(dst, val, n);
         return true;
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         return false;

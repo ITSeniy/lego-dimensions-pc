@@ -3697,7 +3697,7 @@ PatchProjResult PatchProjection(u8* data, u32 bytes, float sx, float sy, float j
             }
         }
     }
-    if ((sx == 1.0f && sy == 1.0f && jx == 0.0f && jy == 0.0f) || keep_16x9) {
+    if ((sx == 1.0f && sy == 1.0f && jx == 0.0f && jy == 0.0f) || keep_16x9 || bytes > 4096) {
         return res;
     }
     // 2.0: com o deslocamento do TAA / FSR, o float4 (1 / P00, 1 / P11, deslocamento x, deslocamento y) que os passes de luz e
@@ -4769,7 +4769,9 @@ struct CachedGeometry {
     u64 sample = 0, full = 0;
     u64 checked_frame = 0;
     u64 seen_frame = ~0ull;
-    u64 gate = 0; // amostra do comeco do buffer enquanto ele espera para ir para a GPU
+    u64 seen_start_ms = 0; // monotonic timestamp when the current unchanged streak started
+    u64 gate = 0; // amostra do buffer enquanto ele espera para ir para a GPU
+    u64 gate_bytes = 0; // high-water byte extent used to compute `gate` so submeshes of varying sizes stay consistent
     u32 seen = 0; // em quantos frames o buffer foi visto igual, antes de ir para a GPU
     u32 max_index = ~0u, max_count = 0, min_index = 0;
     u32 changes = 0;
@@ -4780,6 +4782,17 @@ struct CachedGeometry {
 std::unordered_map<u64, CachedGeometry> g_geometry_cache; // por endereco do jogo (Fase 59: hash, era arvore)
 u32 g_geometry_generation = 0;
 u64 g_cache_frame = 0; // avanca a cada flip
+u64 g_cache_frame_ms_frame = ~0ull;
+u64 g_cache_frame_ms = 0;
+
+inline u64 CacheFrameMs() {
+    if (g_cache_frame_ms_frame != g_cache_frame) {
+        g_cache_frame_ms_frame = g_cache_frame;
+        g_cache_frame_ms = static_cast<u64>(
+            std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());
+    }
+    return g_cache_frame_ms;
+}
 u64 g_geom_sample_gen = 1;
 u64 g_geom_sampled_min_addr = ~0ull;
 u64 g_geom_sampled_max_addr = 0;
@@ -5093,28 +5106,51 @@ bool ResolveGeometry(u64 address, u64 whole, u64 needed, u64 skip, u8* scratch, 
         return true;
     }
     if (!cached) {
-        // ainda fora da GPU: conta os frames em que o comeco do buffer apareceu igual
-        u64 gate = 0;
-        if (!SafeSampleFast(address, std::min<u64>(needed, 512), &gate)) {
-            return false;
-        }
-        if (entry.seen == 0 || entry.gate != gate) {
-            if (entry.seen != 0 && ++entry.changes >= 3) {
-                entry.dynamic = true;
-                ++stats.cache_changed;
+        // Sample across the high-water extent (16x32B O(1) strided windows via RawSample) once per frame
+        // instead of only the first 512 bytes, so dynamic vertex/morph updates later in the buffer are caught
+        // before static promotion without submeshes of differing `needed` sizes falsely tripping `changes`.
+        const u64 now_ms = CacheFrameMs();
+        if (entry.seen != 0 && entry.seen_frame == g_cache_frame && needed <= entry.gate_bytes) {
+            if (entry.seen < 18 || now_ms - entry.seen_start_ms < 250) {
+                return copy_to_ring();
             }
-            entry.gate = gate;
-            entry.seen = 1;
-            entry.seen_frame = g_cache_frame;
-            return copy_to_ring();
-        }
-        if (entry.seen_frame != g_cache_frame) {
+        } else {
+            u64 sample_bytes = std::max(needed, entry.gate_bytes);
+            u64 gate = 0;
+            bool grew = entry.seen != 0 && sample_bytes > entry.gate_bytes;
+            if (!SafeSampleFast(address, sample_bytes, &gate)) {
+                sample_bytes = needed;
+                grew = true;
+                if (!SafeSampleFast(address, sample_bytes, &gate)) {
+                    return false;
+                }
+            }
+            if (entry.seen == 0 || grew) {
+                entry.gate = gate;
+                entry.gate_bytes = sample_bytes;
+                entry.seen = 1;
+                entry.seen_start_ms = now_ms;
+                entry.seen_frame = g_cache_frame;
+                return copy_to_ring();
+            }
+            if (entry.gate != gate) {
+                if (++entry.changes >= 3) {
+                    entry.dynamic = true;
+                    ++stats.cache_changed;
+                }
+                entry.gate = gate;
+                entry.seen = 1;
+                entry.seen_frame = g_cache_frame;
+                entry.seen_start_ms = now_ms;
+                return copy_to_ring();
+            }
             ++entry.seen;
             entry.seen_frame = g_cache_frame;
-        }
-        // Wait 6 unchanged frames (~35 ms at 170 FPS) so 30/60 Hz dynamic buffers don't leak into static memory.
-        if (entry.seen < 6) {
-            return copy_to_ring();
+            // Wait at least 18 unchanged frames AND 250 ms so 30/60 Hz dynamic buffers and brief animation pauses
+            // at high FPS (60-170 FPS) don't leak into DEVICE_LOCAL static memory.
+            if (entry.seen < 18 || now_ms - entry.seen_start_ms < 250) {
+                return copy_to_ring();
+            }
         }
     }
     // Envia (ou reenvia maior): o trecho deste draw com folga de 50% sobre o que ja havia, sem

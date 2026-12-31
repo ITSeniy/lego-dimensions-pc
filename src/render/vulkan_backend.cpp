@@ -3127,7 +3127,10 @@ bool CreateTextureObjects(const TextureData& data, State::Texture& texture) {
             DestroyTextureObjects(texture);
             return false;
         }
-        vk.vkBindImageMemory(g.device, texture.image, texture.memory, 0);
+        if (vk.vkBindImageMemory(g.device, texture.image, texture.memory, 0) != VK_SUCCESS) {
+            DestroyTextureObjects(texture);
+            return false;
+        }
     }
 
     VkImageViewCreateInfo view{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
@@ -4164,7 +4167,9 @@ bool CreateFallbackViews() {
         if (allocate.memoryTypeIndex == ~0u || vk.vkAllocateMemory(g.device, &allocate, nullptr, &g.fallback_memory[i]) != VK_SUCCESS) {
             return Fail("vkAllocateMemory (fallback white texture)");
         }
-        vk.vkBindImageMemory(g.device, g.fallback_images[i], g.fallback_memory[i], 0);
+        if (vk.vkBindImageMemory(g.device, g.fallback_images[i], g.fallback_memory[i], 0) != VK_SUCCESS) {
+            return Fail("vkBindImageMemory (fallback white texture)");
+        }
     }
     vk.vkResetCommandBuffer(g.upload_command, 0);
     VkCommandBufferBeginInfo begin{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
@@ -5995,20 +6000,44 @@ bool EnsureFsr() {
     return g_fsr.ok;
 }
 
+struct RetiredImage {
+    VkImageView view = VK_NULL_HANDLE;
+    VkImage image = VK_NULL_HANDLE;
+    VkDeviceMemory memory = VK_NULL_HANDLE;
+    u32 serial = 0;
+};
+std::vector<RetiredImage> g_retired_images;
+
+void RetireImage(VkImageView view, VkImage image, VkDeviceMemory memory) {
+    if (view || image || memory) {
+        g_retired_images.push_back({view, image, memory, g.frame_serial});
+    }
+}
+
+void DestroyRetiredImages() {
+    if (!g.device) {
+        g_retired_images.clear();
+        return;
+    }
+    for (const RetiredImage& r : g_retired_images) {
+        if (r.view) vk.vkDestroyImageView(g.device, r.view, nullptr);
+        if (r.image) vk.vkDestroyImage(g.device, r.image, nullptr);
+        if (r.memory) vk.vkFreeMemory(g.device, r.memory, nullptr);
+    }
+    g_retired_images.clear();
+}
+
 // Imagem intermediaria (saida do EASU) do tamanho da imagem do jogo na janela.
 bool EnsureFsrImage(u32 width, u32 height) {
     if (g_fsr.image && g_fsr.width == width && g_fsr.height == height) {
         return true;
     }
-    if (g_fsr.image && g.frames_in_flight > 1) {
-        QueueWaitIdle();
-    }
-    if (g_fsr.view) vk.vkDestroyImageView(g.device, g_fsr.view, nullptr);
-    if (g_fsr.image) vk.vkDestroyImage(g.device, g_fsr.image, nullptr);
-    if (g_fsr.memory) vk.vkFreeMemory(g.device, g_fsr.memory, nullptr);
+    RetireImage(g_fsr.view, g_fsr.image, g_fsr.memory);
     g_fsr.view = VK_NULL_HANDLE;
     g_fsr.image = VK_NULL_HANDLE;
     g_fsr.memory = VK_NULL_HANDLE;
+    g_fsr.width = 0;
+    g_fsr.height = 0;
     VkImageCreateInfo image{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
     image.imageType = VK_IMAGE_TYPE_2D;
     image.format = VK_FORMAT_R8G8B8A8_UNORM;
@@ -6029,8 +6058,10 @@ bool EnsureFsrImage(u32 width, u32 height) {
     allocate.memoryTypeIndex = FindMemoryType(needs);
     if (allocate.memoryTypeIndex == UINT32_MAX || vk.vkAllocateMemory(g.device, &allocate, nullptr, &g_fsr.memory) != VK_SUCCESS ||
         vk.vkBindImageMemory(g.device, g_fsr.image, g_fsr.memory, 0) != VK_SUCCESS) {
-        vk.vkDestroyImage(g.device, g_fsr.image, nullptr);
+        if (g_fsr.image) vk.vkDestroyImage(g.device, g_fsr.image, nullptr);
+        if (g_fsr.memory) vk.vkFreeMemory(g.device, g_fsr.memory, nullptr);
         g_fsr.image = VK_NULL_HANDLE;
+        g_fsr.memory = VK_NULL_HANDLE;
         return false;
     }
     VkImageViewCreateInfo view{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
@@ -6039,21 +6070,23 @@ bool EnsureFsrImage(u32 width, u32 height) {
     view.format = VK_FORMAT_R8G8B8A8_UNORM;
     view.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
     if (vk.vkCreateImageView(g.device, &view, nullptr, &g_fsr.view) != VK_SUCCESS) {
+        vk.vkDestroyImage(g.device, g_fsr.image, nullptr);
+        vk.vkFreeMemory(g.device, g_fsr.memory, nullptr);
         g_fsr.view = VK_NULL_HANDLE;
+        g_fsr.image = VK_NULL_HANDLE;
+        g_fsr.memory = VK_NULL_HANDLE;
         return false;
     }
     g_fsr.width = width;
     g_fsr.height = height;
+    // Only update the current frame slot's descriptor set (other slots may still be in flight; PointRcas updates per-slot).
     VkDescriptorImageInfo info{g.sampler, g_fsr.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
-    VkWriteDescriptorSet writes[kMaxFramesInFlight]{};
-    for (u32 i = 0; i < kMaxFramesInFlight; ++i) {
-        writes[i] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
-        writes[i].dstSet = g_fsr.rcas_set[i];
-        writes[i].descriptorCount = 1;
-        writes[i].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
-        writes[i].pImageInfo = &info;
-    }
-    vk.vkUpdateDescriptorSets(g.device, kMaxFramesInFlight, writes, 0, nullptr);
+    VkWriteDescriptorSet write{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+    write.dstSet = g_fsr.rcas_set[g.frame_slot];
+    write.descriptorCount = 1;
+    write.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+    write.pImageInfo = &info;
+    vk.vkUpdateDescriptorSets(g.device, 1, &write, 0, nullptr);
     return true;
 }
 
@@ -6176,10 +6209,8 @@ bool EnsureOwnImage(OwnImage& image, u32 width, u32 height, VkFormat format, VkI
     if (image.image && image.width == width && image.height == height && image.format == format) {
         return true;
     }
-    if (image.image && g.frames_in_flight > 1) {
-        QueueWaitIdle();
-    }
-    DestroyOwnImage(image);
+    RetireImage(image.view, image.image, image.memory);
+    image = OwnImage{};
     VkImageCreateInfo info{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
     info.imageType = VK_IMAGE_TYPE_2D;
     info.format = format;
@@ -6346,12 +6377,7 @@ bool EnsureDepthSnapshot(const State::RenderTarget* target) {
         g_depth_snap.format == target->format) {
         return true;
     }
-    if (g_depth_snap.image && g.frames_in_flight > 1) {
-        QueueWaitIdle();
-    }
-    if (g_depth_snap.view) vk.vkDestroyImageView(g.device, g_depth_snap.view, nullptr);
-    if (g_depth_snap.image) vk.vkDestroyImage(g.device, g_depth_snap.image, nullptr);
-    if (g_depth_snap.memory) vk.vkFreeMemory(g.device, g_depth_snap.memory, nullptr);
+    RetireImage(g_depth_snap.view, g_depth_snap.image, g_depth_snap.memory);
     g_depth_snap = DepthSnapshot{};
     VkImageCreateInfo info{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
     info.imageType = VK_IMAGE_TYPE_2D;
@@ -6373,6 +6399,9 @@ bool EnsureDepthSnapshot(const State::RenderTarget* target) {
     allocate.memoryTypeIndex = FindMemoryType(needs);
     if (allocate.memoryTypeIndex == UINT32_MAX || vk.vkAllocateMemory(g.device, &allocate, nullptr, &g_depth_snap.memory) != VK_SUCCESS ||
         vk.vkBindImageMemory(g.device, g_depth_snap.image, g_depth_snap.memory, 0) != VK_SUCCESS) {
+        if (g_depth_snap.image) vk.vkDestroyImage(g.device, g_depth_snap.image, nullptr);
+        if (g_depth_snap.memory) vk.vkFreeMemory(g.device, g_depth_snap.memory, nullptr);
+        g_depth_snap = DepthSnapshot{};
         return false;
     }
     VkImageViewCreateInfo view{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
@@ -6381,7 +6410,9 @@ bool EnsureDepthSnapshot(const State::RenderTarget* target) {
     view.format = target->format;
     view.subresourceRange = {VK_IMAGE_ASPECT_DEPTH_BIT, 0, 1, 0, 1};
     if (vk.vkCreateImageView(g.device, &view, nullptr, &g_depth_snap.view) != VK_SUCCESS) {
-        g_depth_snap.view = VK_NULL_HANDLE;
+        vk.vkDestroyImage(g.device, g_depth_snap.image, nullptr);
+        vk.vkFreeMemory(g.device, g_depth_snap.memory, nullptr);
+        g_depth_snap = DepthSnapshot{};
         return false;
     }
     g_depth_snap.width = target->width;
@@ -6601,13 +6632,8 @@ bool EnsureTaaImages(u32 width, u32 height) {
     if (g_taa.images[0] && g_taa.width == width && g_taa.height == height) {
         return true;
     }
-    if ((g_taa.images[0] || g_taa.images[1]) && g.frames_in_flight > 1) {
-        QueueWaitIdle();
-    }
     for (u32 i = 0; i < 2; ++i) {
-        if (g_taa.views[i]) vk.vkDestroyImageView(g.device, g_taa.views[i], nullptr);
-        if (g_taa.images[i]) vk.vkDestroyImage(g.device, g_taa.images[i], nullptr);
-        if (g_taa.memory[i]) vk.vkFreeMemory(g.device, g_taa.memory[i], nullptr);
+        RetireImage(g_taa.views[i], g_taa.images[i], g_taa.memory[i]);
         g_taa.views[i] = VK_NULL_HANDLE;
         g_taa.images[i] = VK_NULL_HANDLE;
         g_taa.memory[i] = VK_NULL_HANDLE;
@@ -6615,6 +6641,17 @@ bool EnsureTaaImages(u32 width, u32 height) {
     }
     g_taa.history_valid = false;
     g_taa.width = g_taa.height = 0;
+    auto cleanup_new = [&]() {
+        for (u32 j = 0; j < 2; ++j) {
+            if (g_taa.views[j]) vk.vkDestroyImageView(g.device, g_taa.views[j], nullptr);
+            if (g_taa.images[j]) vk.vkDestroyImage(g.device, g_taa.images[j], nullptr);
+            if (g_taa.memory[j]) vk.vkFreeMemory(g.device, g_taa.memory[j], nullptr);
+            g_taa.views[j] = VK_NULL_HANDLE;
+            g_taa.images[j] = VK_NULL_HANDLE;
+            g_taa.memory[j] = VK_NULL_HANDLE;
+            g_taa.layouts[j] = VK_IMAGE_LAYOUT_UNDEFINED;
+        }
+    };
     for (u32 i = 0; i < 2; ++i) {
         VkImageCreateInfo image{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
         image.imageType = VK_IMAGE_TYPE_2D;
@@ -6627,6 +6664,7 @@ bool EnsureTaaImages(u32 width, u32 height) {
         image.usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
         if (vk.vkCreateImage(g.device, &image, nullptr, &g_taa.images[i]) != VK_SUCCESS) {
             g_taa.images[i] = VK_NULL_HANDLE;
+            cleanup_new();
             return false;
         }
         VkMemoryRequirements needs{};
@@ -6636,6 +6674,7 @@ bool EnsureTaaImages(u32 width, u32 height) {
         allocate.memoryTypeIndex = FindMemoryType(needs);
         if (allocate.memoryTypeIndex == UINT32_MAX || vk.vkAllocateMemory(g.device, &allocate, nullptr, &g_taa.memory[i]) != VK_SUCCESS ||
             vk.vkBindImageMemory(g.device, g_taa.images[i], g_taa.memory[i], 0) != VK_SUCCESS) {
+            cleanup_new();
             return false;
         }
         VkImageViewCreateInfo view{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
@@ -6645,15 +6684,9 @@ bool EnsureTaaImages(u32 width, u32 height) {
         view.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
         if (vk.vkCreateImageView(g.device, &view, nullptr, &g_taa.views[i]) != VK_SUCCESS) {
             g_taa.views[i] = VK_NULL_HANDLE;
+            cleanup_new();
             return false;
         }
-        VkDescriptorImageInfo info{g.sampler, g_taa.views[i], VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
-        VkWriteDescriptorSet write{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
-        write.dstSet = g_taa.present_sets[i];
-        write.descriptorCount = 1;
-        write.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
-        write.pImageInfo = &info;
-        vk.vkUpdateDescriptorSets(g.device, 1, &write, 0, nullptr);
     }
     g_taa.width = width;
     g_taa.height = height;
@@ -6748,9 +6781,17 @@ bool TaaPass(State::RenderTarget* shown, VkImageView* out_view, VkDescriptorSet*
     g_taa.depth_valid[out] = reprojected;
     g_taa.current = out;
     g_taa.history_valid = true;
+    // Update only the current frame slot's present descriptor set (2-FIF safe across resizes).
+    VkDescriptorImageInfo present_info{g.sampler, g_taa.views[out], VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+    VkWriteDescriptorSet present_write{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+    present_write.dstSet = g_taa.present_sets[slot];
+    present_write.descriptorCount = 1;
+    present_write.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+    present_write.pImageInfo = &present_info;
+    vk.vkUpdateDescriptorSets(g.device, 1, &present_write, 0, nullptr);
     SetNextJitter(16, shown->width, shown->height); // TAA x16
     *out_view = g_taa.views[out];
-    *out_set = g_taa.present_sets[out];
+    *out_set = g_taa.present_sets[slot];
     return true;
 }
 
@@ -8143,20 +8184,25 @@ struct ColorGradePush {
 static_assert(sizeof(ColorGradePush) == 64);
 
 OwnImage g_spatial_output;
-VkDescriptorSet g_spatial_present_set = VK_NULL_HANDLE;
+VkDescriptorSet g_spatial_present_set[kMaxFramesInFlight]{};
+VkImageView g_spatial_present_view[kMaxFramesInFlight]{};
 
 // O RCAS le um pixel por texel. Quando o alvo e diferente da janela, finalize o FSR no proprio alvo.
 bool FsrOutput(VkImageView* view, VkDescriptorSet* set) {
     const auto width = g_fsr.width, height = g_fsr.height;
-    const bool update_set = !g_spatial_present_set || width != g_spatial_output.width || height != g_spatial_output.height;
     if (!g_fsr.rcas_rt || !EnsureOwnImage(g_spatial_output, width, height, VK_FORMAT_R8G8B8A8_UNORM,
                          VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT)) return false;
-    if (!g_spatial_present_set) {
+    if (!g_spatial_present_set[0]) {
+        VkDescriptorSetLayout set_layouts[kMaxFramesInFlight]{};
+        for (u32 i = 0; i < kMaxFramesInFlight; ++i) set_layouts[i] = g.set_layout;
         VkDescriptorSetAllocateInfo alloc{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
         alloc.descriptorPool = g.descriptor_pool;
-        alloc.descriptorSetCount = 1;
-        alloc.pSetLayouts = &g.set_layout;
-        if (vk.vkAllocateDescriptorSets(g.device, &alloc, &g_spatial_present_set) != VK_SUCCESS) return false;
+        alloc.descriptorSetCount = kMaxFramesInFlight;
+        alloc.pSetLayouts = set_layouts;
+        if (vk.vkAllocateDescriptorSets(g.device, &alloc, g_spatial_present_set) != VK_SUCCESS) {
+            for (u32 i = 0; i < kMaxFramesInFlight; ++i) g_spatial_present_set[i] = VK_NULL_HANDLE;
+            return false;
+        }
     }
     Transition(g.command, g_spatial_output.image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_UNDEFINED,
                VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
@@ -8175,18 +8221,20 @@ bool FsrOutput(VkImageView* view, VkDescriptorSet* set) {
     vk.vkCmdEndRendering(g.command);
     Transition(g.command, g_spatial_output.image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
                VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
-    if (update_set) {
+    const u32 slot = g.frame_slot;
+    if (g_spatial_present_view[slot] != g_spatial_output.view) {
         VkDescriptorImageInfo image{g.sampler, g_spatial_output.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
         VkWriteDescriptorSet write{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
-        write.dstSet = g_spatial_present_set;
+        write.dstSet = g_spatial_present_set[slot];
         write.dstBinding = 0;
         write.descriptorCount = 1;
         write.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
         write.pImageInfo = &image;
         vk.vkUpdateDescriptorSets(g.device, 1, &write, 0, nullptr);
+        g_spatial_present_view[slot] = g_spatial_output.view;
     }
     *view = g_spatial_output.view;
-    *set = g_spatial_present_set;
+    *set = g_spatial_present_set[slot];
     return true;
 }
 
@@ -8621,10 +8669,14 @@ void DestroyPostPipelines() {
     if (!g.device) {
         return;
     }
+    DestroyRetiredImages();
     DestroyHdrPasses();
     DestroyOwnImage(g_grade.rt);
     DestroyOwnImage(g_spatial_output);
-    g_spatial_present_set = VK_NULL_HANDLE;
+    for (u32 i = 0; i < kMaxFramesInFlight; ++i) {
+        g_spatial_present_set[i] = VK_NULL_HANDLE;
+        g_spatial_present_view[i] = VK_NULL_HANDLE;
+    }
     g_active_upscaler = 0;
     g_active_aa = 0;
     g_presented_render_size = 0;
@@ -8638,6 +8690,26 @@ void DestroyPostPipelines() {
     if (g_down.pipeline_rt) vk.vkDestroyPipeline(g.device, g_down.pipeline_rt, nullptr);
     if (g_down.fs) vk.vkDestroyShaderModule(g.device, g_down.fs, nullptr);
     g_down = DownState{};
+
+    if (g_depth_snap.view) vk.vkDestroyImageView(g.device, g_depth_snap.view, nullptr);
+    if (g_depth_snap.image) vk.vkDestroyImage(g.device, g_depth_snap.image, nullptr);
+    if (g_depth_snap.memory) vk.vkFreeMemory(g.device, g_depth_snap.memory, nullptr);
+    g_depth_snap = DepthSnapshot{};
+
+    for (u32 i = 0; i < 2; ++i) {
+        if (g_taa.views[i]) vk.vkDestroyImageView(g.device, g_taa.views[i], nullptr);
+        if (g_taa.images[i]) vk.vkDestroyImage(g.device, g_taa.images[i], nullptr);
+        if (g_taa.memory[i]) vk.vkFreeMemory(g.device, g_taa.memory[i], nullptr);
+        DestroyOwnImage(g_taa.depth_copy[i]);
+    }
+    if (g_taa.pipeline) vk.vkDestroyPipeline(g.device, g_taa.pipeline, nullptr);
+    if (g_taa.layout) vk.vkDestroyPipelineLayout(g.device, g_taa.layout, nullptr);
+    if (g_taa.pool) vk.vkDestroyDescriptorPool(g.device, g_taa.pool, nullptr);
+    if (g_taa.set_layout) vk.vkDestroyDescriptorSetLayout(g.device, g_taa.set_layout, nullptr);
+    if (g_taa.nearest) vk.vkDestroySampler(g.device, g_taa.nearest, nullptr);
+    if (g_taa.fs) vk.vkDestroyShaderModule(g.device, g_taa.fs, nullptr);
+    if (g_taa.vert) vk.vkDestroyShaderModule(g.device, g_taa.vert, nullptr);
+    g_taa = TaaState{};
 
     if (g_fsr.easu) vk.vkDestroyPipeline(g.device, g_fsr.easu, nullptr);
     if (g_fsr.rcas) vk.vkDestroyPipeline(g.device, g_fsr.rcas, nullptr);
@@ -8961,6 +9033,19 @@ bool VulkanRenderer::DrawFrame(u64 display_address, u64 pace_deadline_ns) {
             }
         }
         g_retired_ui_sep.resize(kept);
+    }
+    if (!g_retired_images.empty()) {
+        size_t kept = 0;
+        for (const RetiredImage& r : g_retired_images) {
+            if (r.serial <= g.completed_serial && g.frame_serial - r.serial >= g.frames_in_flight + 2) {
+                if (r.view) vk.vkDestroyImageView(g.device, r.view, nullptr);
+                if (r.image) vk.vkDestroyImage(g.device, r.image, nullptr);
+                if (r.memory) vk.vkFreeMemory(g.device, r.memory, nullptr);
+            } else {
+                g_retired_images[kept++] = r;
+            }
+        }
+        g_retired_images.resize(kept);
     }
     static const u32 marker_check = std::getenv("LD_GPU_MARKER_CHECK") ? std::atoi(std::getenv("LD_GPU_MARKER_CHECK")) : 0;
     if (marker_check && g.frame_serial == marker_check && g.markers.mapped) { // Fase 54: so para conferir os marcadores

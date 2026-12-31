@@ -31,7 +31,11 @@ public:
 
     void Open(const std::filesystem::path& path, FileAccessMode mode) {
         Close();
+#ifdef _WIN32
         _wfopen_s(&file, path.c_str(), mode == FileAccessMode::Read ? L"rb" : L"wb");
+#else
+        file = std::fopen(path.c_str(), mode == FileAccessMode::Read ? "rb" : "wb");
+#endif
         if (file && mode == FileAccessMode::Write) {
             write_buffer.resize(1024 * 1024);
             std::setvbuf(file, write_buffer.data(), _IOFBF, write_buffer.size());
@@ -53,18 +57,33 @@ public:
         if (!file) {
             return 0;
         }
+#ifdef _WIN32
         const long long here = _ftelli64(file);
         _fseeki64(file, 0, SEEK_END);
         const long long size = _ftelli64(file);
         _fseeki64(file, here, SEEK_SET);
+#else
+        const off_t here = fseeko(file, 0, SEEK_CUR) == 0 ? ftello(file) : 0;
+        fseeko(file, 0, SEEK_END);
+        const off_t size = ftello(file);
+        fseeko(file, here, SEEK_SET);
+#endif
         return static_cast<unsigned long long>(size);
     }
     bool Seek(long long offset, SeekOrigin origin = SeekOrigin::SetOrigin) const {
         const int whence = origin == SeekOrigin::SetOrigin ? SEEK_SET : origin == SeekOrigin::CurrentPosition ? SEEK_CUR : SEEK_END;
+#ifdef _WIN32
         return file && _fseeki64(file, offset, whence) == 0;
+#else
+        return file && fseeko(file, static_cast<off_t>(offset), whence) == 0;
+#endif
     }
     long long Tell() const {
+#ifdef _WIN32
         return file ? _ftelli64(file) : -1;
+#else
+        return file ? static_cast<long long>(ftello(file)) : -1;
+#endif
     }
 
     template <typename T>

@@ -27,7 +27,14 @@
 #include <string>
 #include <vector>
 
+#ifdef _WIN32
 #include <windows.h>
+#else
+#include <cerrno>
+#include <csetjmp>
+#include <csignal>
+#include <sys/mman.h>
+#endif
 #include "../../src/common/shader_metadata.h"
 
 #include "shader_recompiler/backend/bindings.h"
@@ -390,7 +397,7 @@ bool MapProbeMemory() {
     static constexpr struct { u32 base, step; } kCandidates[] = {
         {0x100, 0x100}, {0x20, 0x10}, {0x10, 0x04}, {0x04, 0x01}, {0x40, 0x08}, {0x200, 0x10}, {0x400, 0x10},
     };
-    DWORD last_err = 0;
+    unsigned long last_err = 0;
     u64 last_addr = 0;
     for (const auto& cand : kCandidates) {
         g_probe_base = cand.base;
@@ -401,6 +408,7 @@ bool MapProbeMemory() {
             const u64 pointer = (static_cast<u64>(ProbeRegister(i + 1)) << 32) | ProbeRegister(i);
             const u64 base = pointer & ~0xFFFFull;
             const u64 size = 1ull << 20;
+#ifdef _WIN32
             void* mapped = VirtualAlloc(reinterpret_cast<void*>(base), size, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
             if (mapped != reinterpret_cast<void*>(base)) {
                 last_err = GetLastError();
@@ -409,6 +417,22 @@ bool MapProbeMemory() {
                 ok = false;
                 break;
             }
+#else
+#ifdef MAP_FIXED_NOREPLACE
+            void* mapped = mmap(reinterpret_cast<void*>(base), size, PROT_READ | PROT_WRITE,
+                                MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
+#else
+            void* mapped = mmap(reinterpret_cast<void*>(base), size, PROT_READ | PROT_WRITE,
+                                MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+#endif
+            if (mapped == MAP_FAILED || mapped != reinterpret_cast<void*>(base)) {
+                last_err = static_cast<unsigned long>(errno);
+                last_addr = base;
+                if (mapped && mapped != MAP_FAILED) munmap(mapped, size);
+                ok = false;
+                break;
+            }
+#endif
             mapped_regions.push_back(mapped);
             u32* words = static_cast<u32*>(mapped);
             for (u64 w = 0; w < size / 4; ++w) {
@@ -420,11 +444,15 @@ bool MapProbeMemory() {
             return true;
         }
         for (void* region : mapped_regions) {
+#ifdef _WIN32
             VirtualFree(region, 0, MEM_RELEASE);
+#else
+            munmap(region, 1ull << 20);
+#endif
         }
     }
-    std::fprintf(stderr, "ERROR: MapProbeMemory failed at 0x%llx (Win32 error %lu)\n",
-                 static_cast<unsigned long long>(last_addr), static_cast<unsigned long>(last_err));
+    std::fprintf(stderr, "ERROR: MapProbeMemory failed at 0x%llx (error %lu)\n",
+                 static_cast<unsigned long long>(last_addr), last_err);
     std::fflush(stderr);
     return false;
 }
@@ -618,6 +646,7 @@ void RecompileThunk(void* job) {
 // vira falha do shader, nao queda da ferramenta. Excecoes C++ passam direto.
 u64 g_fault_address = 0;
 
+#ifdef _WIN32
 int FaultFilter(EXCEPTION_POINTERS* info) {
     if (info->ExceptionRecord->ExceptionCode == 0xE06D7363) {
         return EXCEPTION_CONTINUE_SEARCH;
@@ -635,6 +664,44 @@ bool Guarded(void (*fn)(void*), void* arg, u32* code) {
         return false;
     }
 }
+#else
+thread_local sigjmp_buf t_fault_jmp;
+thread_local volatile sig_atomic_t t_fault_armed = 0;
+thread_local volatile sig_atomic_t t_fault_sig = 0;
+
+void PosixFaultHandler(int sig, siginfo_t* info, void*) {
+    if (t_fault_armed) {
+        t_fault_armed = 0;
+        t_fault_sig = sig;
+        g_fault_address = info ? reinterpret_cast<u64>(info->si_addr) : 0;
+        siglongjmp(t_fault_jmp, 1);
+    }
+    std::signal(sig, SIG_DFL);
+    std::raise(sig);
+}
+
+bool Guarded(void (*fn)(void*), void* arg, u32* code) {
+    static bool installed = false;
+    if (!installed) {
+        installed = true;
+        struct sigaction sa{};
+        sa.sa_sigaction = PosixFaultHandler;
+        sa.sa_flags = SA_SIGINFO;
+        sigemptyset(&sa.sa_mask);
+        sigaction(SIGSEGV, &sa, nullptr);
+        sigaction(SIGBUS, &sa, nullptr);
+    }
+    if (sigsetjmp(t_fault_jmp, 1) == 0) {
+        t_fault_armed = 1;
+        fn(arg);
+        t_fault_armed = 0;
+        return true;
+    }
+    t_fault_armed = 0;
+    *code = static_cast<u32>(t_fault_sig);
+    return false;
+}
+#endif
 
 // Memoria de mentira para os ponteiros de user data.
 //
@@ -651,9 +718,10 @@ bool Guarded(void (*fn)(void*), void* arg, u32* code) {
 
 bool MapFakeUserData() {
     static constexpr u32 kCandidates[] = {0x10, 0x18, 0x20, 0x30, 0x40, 0x80, 0x120, 0x180, 0x240};
-    DWORD last_err = 0;
+    unsigned long last_err = 0;
     for (const u32 word : kCandidates) {
         const u64 target = static_cast<u64>(word) << 32;
+#ifdef _WIN32
         void* base = VirtualAlloc(reinterpret_cast<void*>(target), kFakeSize, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
         if (base == reinterpret_cast<void*>(target)) {
             g_fake_word = word;
@@ -666,8 +734,28 @@ bool MapFakeUserData() {
         }
         last_err = GetLastError();
         if (base) VirtualFree(base, 0, MEM_RELEASE);
+#else
+#ifdef MAP_FIXED_NOREPLACE
+        void* base = mmap(reinterpret_cast<void*>(target), kFakeSize, PROT_READ | PROT_WRITE,
+                          MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
+#else
+        void* base = mmap(reinterpret_cast<void*>(target), kFakeSize, PROT_READ | PROT_WRITE,
+                          MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+#endif
+        if (base == reinterpret_cast<void*>(target)) {
+            g_fake_word = word;
+            g_fake_base = target;
+            u32* words = static_cast<u32*>(base);
+            for (u64 i = 0; i < kFakeSize / 4; ++i) {
+                words[i] = g_fake_word;
+            }
+            return true;
+        }
+        last_err = static_cast<unsigned long>(errno);
+        if (base && base != MAP_FAILED) munmap(base, kFakeSize);
+#endif
     }
-    std::fprintf(stderr, "ERROR: MapFakeUserData failed (last Win32 error %lu)\n", static_cast<unsigned long>(last_err));
+    std::fprintf(stderr, "ERROR: MapFakeUserData failed (last error %lu)\n", last_err);
     std::fflush(stderr);
     return false;
 }
@@ -1075,7 +1163,7 @@ int main(int argc, char** argv) {
             if (!Guarded(RecompileThunk, &job, &seh)) {
                 char text[112];
                 std::snprintf(text, sizeof(text), "system exception 0x%08x reading %s", seh,
-                              g_fault_address < 0x10000 ? "null pointer" : g_fault_address >= kFakeBase && g_fault_address < kFakeBase + (1ull << 32) ? "beyond fake memory" : "game address");
+                              g_fault_address < 0x10000 ? "null pointer" : g_fault_address >= g_fake_base && g_fault_address < g_fake_base + (1ull << 32) ? "beyond fake memory" : "game address");
                 result.ok = false;
                 result.reason = text;
             }

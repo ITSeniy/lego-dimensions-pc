@@ -28,6 +28,10 @@ constexpr u32 kTriangle = 0x1000, kCircle = 0x2000, kCross = 0x4000, kSquare = 0
 std::atomic<bool> g_enabled{true};
 std::atomic<bool> g_started{false};
 std::atomic<bool> g_catalog_tap_latched{false};
+#ifndef _WIN32
+std::atomic<bool> g_external_pump{false};
+std::atomic<bool> g_keys[512]{};
+#endif
 std::mutex g_mutex;
 // Fase 61: uma vaga por jogador (co-op local)
 struct Slot {
@@ -105,6 +109,93 @@ void Poll(Slot& slot) {
     slot.state = s;
 }
 
+void HandleEvent(const SDL_Event& event) {
+    if (event.type == SDL_EVENT_GAMEPAD_ADDED) {
+        int free_slot = -1;
+        bool known = false;
+        for (int i = 0; i < kSlots; ++i) {
+            known = known || (g_slots[i].pad && g_slots[i].id == event.gdevice.which);
+            if (!g_slots[i].pad && free_slot < 0) {
+                free_slot = i;
+            }
+        }
+        if (known || free_slot < 0) {
+            return;
+        }
+        Slot& slot = g_slots[free_slot];
+        slot.pad = SDL_OpenGamepad(event.gdevice.which);
+        if (slot.pad) {
+            slot.id = event.gdevice.which;
+            const char* name = SDL_GetGamepadName(slot.pad);
+            {
+                std::lock_guard lock(g_mutex);
+                std::snprintf(slot.name, sizeof(slot.name), "%s", name ? name : "controller");
+                switch (SDL_GetGamepadType(slot.pad)) {
+                case SDL_GAMEPAD_TYPE_PS4:
+                case SDL_GAMEPAD_TYPE_PS5: slot.icons = "ps4"; break;
+                case SDL_GAMEPAD_TYPE_PS3: slot.icons = "ps3"; break;
+                case SDL_GAMEPAD_TYPE_XBOX360: slot.icons = "360"; break;
+                case SDL_GAMEPAD_TYPE_NINTENDO_SWITCH_PRO:
+                case SDL_GAMEPAD_TYPE_NINTENDO_SWITCH_JOYCON_LEFT:
+                case SDL_GAMEPAD_TYPE_NINTENDO_SWITCH_JOYCON_RIGHT:
+                case SDL_GAMEPAD_TYPE_NINTENDO_SWITCH_JOYCON_PAIR:
+                case SDL_GAMEPAD_TYPE_GAMECUBE: slot.icons = "wiiu"; break;
+                default: slot.icons = "xboxone"; break;
+                }
+            }
+            SDL_SetGamepadPlayerIndex(slot.pad, free_slot);
+            std::printf("[PAD-SDL] controller opened as player %d: %s (type %s, %d touchpad(s))\n", free_slot + 1,
+                        name ? name : "?", SDL_GetGamepadStringForType(SDL_GetGamepadType(slot.pad)),
+                        SDL_GetNumGamepadTouchpads(slot.pad));
+        }
+    } else if ((event.type == SDL_EVENT_GAMEPAD_BUTTON_DOWN || event.type == SDL_EVENT_GAMEPAD_BUTTON_UP) &&
+               g_slots[0].pad && event.gbutton.which == g_slots[0].id &&
+               (event.gbutton.button == SDL_GAMEPAD_BUTTON_BACK || event.gbutton.button == SDL_GAMEPAD_BUTTON_TOUCHPAD)) {
+        static bool s_btn_down = false;
+        static Uint64 s_btn_down_ms = 0;
+        if (event.type == SDL_EVENT_GAMEPAD_BUTTON_DOWN) {
+            if (!videoout::ToypadOwnsInput()) {
+                s_btn_down = true;
+                s_btn_down_ms = SDL_GetTicks();
+            } else {
+                s_btn_down = false;
+            }
+        } else {
+            if (s_btn_down && !videoout::ToypadOwnsInput() && (SDL_GetTicks() - s_btn_down_ms) < 350) {
+                g_catalog_tap_latched.store(true, std::memory_order_release);
+            }
+            s_btn_down = false;
+        }
+    } else if (event.type == SDL_EVENT_GAMEPAD_REMOVED) {
+        for (int i = 0; i < kSlots; ++i) {
+            Slot& slot = g_slots[i];
+            if (slot.pad && slot.id == event.gdevice.which) {
+                std::printf("[PAD-SDL] player %d controller disconnected\n", i + 1);
+                SDL_CloseGamepad(slot.pad);
+                slot.pad = nullptr;
+                std::lock_guard lock(g_mutex);
+                slot.state = State{};
+                slot.name[0] = 0;
+                slot.icons = "";
+            }
+        }
+    }
+}
+
+void PollSlots() {
+    for (Slot& slot : g_slots) {
+        if (!slot.pad) {
+            continue;
+        }
+        Poll(slot);
+        const u32 rumble = slot.rumble.exchange(0xFFFFFFFF);
+        if (rumble != 0xFFFFFFFF) {
+            SDL_RumbleGamepad(slot.pad, static_cast<Uint16>(((rumble >> 8) & 0xFF) * 257),
+                              static_cast<Uint16>((rumble & 0xFF) * 257), 500);
+        }
+    }
+}
+
 void Thread() {
     SDL_SetMainReady();
     SDL_SetHint(SDL_HINT_JOYSTICK_ALLOW_BACKGROUND_EVENTS, "1"); // a janela do jogo nao e do SDL
@@ -119,90 +210,9 @@ void Thread() {
     for (;;) {
         SDL_Event event;
         while (SDL_PollEvent(&event)) {
-            if (event.type == SDL_EVENT_GAMEPAD_ADDED) {
-                int free_slot = -1;
-                bool known = false;
-                for (int i = 0; i < kSlots; ++i) {
-                    known = known || (g_slots[i].pad && g_slots[i].id == event.gdevice.which);
-                    if (!g_slots[i].pad && free_slot < 0) {
-                        free_slot = i;
-                    }
-                }
-                if (known || free_slot < 0) {
-                    continue;
-                }
-                Slot& slot = g_slots[free_slot];
-                slot.pad = SDL_OpenGamepad(event.gdevice.which);
-                if (slot.pad) {
-                    slot.id = event.gdevice.which;
-                    const char* name = SDL_GetGamepadName(slot.pad);
-                    {
-                        std::lock_guard lock(g_mutex);
-                        std::snprintf(slot.name, sizeof(slot.name), "%s", name ? name : "controller");
-                        // Fase 62: icones dos botoes pelo tipo de controle (os genericos seguem o layout do Xbox)
-                        switch (SDL_GetGamepadType(slot.pad)) {
-                        case SDL_GAMEPAD_TYPE_PS4:
-                        case SDL_GAMEPAD_TYPE_PS5: slot.icons = "ps4"; break;
-                        case SDL_GAMEPAD_TYPE_PS3: slot.icons = "ps3"; break;
-                        case SDL_GAMEPAD_TYPE_XBOX360: slot.icons = "360"; break;
-                        case SDL_GAMEPAD_TYPE_NINTENDO_SWITCH_PRO:
-                        case SDL_GAMEPAD_TYPE_NINTENDO_SWITCH_JOYCON_LEFT:
-                        case SDL_GAMEPAD_TYPE_NINTENDO_SWITCH_JOYCON_RIGHT:
-                        case SDL_GAMEPAD_TYPE_NINTENDO_SWITCH_JOYCON_PAIR:
-                        case SDL_GAMEPAD_TYPE_GAMECUBE: slot.icons = "wiiu"; break;
-                        default: slot.icons = "xboxone"; break;
-                        }
-                    }
-                    SDL_SetGamepadPlayerIndex(slot.pad, free_slot); // LED / luz do controle com o numero do jogador
-                    std::printf("[PAD-SDL] controller opened as player %d: %s (type %s, %d touchpad(s))\n", free_slot + 1,
-                                name ? name : "?", SDL_GetGamepadStringForType(SDL_GetGamepadType(slot.pad)),
-                                SDL_GetNumGamepadTouchpads(slot.pad));
-                }
-            } else if ((event.type == SDL_EVENT_GAMEPAD_BUTTON_DOWN || event.type == SDL_EVENT_GAMEPAD_BUTTON_UP) &&
-                       g_slots[0].pad && event.gbutton.which == g_slots[0].id &&
-                       (event.gbutton.button == SDL_GAMEPAD_BUTTON_BACK || event.gbutton.button == SDL_GAMEPAD_BUTTON_TOUCHPAD)) {
-                // Preserva toques curtos (<350ms) entre duas leituras do jogo (ex. 30 FPS) sem disputar com o
-                // detector tap/hold em hle_pad.cpp.
-                static bool s_btn_down = false;
-                static Uint64 s_btn_down_ms = 0;
-                if (event.type == SDL_EVENT_GAMEPAD_BUTTON_DOWN) {
-                    if (!videoout::ToypadOwnsInput()) {
-                        s_btn_down = true;
-                        s_btn_down_ms = SDL_GetTicks();
-                    } else {
-                        s_btn_down = false;
-                    }
-                } else {
-                    if (s_btn_down && !videoout::ToypadOwnsInput() && (SDL_GetTicks() - s_btn_down_ms) < 350) {
-                        g_catalog_tap_latched.store(true, std::memory_order_release);
-                    }
-                    s_btn_down = false;
-                }
-            } else if (event.type == SDL_EVENT_GAMEPAD_REMOVED) {
-                for (int i = 0; i < kSlots; ++i) {
-                    Slot& slot = g_slots[i];
-                    if (slot.pad && slot.id == event.gdevice.which) {
-                        std::printf("[PAD-SDL] player %d controller disconnected\n", i + 1);
-                        SDL_CloseGamepad(slot.pad);
-                        slot.pad = nullptr;
-                        std::lock_guard lock(g_mutex);
-                        slot.state = State{};
-                        slot.name[0] = 0;
-                        slot.icons = "";
-                    }
-                }
-            }
+            HandleEvent(event);
         }
-        for (Slot& slot : g_slots) {
-            if (!slot.pad) {
-                continue;
-            }
-            Poll(slot);
-            const u32 rumble = slot.rumble.exchange(0xFFFFFFFF);
-            if (rumble != 0xFFFFFFFF) {
-                SDL_RumbleGamepad(slot.pad, static_cast<Uint16>(((rumble >> 8) & 0xFF) * 257), static_cast<Uint16>((rumble & 0xFF) * 257), 500);
-            }
-        }
+        PollSlots();
         std::this_thread::sleep_for(std::chrono::milliseconds(4));
     }
 }
@@ -217,6 +227,11 @@ void Start() {
     if (!g_enabled || g_started.exchange(true)) {
         return;
     }
+#ifndef _WIN32
+    if (g_external_pump.load(std::memory_order_acquire)) {
+        return;
+    }
+#endif
     std::thread(Thread).detach();
 }
 
@@ -267,5 +282,39 @@ const char* IconPlatform(int slot) {
     std::lock_guard lock(g_mutex);
     return g_slots[slot].icons;
 }
+
+#ifndef _WIN32
+void SetExternalEventPump(bool external) {
+    g_external_pump.store(external, std::memory_order_release);
+}
+
+void ProcessSdlEvent(const void* sdl_event) {
+    if (g_enabled && sdl_event) {
+        HandleEvent(*static_cast<const SDL_Event*>(sdl_event));
+    }
+}
+
+void PollAll() {
+    if (g_enabled) {
+        PollSlots();
+    }
+}
+
+void SetKeyDown(int scancode, bool down) {
+    if (scancode >= 0 && scancode < 512) {
+        g_keys[scancode].store(down, std::memory_order_relaxed);
+    }
+}
+
+void ClearKeys() {
+    for (auto& k : g_keys) {
+        k.store(false, std::memory_order_relaxed);
+    }
+}
+
+bool IsKeyDown(int scancode) {
+    return scancode >= 0 && scancode < 512 && g_keys[scancode].load(std::memory_order_relaxed);
+}
+#endif
 
 } // namespace hle::padsdl

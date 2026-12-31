@@ -40,12 +40,39 @@ import gcn  # noqa: E402
 import pssl_reflect  # noqa: E402
 import nu2dat  # noqa: E402
 
+REPO_ROOT = nu2dat.REPO_ROOT
 ROOT = nu2dat.ROOT
 AOT = os.path.join(ROOT, 'assets', 'shaders_aot')
 BIN = os.path.join(AOT, 'bin')
 WORK = os.path.join(AOT, 'work')
 SPV = os.path.join(ROOT, 'assets', 'shaders_spv')
-TOOL = os.path.join(ROOT, 'tools', 'shader_compiler_tool', 'build', 'shader_compiler_tool.exe')
+def _find_compiler_tool():
+    env_tool = os.environ.get('LD_SHADER_COMPILER', '').strip()
+    if env_tool and os.path.isfile(env_tool):
+        return env_tool
+    if os.name == 'nt':
+        candidates = [
+            os.path.join(ROOT, 'tools', 'shader_compiler_tool', 'build', 'shader_compiler_tool.exe'),
+            os.path.join(ROOT, 'tools', 'shader_compiler_tool', 'prebuilt', 'shader_compiler_tool.exe'),
+            os.path.join(REPO_ROOT, 'tools', 'shader_compiler_tool', 'build', 'shader_compiler_tool.exe'),
+            os.path.join(REPO_ROOT, 'tools', 'shader_compiler_tool', 'prebuilt', 'shader_compiler_tool.exe'),
+        ]
+    else:
+        candidates = [
+            os.path.join(ROOT, 'tools', 'shader_compiler_tool', 'build-linux', 'shader_compiler_tool'),
+            os.path.join(ROOT, 'tools', 'shader_compiler_tool', 'build', 'shader_compiler_tool'),
+            os.path.join(ROOT, 'tools', 'shader_compiler_tool', 'prebuilt', 'shader_compiler_tool'),
+            os.path.join(REPO_ROOT, 'tools', 'shader_compiler_tool', 'build-linux', 'shader_compiler_tool'),
+            os.path.join(REPO_ROOT, 'tools', 'shader_compiler_tool', 'build', 'shader_compiler_tool'),
+            os.path.join(REPO_ROOT, 'tools', 'shader_compiler_tool', 'prebuilt', 'shader_compiler_tool'),
+        ]
+    for path in candidates:
+        if os.path.isfile(path):
+            return path
+    return candidates[0]
+
+
+TOOL = _find_compiler_tool()
 
 # Modelos de descritor tirados dos retratos reais (pair_snapshots.txt). O recompilador le deles o
 # tipo da textura e o formato; enderecos e tamanhos nao entram no SPIR-V.
@@ -74,7 +101,7 @@ FAKE_POINTER = (0xB0000000, 0x10)  # so precisa ser nao nulo: a ferramenta troca
 nu2dat_errors = collections.Counter()
 
 
-EBOOT_PAIRS = os.path.join(ROOT, 'tools', 'data', 'pares_eboot.txt')
+EBOOT_PAIRS = os.path.join(REPO_ROOT, 'tools', 'data', 'pares_eboot.txt')
 
 
 def known_eboot_pairs():
@@ -476,7 +503,7 @@ def variants_for_pair(dictionary, shaders, vs, ps, k):
     return out, source
 
 
-DICTIONARY_JSON = os.path.join(ROOT, 'tools', 'data', 'layout_dictionary.json')
+DICTIONARY_JSON = os.path.join(REPO_ROOT, 'tools', 'data', 'layout_dictionary.json')
 
 
 def learn_from_snapshots(shaders):
@@ -572,7 +599,7 @@ def cmd_export_dictionary(args):
                                                                 DICTIONARY_JSON))
 
 
-REAIS_TXT = os.path.join(ROOT, 'tools', 'data', 'vs_reais.txt')
+REAIS_TXT = os.path.join(REPO_ROOT, 'tools', 'data', 'vs_reais.txt')
 
 
 def _vs_real_layouts(path):
@@ -800,8 +827,11 @@ def cmd_plan(args):
 # ======================= compile + pacote =======================
 def run_tool(snap, out_dir):
     os.makedirs(out_dir, exist_ok=True)
+    kwargs = {}
+    if os.name == 'nt':
+        kwargs['creationflags'] = 0x00004000  # BELOW_NORMAL_PRIORITY_CLASS
     r = subprocess.run([TOOL, BIN, out_dir, '--pairs-only', snap], cwd=ROOT, capture_output=True, text=True,
-                       encoding='utf-8', errors='replace', creationflags=0x00004000)  # BELOW_NORMAL_PRIORITY_CLASS
+                       encoding='utf-8', errors='replace', **kwargs)
     if r.returncode:
         # Combine BOTH stdout and stderr: shader_compiler_tool prints ERROR: lines to stdout/stderr,
         # and under Wine/Proton stderr often contains unrelated fixme: lines that previously hid stdout errors (issue #12).
@@ -835,7 +865,7 @@ class PackWriter:
                 import winpack
                 self.compress = winpack.Packer().pack
                 version = 1
-            except (AttributeError, OSError) as e:
+            except (ImportError, AttributeError, OSError, ValueError) as e:
                 if version == 1:
                     raise RuntimeError('XPRESS indisponivel: refaca a preparacao sem --append') from e
         if version != 1:

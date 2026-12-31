@@ -1,6 +1,10 @@
 #include "runtime/perf_profiler.h"
 
+#ifdef _WIN32
 #include <Windows.h>
+#else
+#include <unistd.h>
+#endif
 #include <algorithm>
 #include <array>
 #include <cstdio>
@@ -289,16 +293,27 @@ bool SaveReport(std::string* out_display_path) {
         seq = ++s.dump_seq;
     }
 
+#ifdef _WIN32
     wchar_t exe[MAX_PATH] = {};
     GetModuleFileNameW(nullptr, exe, MAX_PATH);
     const std::filesystem::path dir = std::filesystem::path(exe).parent_path() / "logs";
+#else
+    char exe[4096] = {};
+    const ssize_t n = readlink("/proc/self/exe", exe, sizeof(exe) - 1);
+    const std::filesystem::path dir = (n > 0 ? std::filesystem::path(std::string(exe, static_cast<size_t>(n))).parent_path()
+                                             : std::filesystem::current_path()) / "logs";
+#endif
     std::error_code ec;
     std::filesystem::create_directories(dir, ec);
     char fname[64];
     std::snprintf(fname, sizeof(fname), "perf_profile_%02u.txt", seq);
     const std::filesystem::path path = dir / fname;
 
+#ifdef _WIN32
     FILE* f = _wfopen(path.c_str(), L"w");
+#else
+    FILE* f = std::fopen(path.c_str(), "w");
+#endif
     if (!f) {
         return false;
     }

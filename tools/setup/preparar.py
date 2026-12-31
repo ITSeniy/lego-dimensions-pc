@@ -32,12 +32,13 @@ import sys
 import threading
 import time
 
-ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), '..', '..'))
+REPO_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), '..', '..'))
+ROOT = REPO_ROOT
 # Fase 78: sobe quando o pacote AOT muda de forma que valha refazer (shaders do eboot, leitura de vertices em lote unico,
 # tipos de textura por par, 3D). Gravado em assets/preparado.txt; o launcher compara com o dele (kPackVersion).
 PACK_VERSION = 78
-sys.path.insert(0, os.path.join(ROOT, 'tools'))
-EXTRACTOR = os.path.join(ROOT, 'tools', 'nu2_shader_extractor', 'nu2_shader_extractor.py')
+sys.path.insert(0, os.path.join(REPO_ROOT, 'tools'))
+EXTRACTOR = os.path.join(REPO_ROOT, 'tools', 'nu2_shader_extractor', 'nu2_shader_extractor.py')
 from game_regions import read_sfo, title_id, SUPPORTED_TITLE_IDS
 
 
@@ -173,7 +174,8 @@ def english_line(line):
 def run_step(args, label, start, end):
     """Roda uma etapa do extrator; 'lote N/M' vira progresso entre start e end."""
     proc = subprocess.Popen([sys.executable, '-u', EXTRACTOR] + args, cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                            text=True, encoding='utf-8', errors='replace', env=dict(os.environ, PYTHONIOENCODING='utf-8'))
+                            text=True, encoding='utf-8', errors='replace',
+                            env=dict(os.environ, PYTHONIOENCODING='utf-8', LD_DATA_ROOT=ROOT))
     last_error = ''
     for line in proc.stdout:
         line = line.rstrip()
@@ -196,18 +198,30 @@ def prewarm(args, start, end):
     o cache da AMD e por caminho do exe). Le "[PREWARM] progress aot A/B F pipelines P/Q": ate o pacote AOT terminar de
     carregar, 40% da faixa; depois, os pipelines. Sem saida por 10 min = travado (fecha). Falha aqui nao impede jogar:
     a tela de carregamento do jogo cria o que faltar."""
-    exe = os.path.join(ROOT, 'build', 'lego_dimensions.exe')
-    if not os.path.isfile(exe):
-        exe = os.path.join(ROOT, 'lego_dimensions.exe')
-    if not os.path.isfile(exe):
-        print(T('AVISO lego_dimensions.exe nao encontrado: pipelines ficam para a primeira abertura do jogo',
-                'WARNING lego_dimensions.exe not found: pipelines are left for the first game start'), flush=True)
+    if os.name == 'nt':
+        candidates = [
+            os.path.join(ROOT, 'build', 'lego_dimensions.exe'),
+            os.path.join(ROOT, 'lego_dimensions.exe'),
+            os.path.join(REPO_ROOT, 'build', 'lego_dimensions.exe'),
+        ]
+    else:
+        candidates = [
+            os.path.join(ROOT, 'build-linux', 'lego_dimensions'),
+            os.path.join(ROOT, 'build', 'lego_dimensions'),
+            os.path.join(ROOT, 'lego_dimensions'),
+            os.path.join(REPO_ROOT, 'build-linux', 'lego_dimensions'),
+            os.path.join(REPO_ROOT, 'build', 'lego_dimensions'),
+        ]
+    exe = next((p for p in candidates if os.path.isfile(p)), '')
+    if not exe:
+        print(T('AVISO lego_dimensions nao encontrado: pipelines ficam para a primeira abertura do jogo',
+                'WARNING lego_dimensions not found: pipelines are left for the first game start'), flush=True)
         return
     label = T('criando os pipelines Vulkan no cache do driver', 'building the Vulkan pipelines into the driver cache')
     progress(start, label)
     cmd_extra = []
     if args.prever:  # receitas previstas para os pares que ninguem jogou ainda (prever_pipelines.py, segundos)
-        guess_cmd = [sys.executable, '-u', os.path.join(ROOT, 'tools', 'setup', 'prever_pipelines.py'), '--root', ROOT, '--app0', args.app0]
+        guess_cmd = [sys.executable, '-u', os.path.join(REPO_ROOT, 'tools', 'setup', 'prever_pipelines.py'), '--root', ROOT, '--app0', args.app0]
         if args.addcont and os.path.isdir(args.addcont):  # Fase 78: os materiais vem dos .DAT do jogo, da atualizacao e das DLCs
             guess_cmd += ['--addcont', args.addcont]
         if args.patch:
@@ -216,7 +230,7 @@ def prewarm(args, start, end):
         for line in (guess.stdout + guess.stderr).strip().splitlines()[-3:]:
             print(line, flush=True)
         cmd_extra = ['--prewarm-predicted']
-    cmd = [exe, '--prewarm-only', '--app0', args.app0] + cmd_extra
+    cmd = [exe, '--prewarm-only', '--root', ROOT, '--app0', args.app0] + cmd_extra
     if args.addcont and os.path.isdir(args.addcont):
         cmd += ['--addcont', args.addcont]
     if args.patch:
@@ -257,6 +271,7 @@ def prewarm(args, start, end):
 
 def main():
     ap = argparse.ArgumentParser()
+    ap.add_argument('--root', default='', help='data root folder (default: repo root)')
     ap.add_argument('--app0', required=True)
     ap.add_argument('--addcont', default='')
     ap.add_argument('--patch', default='', help='separate update folder (default: auto-detect matching CUSA01176-patch / CUSA00935-patch)')
@@ -269,10 +284,14 @@ def main():
                          '~1.5 min more and about +0.6 GB of RAM in game; halves the first-visit pipeline misses)')
     ap.add_argument('--sem-prever', dest='prever', action='store_false', help='skip the predicted pipelines')
     args = ap.parse_args()
+    global ROOT
+    if args.root:
+        ROOT = os.path.abspath(args.root)
+        os.environ['LD_DATA_ROOT'] = ROOT
     t0 = time.time()
     progress(1, T('conferindo o jogo', 'checking the game'))
     if not args.patch:  # Fase 58
-        sys.path.insert(0, os.path.join(ROOT, 'tools', 'nu2_shader_extractor'))
+        sys.path.insert(0, os.path.join(REPO_ROOT, 'tools', 'nu2_shader_extractor'))
         import nu2dat
         args.patch = nu2dat.find_patch(args.app0)
     check_game(args.app0, args.patch)
@@ -284,7 +303,8 @@ def main():
     progress(3, T('convertendo o eboot.bin', 'converting eboot.bin'))
     convert_eboot(args.app0, args.patch)
     progress(4, T('montando os icones dos botoes de cada controle', 'building the button icons for each controller'))  # Fase 62
-    icons = subprocess.run([sys.executable, '-u', os.path.join(ROOT, 'tools', 'setup', 'botoes.py'), '--app0', args.app0] +
+    icons = subprocess.run([sys.executable, '-u', os.path.join(REPO_ROOT, 'tools', 'setup', 'botoes.py'), '--app0', args.app0,
+                            '--out', os.path.join(ROOT, 'assets', 'buttons')] +
                            (['--patch', args.patch] if args.patch else []), cwd=ROOT, capture_output=True, text=True, encoding='utf-8',
                            errors='replace')
     if icons.returncode != 0:

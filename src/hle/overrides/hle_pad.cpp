@@ -30,10 +30,14 @@
 #include <string>
 #include <vector>
 
+#ifdef _WIN32
 #include <windows.h>
-
 #include <xinput.h>
+#else
+#include <SDL3/SDL.h>
+#endif
 
+#include "common/platform.h"
 #include "runtime/multiplayer.h"
 #include "hle/overrides/hle_override.h"
 #include "hle/overrides/hle_pad_sdl.h"
@@ -135,12 +139,7 @@ constexpr u64 kPadTable = 0x2FB5710;    // 16 x {s32 userId, s32 handle, ScePadD
 constexpr u64 kEnterAssign = 0x2FB5890;
 
 bool Readable(u64 address, u64 size) {
-    MEMORY_BASIC_INFORMATION info;
-    if (!address || !VirtualQuery(reinterpret_cast<void*>(address), &info, sizeof(info))) {
-        return false;
-    }
-    const u64 region_end = reinterpret_cast<u64>(info.BaseAddress) + info.RegionSize;
-    return info.State == MEM_COMMIT && !(info.Protect & (PAGE_NOACCESS | PAGE_GUARD)) && address + size <= region_end;
+    return platform::IsMemoryReadable(address, size);
 }
 
 template <typename T>
@@ -247,6 +246,7 @@ std::string ButtonList(u32 buttons) {
 
 bool g_stick_log = false; // --stick-log
 
+#ifdef _WIN32
 // Eixo do XInput (-32768..32767, +Y para cima) -> eixo do Orbis (0..255, 0 = cima/esquerda).
 u8 Axis(SHORT value, bool invert) {
     int v = invert ? -static_cast<int>(value) - 1 : value;
@@ -291,10 +291,9 @@ void ReadXInput(Input& in, DWORD index = 0) {
     in.ly = Axis(state.Gamepad.sThumbLY, true);
     in.rx = Axis(state.Gamepad.sThumbRX, false);
     in.ry = Axis(state.Gamepad.sThumbRY, true);
-    // --stick-log: analogico esquerdo fora da zona morta (no maximo duas linhas por segundo)
     if (g_stick_log && (in.lx > 150 || in.lx < 100 || in.ly > 150 || in.ly < 100)) {
-        static ULONGLONG last = 0;
-        const ULONGLONG now = GetTickCount64();
+        static u64 last = 0;
+        const u64 now = platform::TickMs();
         if (now - last >= 500) {
             last = now;
             std::printf("[PAD] left stick: LeftX %u LeftY %u (XInput %d, %d) buttons 0x%04x\n", in.lx, in.ly, state.Gamepad.sThumbLX,
@@ -306,19 +305,27 @@ void ReadXInput(Input& in, DWORD index = 0) {
 bool Key(int vk) {
     return (GetAsyncKeyState(vk) & 0x8000) != 0;
 }
+#else
+void ReadXInput(Input&, u32 = 0) {}
+
+bool Key(int scancode) {
+    return padsdl::IsKeyDown(scancode);
+}
+#endif
 
 // Tecla que ja estava apertada quando a janela ganhou o foco (o Enter que lancou o programa, um
 // Alt+Tab...) fica bloqueada ate ser solta: sem isto ela vira um toque fantasma no jogo.
 bool g_had_focus = false;
-bool g_blocked[256] = {};
+bool g_blocked[512] = {};
 
-bool FreshKey(int vk) {
-    const bool down = Key(vk);
-    if (g_blocked[vk]) {
+bool FreshKey(int code) {
+    if (code <= 0 || code >= 512) return false;
+    const bool down = Key(code);
+    if (g_blocked[code]) {
         if (down) {
             return false;
         }
-        g_blocked[vk] = false;
+        g_blocked[code] = false;
     }
     return down;
 }
@@ -334,21 +341,29 @@ void ReadKeyboard(Input& in, bool player1 = true) {
     }
     if (!g_had_focus) {
         g_had_focus = true;
-        for (int vk = 1; vk < 256; ++vk) {
-            g_blocked[vk] = Key(vk); // tambem descarta o bit "apertada desde a ultima consulta"
+        for (int k = 1; k < 512; ++k) {
+            g_blocked[k] = Key(k);
         }
     }
     const struct {
-        int vk;
+        int key;
         u32 orbis;
     } map[] = {
+#ifdef _WIN32
         {VK_RETURN, kOptions}, {VK_SPACE, kCross}, {VK_ESCAPE, kCircle}, {'X', kSquare}, {'Y', kTriangle},
         {VK_UP, kUp},          {VK_RIGHT, kRight}, {VK_DOWN, kDown},     {VK_LEFT, kLeft},
         {'Q', kL1},            {'E', kR1},         {'1', kL2},           {'3', kR2},     {VK_TAB, kTouchPad},
+#else
+        {SDL_SCANCODE_RETURN, kOptions}, {SDL_SCANCODE_SPACE, kCross}, {SDL_SCANCODE_ESCAPE, kCircle},
+        {SDL_SCANCODE_X, kSquare},       {SDL_SCANCODE_Y, kTriangle},
+        {SDL_SCANCODE_UP, kUp},          {SDL_SCANCODE_RIGHT, kRight}, {SDL_SCANCODE_DOWN, kDown},
+        {SDL_SCANCODE_LEFT, kLeft},      {SDL_SCANCODE_Q, kL1},        {SDL_SCANCODE_E, kR1},
+        {SDL_SCANCODE_1, kL2},           {SDL_SCANCODE_3, kR2},        {SDL_SCANCODE_TAB, kTouchPad},
+#endif
     };
     bool any = false;
     for (const auto& m : map) {
-        if (FreshKey(m.vk)) {
+        if (FreshKey(m.key)) {
             in.buttons |= m.orbis;
             any = true;
         }
@@ -360,16 +375,22 @@ void ReadKeyboard(Input& in, bool player1 = true) {
         in.r2 = 255;
     }
     // WASD = analogico esquerdo, IJKL = direito
-    if (FreshKey('A')) in.lx = 0x00;
-    if (FreshKey('D')) in.lx = 0xFF;
-    if (FreshKey('W')) in.ly = 0x00;
-    if (FreshKey('S')) in.ly = 0xFF;
-    if (FreshKey('J')) in.rx = 0x00;
-    if (FreshKey('L')) in.rx = 0xFF;
-    if (FreshKey('I')) in.ry = 0x00;
-    if (FreshKey('K')) in.ry = 0xFF;
-    for (const int vk : {'A', 'D', 'W', 'S', 'J', 'L', 'I', 'K'}) {
-        any = any || (!g_blocked[vk] && Key(vk));
+#ifdef _WIN32
+    constexpr int kA = 'A', kD = 'D', kW = 'W', kS = 'S', kJ = 'J', kL = 'L', kI = 'I', kK = 'K';
+#else
+    constexpr int kA = SDL_SCANCODE_A, kD = SDL_SCANCODE_D, kW = SDL_SCANCODE_W, kS = SDL_SCANCODE_S;
+    constexpr int kJ = SDL_SCANCODE_J, kL = SDL_SCANCODE_L, kI = SDL_SCANCODE_I, kK = SDL_SCANCODE_K;
+#endif
+    if (FreshKey(kA)) in.lx = 0x00;
+    if (FreshKey(kD)) in.lx = 0xFF;
+    if (FreshKey(kW)) in.ly = 0x00;
+    if (FreshKey(kS)) in.ly = 0xFF;
+    if (FreshKey(kJ)) in.rx = 0x00;
+    if (FreshKey(kL)) in.rx = 0xFF;
+    if (FreshKey(kI)) in.ry = 0x00;
+    if (FreshKey(kK)) in.ry = 0xFF;
+    for (const int k : {kA, kD, kW, kS, kJ, kL, kI, kK}) {
+        any = any || (!g_blocked[k] && Key(k));
     }
     if (any && player1 && g_last_device.exchange(1) != 1) {
         log::Tagged("PAD", "t=%.1fs keyboard in use", Seconds());
@@ -555,6 +576,7 @@ bool SlotPresent(int slot) {
     if (padsdl::Count() > 0) {
         return false;
     }
+#ifdef _WIN32
     static std::mutex mutex;
     static bool present[padsdl::kSlots] = {};
     static double next_check[padsdl::kSlots] = {};
@@ -566,6 +588,9 @@ bool SlotPresent(int slot) {
         next_check[slot] = now + 2.0;
     }
     return present[slot];
+#else
+    return false;
+#endif
 }
 
 // Jogadores 2 a 4: so o controle da propria vaga (o teclado, os roteiros e o portal sao do jogador 1).
@@ -586,7 +611,7 @@ bool ReadOtherPlayer(int slot, Input& in) {
         in.l2 = sdl.l2;
         in.r2 = sdl.r2;
     } else if (padsdl::Count() == 0) {
-        ReadXInput(in, static_cast<DWORD>(slot));
+        ReadXInput(in, static_cast<u32>(slot));
     }
     if (slot == 1) {
         if (g_keyboard_player.load() == 1) {
@@ -607,9 +632,14 @@ HLE_OVERRIDE(scePadInit);
 HLE_IMPL(int, scePadOpen, int user_id, int type, int index, const void* param) {
     // Fase 61: usuarios 1 a 4 (co-op local), um controle cada; o handle e o proprio id do usuario
     const int result = (user_id >= kUserId && user_id < kUserId + padsdl::kSlots && index == 0) ? user_id : kPadErrorInvalidArg;
+#ifdef _WIN32
     XINPUT_STATE state{};
     HLE_TRACE("user=%d type=%d index=%d -> %d (XInput controller %s; keyboard when window focused)", user_id, type,
               index, result, XInputGetState(0, &state) == ERROR_SUCCESS ? "detectado" : "not detected");
+#else
+    HLE_TRACE("user=%d type=%d index=%d -> %d (SDL3 controllers: %d; keyboard when window focused)", user_id, type,
+              index, result, padsdl::Count());
+#endif
     return result;
 }
 HLE_OVERRIDE(scePadOpen);
@@ -677,8 +707,8 @@ HLE_IMPL(int, scePadReadState, int handle, PadData* data, u64 guest_rbp) {
         in.l2 = sdl.l2;
         in.r2 = sdl.r2;
         if (g_stick_log && (in.lx > 150 || in.lx < 100 || in.ly > 150 || in.ly < 100)) {
-            static ULONGLONG last = 0;
-            const ULONGLONG now = GetTickCount64();
+            static u64 last = 0;
+            const u64 now = platform::TickMs();
             if (now - last >= 500) {
                 last = now;
                 std::printf("[PAD] left stick (SDL): LeftX %u LeftY %u buttons 0x%05x\n", in.lx, in.ly, in.buttons);
@@ -699,8 +729,8 @@ HLE_IMPL(int, scePadReadState, int handle, PadData* data, u64 guest_rbp) {
     static bool select_down = false;
     static bool select_hold_fired = false;
     static bool select_wait_release = false;
-    static ULONGLONG select_press_ms = 0;
-    constexpr ULONGLONG kSelectHoldMs = 350;
+    static u64 select_press_ms = 0;
+    constexpr u64 kSelectHoldMs = 350;
     const bool toypad_owned = videoout::ToypadOwnsInput();
     const bool catalog_button = (in.buttons & kTouchPad) != 0;
     const bool sdl_tapped = padsdl::ConsumeCatalogTap();
@@ -715,7 +745,7 @@ HLE_IMPL(int, scePadReadState, int handle, PadData* data, u64 guest_rbp) {
             in.buttons &= ~kTouchPad;
         }
     } else if (pad_allowed && videoout::HasToypadCatalog()) {
-        const ULONGLONG now_ms = GetTickCount64();
+        const u64 now_ms = platform::TickMs();
         if (catalog_button) {
             if (!select_down) {
                 select_down = true;
@@ -878,10 +908,12 @@ HLE_IMPL(int, scePadSetVibration, int handle, const u8* params) {
     }
     if (params) {
         const int slot = handle - kPadHandle; // Fase 61: o controle do proprio jogador
+#ifdef _WIN32
         XINPUT_VIBRATION vibration{static_cast<WORD>(params[0] * 257), static_cast<WORD>(params[1] * 257)};
         if (padsdl::Count() == 0) {
             XInputSetState(static_cast<DWORD>(slot), &vibration);
         }
+#endif
         padsdl::Rumble(params[0], params[1], slot);
     }
     return err::OK;

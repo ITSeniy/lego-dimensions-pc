@@ -3,7 +3,9 @@
 #include <cmath>
 #include <cstring>
 
+#ifdef _WIN32
 #include <intrin.h>
+#endif
 
 #include "common/types.h"
 
@@ -74,6 +76,12 @@ inline double VaNextLongDouble(SysVVaList& v) {
 
 // `fixed_gp` = quantos parametros inteiros nomeados a funcao original tem (ex.: printf = 1).
 // Tem de ser expandida no corpo da propria funcao sysv: usa o endereco de retorno dela.
+#ifdef _WIN32
+#define HLE_VA_OVERFLOW_AREA() (static_cast<::u8*>(_AddressOfReturnAddress()) + 8)
+#else
+#define HLE_VA_OVERFLOW_AREA() (static_cast<::u8*>(__builtin_frame_address(0)) + 16)
+#endif
+
 #define HLE_VA_CAPTURE(ctx, fixed_gp)                                                              \
     ::hle::VaCapture ctx;                                                                          \
     do {                                                                                           \
@@ -87,6 +95,6 @@ inline double VaNextLongDouble(SysVVaList& v) {
         ctx.list.fp_offset = 48;                                                                   \
         /* O primeiro argumento de pilha fica logo acima do endereco de retorno. Nao serve */      \
         /* __builtin_frame_address: em alvo Win64 o LLVM nao garante rbp no topo do frame. */      \
-        ctx.list.overflow_arg_area = static_cast<::u8*>(_AddressOfReturnAddress()) + 8;            \
+        ctx.list.overflow_arg_area = HLE_VA_OVERFLOW_AREA();                                       \
         ctx.list.reg_save_area = reinterpret_cast<::u8*>(ctx.save);                                \
     } while (0)

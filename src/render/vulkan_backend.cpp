@@ -1,4 +1,5 @@
 #include "render/vulkan_backend.h"
+#include "common/platform.h"
 #include "common/simd.h"
 #include "render/fsr1_spv.h" // 1.9.1: AMD FidelityFX FSR 1, TAA e entradas dos upscalers (SPIR-V gerado)
 #include "render/hdr_spv.h"  // HDR nativo (tools/shaders/gerar_hdr.py)
@@ -26,15 +27,23 @@
 #include <type_traits>
 #include <vector>
 
+#ifdef _WIN32
 #include <windows.h>
 #include <dxgi1_6.h> // HDR nativo: estado do HDR do Windows e brilho maximo da tela (carregado em tempo de execucao)
-
 #include <io.h> // Fase 70: _commit
+#define VK_USE_PLATFORM_WIN32_KHR
+#else
+#include <dlfcn.h>
+#include <unistd.h>
+#include <x86intrin.h>
+#include <SDL3/SDL.h>
+#include <SDL3/SDL_vulkan.h>
+#endif
 
 #define VK_NO_PROTOTYPES
-#define VK_USE_PLATFORM_WIN32_KHR
 #include <vulkan/vulkan.h>
 
+#ifdef _WIN32
 // 1.9.1: AMD FSR 2 / 3 / 4 pela FFX API (externals/fidelityfx-sdk, DLLs assinadas carregadas em tempo de execucao)
 #ifndef _WINDOWS
 #define _WINDOWS 1
@@ -44,7 +53,20 @@
 #include "vk/ffx_api_vk.h"
 #include <xess/xess.h>
 #include <xess/xess_vk.h>
+#endif
 #include "render/ngx_vk_abi.h"
+
+namespace {
+inline std::FILE* OpenFilePath(const std::filesystem::path& p, const char* mode) {
+#ifdef _WIN32
+    wchar_t wmode[8] = {};
+    for (int i = 0; mode[i] && i < 7; ++i) wmode[i] = static_cast<wchar_t>(mode[i]);
+    return _wfopen(p.c_str(), wmode);
+#else
+    return std::fopen(p.c_str(), mode);
+#endif
+}
+} // namespace
 
 namespace render {
 
@@ -69,12 +91,17 @@ PFN_vkSetHdrMetadataEXT g_set_hdr_metadata = nullptr; // VK_EXT_hdr_metadata (op
 
 // ----------------------- funcoes do Vulkan, carregadas da DLL -----------------------
 #define VK_GLOBAL_FUNCTIONS(X) X(vkCreateInstance) X(vkEnumerateInstanceLayerProperties) X(vkEnumerateInstanceExtensionProperties)
+#ifdef _WIN32
+#define VK_PLATFORM_INSTANCE_FUNCTIONS(X) X(vkCreateWin32SurfaceKHR)
+#else
+#define VK_PLATFORM_INSTANCE_FUNCTIONS(X)
+#endif
 #define VK_INSTANCE_FUNCTIONS(X)                                                                   \
     X(vkDestroyInstance) X(vkEnumeratePhysicalDevices) X(vkGetPhysicalDeviceProperties)            \
     X(vkGetPhysicalDeviceQueueFamilyProperties) X(vkEnumerateDeviceExtensionProperties)            \
     X(vkGetPhysicalDeviceSurfaceSupportKHR) X(vkGetPhysicalDeviceSurfaceCapabilitiesKHR)           \
     X(vkGetPhysicalDeviceSurfaceFormatsKHR) X(vkGetPhysicalDeviceSurfacePresentModesKHR)           \
-    X(vkCreateWin32SurfaceKHR) X(vkDestroySurfaceKHR) X(vkCreateDevice) X(vkGetDeviceProcAddr)       \
+    VK_PLATFORM_INSTANCE_FUNCTIONS(X) X(vkDestroySurfaceKHR) X(vkCreateDevice) X(vkGetDeviceProcAddr) \
     X(vkGetPhysicalDeviceMemoryProperties) X(vkGetPhysicalDeviceFeatures2) X(vkGetPhysicalDeviceProperties2) X(vkGetPhysicalDeviceMemoryProperties2)
 #define VK_DEVICE_FUNCTIONS(X)                                                                     \
     X(vkDestroyDevice) X(vkGetDeviceQueue) X(vkDeviceWaitIdle) X(vkCreateSwapchainKHR)             \
@@ -163,8 +190,13 @@ struct State {
     std::mutex mutex;
     bool active = false;
     std::string error;
+#ifdef _WIN32
     HMODULE library = nullptr;
     HWND hwnd = nullptr;
+#else
+    void* library = nullptr;
+    void* hwnd = nullptr;
+#endif
 
     VkInstance instance = VK_NULL_HANDLE;
     VkSurfaceKHR surface = VK_NULL_HANDLE;
@@ -628,6 +660,7 @@ bool Fail(const char* what, VkResult result = VK_SUCCESS) {
 }
 
 bool LoadLibraryAndGlobals() {
+#ifdef _WIN32
     g.library = LoadLibraryA("vulkan-1.dll");
     if (!g.library) {
         return Fail("vulkan-1.dll not found (graphics driver lacks Vulkan support?)");
@@ -636,6 +669,19 @@ bool LoadLibraryAndGlobals() {
     if (!vk.vkGetInstanceProcAddr) {
         return Fail("vkGetInstanceProcAddr missing from vulkan-1.dll");
     }
+#else
+    g.library = dlopen("libvulkan.so.1", RTLD_NOW | RTLD_LOCAL);
+    if (!g.library) {
+        g.library = dlopen("libvulkan.so", RTLD_NOW | RTLD_LOCAL);
+    }
+    if (!g.library) {
+        return Fail("libvulkan.so.1 not found (graphics driver lacks Vulkan support?)");
+    }
+    vk.vkGetInstanceProcAddr = reinterpret_cast<PFN_vkGetInstanceProcAddr>(dlsym(g.library, "vkGetInstanceProcAddr"));
+    if (!vk.vkGetInstanceProcAddr) {
+        return Fail("vkGetInstanceProcAddr missing from libvulkan.so.1");
+    }
+#endif
 #define LOAD(name) vk.name = reinterpret_cast<PFN_##name>(vk.vkGetInstanceProcAddr(nullptr, #name));
     VK_GLOBAL_FUNCTIONS(LOAD)
 #undef LOAD
@@ -658,7 +704,11 @@ VKAPI_ATTR VkBool32 VKAPI_CALL DebugCallback(VkDebugUtilsMessageSeverityFlagBits
                     "only log)\n",
                     data->pMessageIdName ? data->pMessageIdName : "?", data->pMessage ? data->pMessage : "");
         std::fflush(stdout);
+#ifdef _WIN32
         TerminateProcess(GetCurrentProcess(), 70);
+#else
+        _exit(70);
+#endif
     }
     if (count <= 3) {
         std::printf("[VK-VALIDATION] %s %s: %.1400s\n", error ? "ERROR" : "aviso", data->pMessageIdName ? data->pMessageIdName : "?",
@@ -673,6 +723,7 @@ VKAPI_ATTR VkBool32 VKAPI_CALL DebugCallback(VkDebugUtilsMessageSeverityFlagBits
 
 void DestroyUpscalerContexts();
 
+#ifdef _WIN32
 struct XessApi {
     bool tried = false, ok = false;
     HMODULE module = nullptr;
@@ -730,16 +781,28 @@ bool LoadXessApi() {
     g_xess_api.ok = true;
     return true;
 }
+#else
+struct XessApi { bool tried = true, ok = false; } g_xess_api;
+bool g_xess_device_ready = false;
+std::atomic<bool> g_xess_wanted{false};
+std::atomic<bool> g_xess_native{false};
+bool LoadXessApi() { return false; }
+#endif
 
-// ---- NVIDIA DLSS 4 (Vulkan, dynamic _nvngx.dll + optional nvngx_dlss.dll beside exe) ----
+// ---- NVIDIA DLSS 4 (Vulkan, dynamic _nvngx.dll / libnvidia-ngx.so.1 + nvngx_dlss.dll / libnvidia-ngx-dlss.so) ----
 constexpr const char* kDlssProjectId = "f4a7c820-6e31-4c9a-9b12-8a7e5c3d1f01";
 
 struct DlssApi {
     bool tried = false, ok = false, ngx_inited = false;
+#ifdef _WIN32
     HMODULE module = nullptr;
-    std::wstring dll_dir;
+#else
+    void* module = nullptr;
+#endif
+    std::vector<std::wstring> search_dirs;
     std::wstring data_dir;
-    const wchar_t* search_paths[1]{};
+    const wchar_t* search_paths[8]{};
+    unsigned int search_path_count = 0;
     ngx::PfnRequiredExtensions RequiredExtensions = nullptr;
     ngx::PfnGetFeatureInstanceExtensions GetInstExts = nullptr;
     ngx::PfnGetFeatureDeviceExtensions GetDevExts = nullptr;
@@ -761,7 +824,7 @@ bool g_dlss_device_ready = false;
 std::atomic<bool> g_dlss_wanted{false};
 std::atomic<bool> g_dlss_native{false};
 
-void __cdecl DlssLogCallback(const char* message, ngx::LoggingLevel level, ngx::Feature) {
+void NGX_CALL DlssLogCallback(const char* message, ngx::LoggingLevel level, ngx::Feature) {
     static u32 count = 0;
     if (!message || !message[0]) return;
     if (level == ngx::kLogVerbose) return;
@@ -772,9 +835,14 @@ void __cdecl DlssLogCallback(const char* message, ngx::LoggingLevel level, ngx::
 
 void FillDlssCommonInfo(ngx::FeatureCommonInfo* out) {
     *out = ngx::FeatureCommonInfo{};
-    g_dlss_api.search_paths[0] = g_dlss_api.dll_dir.c_str();
-    out->path_list_info.path = g_dlss_api.search_paths;
-    out->path_list_info.length = 1;
+    g_dlss_api.search_path_count = 0;
+    for (const auto& dir : g_dlss_api.search_dirs) {
+        if (g_dlss_api.search_path_count < std::size(g_dlss_api.search_paths)) {
+            g_dlss_api.search_paths[g_dlss_api.search_path_count++] = dir.c_str();
+        }
+    }
+    out->path_list_info.path = g_dlss_api.search_path_count ? g_dlss_api.search_paths : nullptr;
+    out->path_list_info.length = g_dlss_api.search_path_count;
     out->logging_info.logging_callback = DlssLogCallback;
     out->logging_info.minimum_logging_level = ngx::kLogOn;
     out->logging_info.disable_other_logging_sinks = true;
@@ -795,6 +863,8 @@ bool LoadDlssApi() {
         return g_dlss_api.ok;
     }
     g_dlss_api.tried = true;
+    std::error_code ec;
+#ifdef _WIN32
     wchar_t path[MAX_PATH * 2] = {};
     GetModuleFileNameW(nullptr, path, static_cast<DWORD>(std::size(path)));
     const std::filesystem::path exe_dir = std::filesystem::path(path).parent_path();
@@ -802,11 +872,10 @@ bool LoadDlssApi() {
     if (!std::filesystem::exists(dlss_dll)) {
         return false;
     }
-    g_dlss_api.dll_dir = exe_dir.wstring();
-    std::error_code ec;
+    g_dlss_api.search_dirs = {exe_dir.wstring()};
     const std::filesystem::path logs_dir = exe_dir / L"logs";
     std::filesystem::create_directories(logs_dir, ec);
-    g_dlss_api.data_dir = std::filesystem::exists(logs_dir) ? logs_dir.wstring() : g_dlss_api.dll_dir;
+    g_dlss_api.data_dir = std::filesystem::exists(logs_dir) ? logs_dir.wstring() : exe_dir.wstring();
 
     HMODULE mod = nullptr;
     HKEY key = nullptr;
@@ -833,6 +902,49 @@ bool LoadDlssApi() {
         fn = reinterpret_cast<std::decay_t<decltype(fn)>>(GetProcAddress(g_dlss_api.module, name));
         return fn != nullptr;
     };
+#else
+    std::filesystem::path exe_dir = std::filesystem::current_path(ec);
+    if (auto exe = std::filesystem::read_symlink("/proc/self/exe", ec); !ec && !exe.empty()) {
+        exe_dir = exe.parent_path();
+    }
+    auto add_search_dir = [&](const std::filesystem::path& p) {
+        std::error_code sec;
+        if (p.empty() || !std::filesystem::is_directory(p, sec)) return;
+        const std::wstring w = p.wstring();
+        if (std::find(g_dlss_api.search_dirs.begin(), g_dlss_api.search_dirs.end(), w) == g_dlss_api.search_dirs.end()) {
+            g_dlss_api.search_dirs.push_back(w);
+        }
+    };
+    if (const char* env_dir = std::getenv("LD_DLSS_DIR"); env_dir && env_dir[0]) {
+        add_search_dir(env_dir);
+    }
+    add_search_dir(exe_dir);
+    if (!GameSpirvDirectory().empty()) {
+        const std::filesystem::path root_dir = std::filesystem::path(GameSpirvDirectory()).parent_path().parent_path();
+        add_search_dir(root_dir / "build-linux");
+        add_search_dir(root_dir / "build");
+        add_search_dir(root_dir / "assets");
+    }
+    add_search_dir("/usr/lib");
+    add_search_dir("/usr/local/lib");
+
+    const std::filesystem::path logs_dir = exe_dir / "logs";
+    std::filesystem::create_directories(logs_dir, ec);
+    g_dlss_api.data_dir = std::filesystem::is_directory(logs_dir, ec) ? logs_dir.wstring() : std::filesystem::path("/tmp").wstring();
+
+    void* mod = dlopen("libnvidia-ngx.so.1", RTLD_NOW | RTLD_LOCAL);
+    if (!mod) {
+        mod = dlopen("libnvidia-ngx.so", RTLD_NOW | RTLD_LOCAL);
+    }
+    if (!mod) {
+        return false;
+    }
+    g_dlss_api.module = mod;
+    auto load = [&](auto& fn, const char* name) -> bool {
+        fn = reinterpret_cast<std::decay_t<decltype(fn)>>(dlsym(g_dlss_api.module, name));
+        return fn != nullptr;
+    };
+#endif
     load(g_dlss_api.RequiredExtensions, "NVSDK_NGX_VULKAN_RequiredExtensions");
     load(g_dlss_api.GetInstExts, "NVSDK_NGX_VULKAN_GetFeatureInstanceExtensionRequirements");
     load(g_dlss_api.GetDevExts, "NVSDK_NGX_VULKAN_GetFeatureDeviceExtensionRequirements");
@@ -854,12 +966,20 @@ bool LoadDlssApi() {
     const bool has_core = has_init && has_create && g_dlss_api.GetCapParams && g_dlss_api.AllocParams &&
                           g_dlss_api.DestroyParams && g_dlss_api.ReleaseFeature && g_dlss_api.EvaluateFeature;
     if (!has_core) {
-        std::printf("[DLSS] _nvngx.dll missing required Vulkan exports\n");
+        std::printf("[DLSS] NVIDIA NGX Core missing required Vulkan exports\n");
+#ifdef _WIN32
         FreeLibrary(g_dlss_api.module);
+#else
+        dlclose(g_dlss_api.module);
+#endif
         g_dlss_api.module = nullptr;
         return false;
     }
+#ifdef _WIN32
     std::printf("[DLSS] NVIDIA NGX Core (_nvngx.dll) + nvngx_dlss.dll loaded\n");
+#else
+    std::printf("[DLSS] NVIDIA NGX Core (libnvidia-ngx.so.1) loaded\n");
+#endif
     g_dlss_api.ok = true;
     return true;
 }
@@ -895,7 +1015,11 @@ bool InitDlssDevice() {
         g_dlss_api.DestroyParams(cap);
     }
     if (!available) {
+#ifdef _WIN32
         std::printf("[DLSS] NGX initialized but DLSS SuperSampling is unavailable on this GPU/driver\n");
+#else
+        std::printf("[DLSS] NGX initialized but DLSS SuperSampling is unavailable (place libnvidia-ngx-dlss.so.* beside binary or set LD_DLSS_DIR)\n");
+#endif
         g_dlss_device_ready = false;
         return false;
     }
@@ -906,7 +1030,12 @@ bool InitDlssDevice() {
 void ShutdownDlssDevice() {
     if (g_dlss_api.ngx_inited && g.device) {
         if (g_dlss_api.Shutdown1) {
+#ifdef _WIN32
             g_dlss_api.Shutdown1(g.device);
+#else
+            uint32_t remaining = 0;
+            g_dlss_api.Shutdown1(g.device, &remaining);
+#endif
         } else if (g_dlss_api.Shutdown) {
             g_dlss_api.Shutdown();
         }
@@ -919,7 +1048,7 @@ bool CreateInstance() {
     app.pApplicationName = "LEGO Dimensions PC";
     app.pEngineName = "lego-dimensions-pc";
     app.apiVersion = VK_API_VERSION_1_3; // os modulos do jogo usam recursos do Vulkan 1.2 / 1.3
-    std::vector<const char*> extensions = {VK_KHR_SURFACE_EXTENSION_NAME, VK_KHR_WIN32_SURFACE_EXTENSION_NAME};
+    std::vector<const char*> extensions;
     auto add_ext = [&](const char* name) {
         if (!name) return;
         for (const char* e : extensions) {
@@ -927,6 +1056,18 @@ bool CreateInstance() {
         }
         extensions.push_back(name);
     };
+#ifdef _WIN32
+    add_ext(VK_KHR_SURFACE_EXTENSION_NAME);
+    add_ext(VK_KHR_WIN32_SURFACE_EXTENSION_NAME);
+#else
+    add_ext(VK_KHR_SURFACE_EXTENSION_NAME);
+    Uint32 sdl_ext_count = 0;
+    if (const char* const* sdl_exts = SDL_Vulkan_GetInstanceExtensions(&sdl_ext_count)) {
+        for (Uint32 i = 0; i < sdl_ext_count; ++i) {
+            add_ext(sdl_exts[i]);
+        }
+    }
+#endif
     if (LoadDlssApi()) {
         std::vector<VkExtensionProperties> avail;
         if (vk.vkEnumerateInstanceExtensionProperties) {
@@ -964,6 +1105,7 @@ bool CreateInstance() {
             }
         }
     }
+#ifdef _WIN32
     if (LoadXessApi() && g_xess_api.VKGetRequiredInstanceExtensions) {
         u32 x_cnt = 0;
         const char* const* x_exts = nullptr;
@@ -991,6 +1133,7 @@ bool CreateInstance() {
             }
         }
     }
+#endif
     if (vk.vkEnumerateInstanceExtensionProperties) { // HDR nativo: espacos de cor HDR10 / scRGB no swapchain
         u32 count = 0;
         vk.vkEnumerateInstanceExtensionProperties(nullptr, &count, nullptr);
@@ -1051,12 +1194,23 @@ bool CreateInstance() {
     return complete ? true : Fail("Vulkan instance function missing");
 }
 
-bool CreateSurface(HWND hwnd) {
+bool CreateSurface(void* hwnd) {
+#ifdef _WIN32
     VkWin32SurfaceCreateInfoKHR info{VK_STRUCTURE_TYPE_WIN32_SURFACE_CREATE_INFO_KHR};
     info.hinstance = GetModuleHandleA(nullptr);
-    info.hwnd = hwnd;
+    info.hwnd = static_cast<HWND>(hwnd);
     const VkResult result = vk.vkCreateWin32SurfaceKHR(g.instance, &info, nullptr, &g.surface);
     return result == VK_SUCCESS ? true : Fail("vkCreateWin32SurfaceKHR", result);
+#else
+    if (!hwnd) {
+        return Fail("SDL_Vulkan_CreateSurface: null window");
+    }
+    if (!SDL_Vulkan_CreateSurface(static_cast<SDL_Window*>(hwnd), g.instance, nullptr, &g.surface)) {
+        const std::string err = std::string("SDL_Vulkan_CreateSurface: ") + SDL_GetError();
+        return Fail(err.c_str());
+    }
+    return true;
+#endif
 }
 
 // GPU discreta de preferencia; tem de ter fila grafica que apresente na superficie e a
@@ -1308,6 +1462,8 @@ bool CreateDevice() {
     const auto want_eds3_clean = want_eds3;
     const auto want_fault_clean = want_fault;
     g_xess_device_ready = false;
+    g_dlss_device_ready = false;
+#ifdef _WIN32
     const bool allow_xess_device = !(vendor == 0x1002 && g.gpl);
     if (!allow_xess_device && g_xess_api.ok) {
         std::printf("[XESS] skipped device features on AMD while GPL is forced on (use GPL=Auto/Off for live Intel XeSS)\n");
@@ -1340,6 +1496,7 @@ bool CreateDevice() {
             extensions.resize(base_ext_count);
         }
     }
+#endif
     g_dlss_device_ready = false;
     if (vendor == 0x10DE && g_dlss_api.ok) {
         const size_t pre_dlss_ext_count = extensions.size();
@@ -1461,12 +1618,13 @@ std::atomic<bool> g_no_vsync{false};         // 1.9.1: --no-vsync -> IMMEDIATE (
 
 // HDR nativo: a tela da janela esta com o HDR do Windows ligado, e qual brilho maximo ela informa (EDID)? O DXGI e
 // carregado em tempo de execucao (so para perguntar). *known = false: nao deu para saber (vale o que o driver oferece).
-void QueryDisplayHdr(HWND hwnd, bool* known, bool* enabled, float* peak) {
+void QueryDisplayHdr(void* hwnd, bool* known, bool* enabled, float* peak) {
     *known = false;
     *enabled = false;
     *peak = 0.0f;
+#ifdef _WIN32
     static const HMODULE dxgi = LoadLibraryW(L"dxgi.dll");
-    const HMONITOR monitor = hwnd ? MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) : nullptr;
+    const HMONITOR monitor = hwnd ? MonitorFromWindow(static_cast<HWND>(hwnd), MONITOR_DEFAULTTONEAREST) : nullptr;
     using CreateFactory = HRESULT(WINAPI*)(REFIID, void**);
     const auto create = dxgi ? reinterpret_cast<CreateFactory>(GetProcAddress(dxgi, "CreateDXGIFactory1")) : nullptr;
     IDXGIFactory1* factory = nullptr;
@@ -1491,6 +1649,9 @@ void QueryDisplayHdr(HWND hwnd, bool* known, bool* enabled, float* peak) {
         adapter->Release();
     }
     factory->Release();
+#else
+    (void)hwnd;
+#endif
 }
 
 // HDR nativo: brilho maximo e medio informados para a tela (a tela pode ajustar o proprio mapeamento a eles).
@@ -1522,6 +1683,7 @@ bool CreateSwapchain() {
     }
     VkExtent2D extent = caps.currentExtent;
     if (extent.width == 0xFFFFFFFFu) {
+#ifdef _WIN32
         RECT client_rc{};
         if (g.hwnd && GetClientRect(static_cast<HWND>(g.hwnd), &client_rc) && (client_rc.right > client_rc.left) && (client_rc.bottom > client_rc.top)) {
             extent.width = static_cast<u32>(client_rc.right - client_rc.left);
@@ -1530,6 +1692,16 @@ bool CreateSwapchain() {
             extent.width = 1920;
             extent.height = 1080;
         }
+#else
+        int pw = 0, ph = 0;
+        if (g.hwnd && SDL_GetWindowSizeInPixels(static_cast<SDL_Window*>(g.hwnd), &pw, &ph) && pw > 0 && ph > 0) {
+            extent.width = static_cast<u32>(pw);
+            extent.height = static_cast<u32>(ph);
+        } else {
+            extent.width = 1920;
+            extent.height = 1080;
+        }
+#endif
     }
     extent.width = std::clamp<u32>(extent.width, caps.minImageExtent.width, caps.maxImageExtent.width);
     extent.height = std::clamp<u32>(extent.height, caps.minImageExtent.height, caps.maxImageExtent.height);
@@ -1612,7 +1784,17 @@ bool CreateSwapchain() {
 
     VkSwapchainCreateInfoKHR info{VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR};
     info.surface = g.surface;
+#ifdef _WIN32
     info.minImageCount = std::max<u32>(caps.minImageCount + 1, 3u);
+#else
+    // On Wayland/NVIDIA, MAILBOX/IMMEDIATE with 3 images + 2 frames in flight can stall vkAcquireNextImageKHR
+    // on VBlank because the compositor holds scanout + latched mailbox buffer. Request 4 images when allowed.
+    const u32 desired_images =
+        (g.present_mode == VK_PRESENT_MODE_MAILBOX_KHR || g.present_mode == VK_PRESENT_MODE_IMMEDIATE_KHR)
+            ? std::max<u32>(caps.minImageCount + 2, 4u)
+            : std::max<u32>(caps.minImageCount + 1, 3u);
+    info.minImageCount = desired_images;
+#endif
     if (caps.maxImageCount && info.minImageCount > caps.maxImageCount) {
         info.minImageCount = caps.maxImageCount;
     }
@@ -2591,7 +2773,7 @@ bool CreateTempStaging(u64 bytes, State::TempStaging* temp, void** mapped) {
     const VkResult res = (type == ~0u) ? VK_ERROR_FEATURE_NOT_PRESENT : vk.vkAllocateMemory(g.device, &allocate, nullptr, &temp->memory);
     const double ms_alloc = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_alloc).count();
     std::printf("[DIAG-MEM] thread=%lu CreateTempStaging alloc=%.2f MiB type=%u took=%.2f ms (res=%d)\n",
-                GetCurrentThreadId(), static_cast<double>(requirements.size) / (1024.0 * 1024.0), type, ms_alloc, res);
+                static_cast<unsigned long>(platform::CurrentTid()), static_cast<double>(requirements.size) / (1024.0 * 1024.0), type, ms_alloc, res);
     if (res != VK_SUCCESS ||
         vk.vkBindBufferMemory(g.device, temp->buffer, temp->memory, 0) != VK_SUCCESS ||
         vk.vkMapMemory(g.device, temp->memory, 0, bytes, 0, mapped) != VK_SUCCESS) {
@@ -2827,7 +3009,7 @@ bool PoolAllocate(const VkMemoryRequirements& requirements, u32 type, u32* chunk
     const VkResult res_chunk = vk.vkAllocateMemory(g.device, &allocate, nullptr, &chunk.memory);
     const double ms_chunk = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_chunk).count();
     std::printf("[DIAG-MEM] thread=%lu PoolAllocate chunk=128 MiB type=%u took=%.2f ms (res=%d)\n",
-                GetCurrentThreadId(), type, ms_chunk, res_chunk);
+                static_cast<unsigned long>(platform::CurrentTid()), type, ms_chunk, res_chunk);
     if (res_chunk != VK_SUCCESS) {
         return false;
     }
@@ -3180,7 +3362,7 @@ void CreatePipelineCache() {
     std::vector<u8> data;
     double check_ms = 0;
     const char* why = "no file";
-    if (std::FILE* f = _wfopen(PipelineCachePath().c_str(), L"rb")) {
+    if (std::FILE* f = OpenFilePath(PipelineCachePath(), "rb")) {
         PipelineCacheFileHeader header;
         const PipelineCacheFileHeader expected{0x4350444C, 2, g.properties.vendorID, g.properties.deviceID, g.properties.driverVersion};
         if (std::fread(&header, sizeof(header), 1, f) != 1 || header.magic != expected.magic ||
@@ -3267,18 +3449,35 @@ bool SavePipelineCacheFile(const char* reason) {
     header.checksum = simd::HashBuffer(data.data(), data.size());
     const std::filesystem::path path = PipelineCachePath();
     std::filesystem::path temp = path;
-    temp += L".novo";
+    temp += ".novo";
     bool ok = false;
-    if (std::FILE* f = _wfopen(temp.c_str(), L"wb")) {
+    if (std::FILE* f = OpenFilePath(temp, "wb")) {
         ok = std::fwrite(&header, sizeof(header), 1, f) == 1 && std::fwrite(data.data(), 1, data.size(), f) == data.size() && std::fflush(f) == 0 &&
+#ifdef _WIN32
              _commit(_fileno(f)) == 0;
+#else
+             fsync(fileno(f)) == 0;
+#endif
         ok = std::fclose(f) == 0 && ok;
     }
+#ifdef _WIN32
     ok = ok && MoveFileExW(temp.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH);
     if (!ok) {
         DeleteFileW(temp.c_str());
         g_vk_cache_new += created;
     }
+#else
+    if (ok) {
+        std::error_code ec;
+        std::filesystem::rename(temp, path, ec);
+        ok = !ec;
+    }
+    if (!ok) {
+        std::error_code ec;
+        std::filesystem::remove(temp, ec);
+        g_vk_cache_new += created;
+    }
+#endif
     g_vk_cache_saved_at = std::chrono::steady_clock::now();
     std::printf("[PIPELINE-CACHE] %s (%s): %.1f MB, %llu new pipelines since the last save, %.0f ms\n", ok ? "saved" : "NOT saved", reason,
                 data.size() / 1048576.0, static_cast<unsigned long long>(created),
@@ -3302,7 +3501,9 @@ void MaybeSavePipelineCache(bool prewarm_finished) {
     if (reason) {
         g_vk_cache_saving = true;
         std::thread([reason] {
+#ifdef _WIN32
             SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+#endif
             SavePipelineCacheFile(reason);
             g_vk_cache_saving = false;
         }).detach();
@@ -3612,7 +3813,7 @@ bool BindTargetMemory(VkImage image, VkDeviceMemory* memory, u32* pool_chunk = n
     const double ms_tgt = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_tgt).count();
     if (ms_tgt >= 0.5) {
         std::printf("[DIAG-MEM] thread=%lu BindTargetMemory size=%.2f MiB type=%u took=%.2f ms (res=%d)\n",
-                    GetCurrentThreadId(), static_cast<double>(requirements.size) / (1024.0 * 1024.0), type, ms_tgt, res_tgt);
+                    static_cast<unsigned long>(platform::CurrentTid()), static_cast<double>(requirements.size) / (1024.0 * 1024.0), type, ms_tgt, res_tgt);
     }
     if (res_tgt != VK_SUCCESS) {
         *memory = VK_NULL_HANDLE;
@@ -4347,7 +4548,7 @@ VkPipeline BuildGamePipeline(const GameDraw& draw, VkShaderModule vs, VkShaderMo
             g_gpl_stats.link_worst_ms = std::max(g_gpl_stats.link_worst_ms, ms);
             if (ms >= 1.0 || g_gpl_stats.links <= 12) {
                 std::printf("[DIAG-PIPE] thread=%lu GPL link: %.3f ms (hash=%016llx, ok=1)\n",
-                            GetCurrentThreadId(), ms, static_cast<unsigned long long>(draw.pair));
+                            static_cast<unsigned long>(platform::CurrentTid()), ms, static_cast<unsigned long long>(draw.pair));
             }
             return pipeline;
         }
@@ -4360,7 +4561,7 @@ VkPipeline BuildGamePipeline(const GameDraw& draw, VkShaderModule vs, VkShaderMo
     }
     const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
     std::printf("[DIAG-PIPE] thread=%lu Monolithic compile: %.3f ms (hash=%016llx, fast=%d, ok=%d)\n",
-                GetCurrentThreadId(), ms, static_cast<unsigned long long>(draw.pair), g_pipeline_flags != 0, pipeline != VK_NULL_HANDLE);
+                static_cast<unsigned long>(platform::CurrentTid()), ms, static_cast<unsigned long long>(draw.pair), g_pipeline_flags != 0, pipeline != VK_NULL_HANDLE);
     const TimedLock lock(g_lib_mutex);
     ++g_gpl_stats.monolithic;
     g_gpl_stats.monolithic_ms += ms;
@@ -4544,7 +4745,7 @@ void FlushLevelNotes() {
     g_level_written_at = std::chrono::steady_clock::now();
     g_level_writing = true;
     std::thread([lines = std::move(lines)] {
-        if (std::FILE* f = _wfopen(LevelsPath("pipeline_levels.txt").c_str(), L"a")) {
+        if (std::FILE* f = OpenFilePath(LevelsPath("pipeline_levels.txt"), "a")) {
             for (const std::string& line : lines) {
                 std::fputs(line.c_str(), f);
             }
@@ -4682,7 +4883,9 @@ void PipelineWorker() {
 }
 
 void UpgradeWorker() {
+#ifdef _WIN32
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_LOWEST);
+#endif
     for (;;) {
         PipelineJob job;
         {
@@ -4706,9 +4909,13 @@ void ProcessPipelineJob(PipelineJob job) {
         // Fase 59: so o pipeline que um frame espera roda na prioridade normal; versao otimizada (troca),
         // aquecimento e pedidos sem pressa ficam abaixo do normal e nao disputam a CPU com o jogo.
         const bool urgent = job.fast || (!job.upgrade && !job.prewarm) || job.priority; // Fase 72: area atual
+#ifdef _WIN32
         SetThreadPriority(GetCurrentThread(), urgent                             ? THREAD_PRIORITY_NORMAL
                                               : job.upgrade && UpgradeMode() == 1 ? THREAD_PRIORITY_LOWEST
                                                                                    : THREAD_PRIORITY_BELOW_NORMAL);
+#else
+        (void)urgent;
+#endif
         g_pipeline_flags = (job.fast || job.prewarm) ? VK_PIPELINE_CREATE_DISABLE_OPTIMIZATION_BIT : 0;
         // Fase 77: receita prevista = modulos so para este pipeline (no cache compartilhado, os ~100 mil pares
         // previstos levavam o Preparar a 17 GB de memoria); o cache do driver e por conteudo, nao por modulo
@@ -5039,7 +5246,7 @@ void WaitFramePipelines(double minimum_budget_ms = 0.0) {
         const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
         if (ms >= 1.0) {
             std::printf("[DIAG-PIPE-WAIT] thread=%lu frame waited=%.2f ms (budget=%.1f ms)\n",
-                        GetCurrentThreadId(), ms, budget);
+                        static_cast<unsigned long>(platform::CurrentTid()), ms, budget);
         }
         const TimedLock lock(g.mutex);
         g_sync_stats.total_ms += ms;
@@ -5445,7 +5652,11 @@ bool VulkanRenderer::Initialize(void* hwnd) {
     if (!g_enabled) {
         return Fail("Vulkan disabled (--no-vulkan)");
     }
+#ifdef _WIN32
     g.hwnd = static_cast<HWND>(hwnd);
+#else
+    g.hwnd = hwnd;
+#endif
     g.error.clear();
     const bool ok = (g.library || LoadLibraryAndGlobals()) && CreateInstance() && CreateSurface(g.hwnd) && PickPhysicalDevice() &&
                     CreateDevice() && CreateSwapchain() && CreateFrameObjects() && CreateGeometryObjects();
@@ -6552,10 +6763,12 @@ std::atomic<bool> g_ffx_native{false}; // FSR AA: mesmo sem ampliar (escala 100%
 
 struct FfxState {
     bool tried = false, ok = false, failed_context = false, needs_reactive = true;
+#ifdef _WIN32
     HMODULE module = nullptr;
     ffxFunctions fn{};
     ffxContext context = nullptr;
     VkDeviceContext device{};
+#endif
     u32 render_w = 0, render_h = 0, out_w = 0, out_h = 0;
     int wanted = 0, actual_major = 0;
     std::string version;
@@ -6571,6 +6784,7 @@ struct FfxState {
     u32 last_level = 0;
 } g_ffx;
 
+#ifdef _WIN32
 void FfxMessage(uint32_t type, const wchar_t* message) {
     static u32 count = 0;
     if (++count <= 40) {
@@ -6747,6 +6961,11 @@ bool EnsureFfxContext(u32 render_w, u32 render_h, u32 out_w, u32 out_h) {
                 g_ffx.needs_reactive ? "on" : "auto");
     return true;
 }
+#else
+bool LoadFfx() { return false; }
+int FfxMajor(const std::string&) { return 0; }
+void DestroyFfxContext() {}
+#endif
 
 bool EnsureFfxPipelines() {
     if (g_ffx.inputs) {
@@ -6790,6 +7009,7 @@ bool EnsureFfxPipelines() {
     return true;
 }
 
+#ifdef _WIN32
 FfxApiResource FfxImage(const OwnImage& image, u32 usage, u32 state) {
     FfxApiResource resource{};
     resource.resource = reinterpret_cast<void*>(image.image);
@@ -6804,6 +7024,7 @@ FfxApiResource FfxImage(const OwnImage& image, u32 usage, u32 state) {
     resource.description.usage = usage;
     return resource;
 }
+#endif
 
 bool PrepareTemporalInputs(State::RenderTarget* shown, bool reset_history, u32* out_depth_idx) {
     const VkImageUsageFlags input_usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
@@ -6886,6 +7107,7 @@ bool PrepareTemporalInputs(State::RenderTarget* shown, bool reset_history, u32* 
     return true;
 }
 
+#ifdef _WIN32
 // FSR 2 / 3 / 4: imagem do jogo (render) -> saida (out_w x out_h). Devolve a saida para a janela, ou falso.
 bool FfxPass(State::RenderTarget* shown, u32 out_w, u32 out_h, VkImageView* out_view, VkDescriptorSet* out_set) {
     const FrameTemporal& frame = g_frame_temporal;
@@ -6997,11 +7219,15 @@ bool FfxPass(State::RenderTarget* shown, u32 out_w, u32 out_h, VkImageView* out_
     *out_set = g_ffx.present_set[slot];
     return true;
 }
+#else
+bool FfxPass(State::RenderTarget*, u32, u32, VkImageView*, VkDescriptorSet*) { return false; }
+#endif
 
 std::atomic<u64> g_upscale_target{0};
 std::atomic<u64> g_presented_render_size{0};
 std::atomic<u64> g_configured_render_size{(1920ull << 32) | 1080u};
 
+#ifdef _WIN32
 struct XessRuntime {
     xess_context_handle_t context = nullptr;
     OwnImage output;
@@ -7200,6 +7426,16 @@ bool XessPass(State::RenderTarget* shown, u32 out_w, u32 out_h, VkImageView* out
     *out_set = g_xess.present_set[slot];
     return true;
 }
+#else
+struct XessState {
+    bool failed = false, reset = true;
+    OwnImage output;
+    VkDescriptorPool pool = VK_NULL_HANDLE;
+    VkDescriptorSet present_set[kMaxFramesInFlight]{};
+} g_xess;
+void DestroyXessContext() {}
+bool XessPass(State::RenderTarget*, u32, u32, VkImageView*, VkDescriptorSet*) { return false; }
+#endif
 
 struct DlssRuntime {
     ngx::Handle* handle = nullptr;
@@ -7802,7 +8038,7 @@ void GrabFlush() {
         // bruto (rapido; o script converte): cabecalho "LDGRAB largura altura bytes_por_pixel meio_float" + pixels
         char name[64];
         std::snprintf(name, sizeof(name), "%s_%03u.raw", names[i], g_grab.done);
-        FILE* f = _wfopen((g_grab.dir / name).c_str(), L"wb");
+        FILE* f = OpenFilePath(g_grab.dir / name, "wb");
         if (!f) {
             continue;
         }
@@ -8742,22 +8978,33 @@ bool VulkanRenderer::DrawFrame(u64 display_address, u64 pace_deadline_ns) {
     // refeito - a GPU nunca recebe uma espera que pode nao terminar. (Medido: 8 travadas em 24 partidas antes, 0 em 11.)
     VkResult result = VK_SUCCESS;
     VkResult ready = VK_SUCCESS;
+#ifdef _WIN32
+    const bool use_acq_fence = true;
+#else
+    // On Linux (especially NVIDIA Wayland), waiting synchronously on an acquire fence before command recording
+    // stalls the CPU on compositor VBlank (creating 6/12/18 ms sawtooth stutters). Let the GPU synchronize via
+    // image_available semaphore at vkQueueSubmit instead. Opt-in via LD_ACQUIRE_FENCE=1 if needed.
+    static const bool use_acq_fence = [] {
+        const char* env = std::getenv("LD_ACQUIRE_FENCE");
+        return env && env[0] == '1';
+    }();
+#endif
     {
         const VkSwapchainKHR swapchain = g.swapchain;
         const VkSemaphore img_avail = g.image_available[slot];
-        const VkFence acq_fence = g.acquire_fence;
+        const VkFence acq_fence = use_acq_fence ? g.acquire_fence : VK_NULL_HANDLE;
         if (unlock_wait) {
             lock.unlock();
         }
         result = vk.vkAcquireNextImageKHR(g.device, swapchain, timeout_ns, img_avail, acq_fence, &image_index);
-        if (result == VK_SUCCESS || result == VK_SUBOPTIMAL_KHR) {
+        if (use_acq_fence && (result == VK_SUCCESS || result == VK_SUBOPTIMAL_KHR)) {
             ready = vk.vkWaitForFences(g.device, 1, &acq_fence, VK_TRUE, 100'000'000ull);
         }
         if (unlock_wait) {
             lock.lock();
         }
     }
-    if (result == VK_SUCCESS || result == VK_SUBOPTIMAL_KHR) {
+    if (use_acq_fence && (result == VK_SUCCESS || result == VK_SUBOPTIMAL_KHR)) {
         if (ready != VK_SUCCESS) {
             static u32 logged = 0;
             if (logged++ < 8) {
@@ -10564,7 +10811,7 @@ bool VulkanRenderer::DrawFrame(u64 display_address, u64 pace_deadline_ns) {
         if (spin < 64) {
             std::this_thread::yield();
         } else {
-            Sleep(0);
+            platform::SleepMs(0);
         }
     }
     lap(4);
@@ -10699,7 +10946,11 @@ bool VulkanRenderer::DrawFrame(u64 display_address, u64 pace_deadline_ns) {
                 std::this_thread::sleep_until(deadline - kSpin);
             }
             while (std::chrono::steady_clock::now() < deadline) {
+#ifdef _WIN32
                 YieldProcessor();
+#else
+                _mm_pause();
+#endif
             }
             pace_wait_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - pace_start).count();
         }
@@ -11154,7 +11405,11 @@ bool VulkanRenderer::SelftestDepthSamples() {
 
     // Mede a oclusão dos três desenhos mesmo com o cache frio e a compilação em segundo plano.
     WaitFramePipelines(1000.0);
-    return DrawFrame() && DrawFrame() && results[1] != ~0ull && results[1] > results[0] && results[2] == results[1];
+    const u32 frames_needed = std::max<u32>(g.frames_in_flight, 1) + 1;
+    for (u32 i = 0; i < frames_needed; ++i) {
+        if (!DrawFrame()) return false;
+    }
+    return results[1] != ~0ull && results[1] > results[0] && results[2] == results[1];
 }
 
 bool VulkanRenderer::QueueGameDraw(const GameDraw& draw, u64* out_storage_offsets, u64* out_vertex_offsets,
@@ -12163,7 +12418,7 @@ void VulkanRenderer::SavePipelineCache(const char* reason) {
     }).detach();
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
     while (!*done && std::chrono::steady_clock::now() < deadline) {
-        Sleep(10);
+        platform::SleepMs(10);
     }
     if (!*done) {
         std::printf("[PIPELINE-CACHE] exit save did not finish in 5 s: keeping the last saved file\n");
@@ -12846,11 +13101,12 @@ std::string VulkanRenderer::DriverStamp() const {
     if (!g.active) {
         return {};
     }
-    wchar_t exe[MAX_PATH * 2] = {};
-    const DWORD length = GetModuleFileNameW(nullptr, exe, static_cast<DWORD>(std::size(exe)));
     char head[96];
     std::snprintf(head, sizeof(head), "%04x %04x %08x ", g.properties.vendorID, g.properties.deviceID, g.properties.driverVersion);
     std::string path;
+#ifdef _WIN32
+    wchar_t exe[MAX_PATH * 2] = {};
+    const DWORD length = GetModuleFileNameW(nullptr, exe, static_cast<DWORD>(std::size(exe)));
     if (length) {
         const int bytes = WideCharToMultiByte(CP_UTF8, 0, exe, static_cast<int>(length), nullptr, 0, nullptr, nullptr);
         path.resize(bytes);
@@ -12859,6 +13115,13 @@ std::string VulkanRenderer::DriverStamp() const {
             c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
         }
     }
+#else
+    char exe[4096] = {};
+    const ssize_t length = readlink("/proc/self/exe", exe, sizeof(exe) - 1);
+    if (length > 0) {
+        path.assign(exe, static_cast<size_t>(length));
+    }
+#endif
     return head + path;
 }
 

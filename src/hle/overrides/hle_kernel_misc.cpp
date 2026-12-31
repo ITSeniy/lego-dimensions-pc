@@ -5,7 +5,9 @@
 #include <random>
 #include <thread>
 
+#ifdef _WIN32
 #include <windows.h>
+#endif
 
 #include "hle/overrides/hle_override.h"
 #include "hle_symbol_table.h"

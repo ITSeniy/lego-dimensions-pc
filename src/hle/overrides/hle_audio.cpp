@@ -30,11 +30,16 @@
 #include <string>
 #include <thread>
 
+#ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
 #include <windows.h>
 #include <mmsystem.h>
+#else
+#include <SDL3/SDL.h>
+#endif
 
+#include "common/platform.h"
 #include "hle/hle_perf.h"
 #include "hle/overrides/hle_override.h"
 #include "runtime/crash_handler.h"
@@ -253,22 +258,12 @@ inline bool LooksCanonicalAudioPtr(const void* p) {
     return a >= 0x10000 && a < 0x0000800000000000ULL;
 }
 
-__declspec(noinline) bool ReadHandleMagicInner(const void* obj, u32* out) {
-    __try {
-        *out = *static_cast<const u32*>(obj);
-        return true;
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        return false;
-    }
-}
-
 bool HasHandleMagic(const void* obj, u32 expected) {
     if (!LooksCanonicalAudioPtr(obj)) {
         return false;
     }
-    const runtime::GuardedReadScope guard;
     u32 magic = 0;
-    return ReadHandleMagicInner(obj, &magic) && magic == expected;
+    return platform::GuardedRead(obj, &magic) && magic == expected;
 }
 
 HLE_IMPL(int, sceNgs2RackDestroy, Rack* rack, ContextBufferInfo* info) {
@@ -364,25 +359,11 @@ struct AudioStats {
 // Copia memoria do jogo sem VirtualQuery (que leva centenas de microssegundos neste processo):
 // endereco invalido devolve false em vez de derrubar. A leitura que pode falhar fica numa funcao
 // separada, sem inline, para o __try do Clang pega-la.
-__declspec(noinline) void RawGuestCopy(void* dst, const void* src, u64 bytes) {
-    std::memcpy(dst, src, bytes);
-}
-
-__declspec(noinline) bool GuestCopyInner(void* dst, const void* src, u64 bytes) {
-    __try {
-        RawGuestCopy(dst, src, bytes);
-        return true;
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        return false;
-    }
-}
-
 bool GuestCopy(void* dst, const void* src, u64 bytes) {
     if (reinterpret_cast<u64>(src) < 0x10000 || bytes > (64u << 20)) {
         return false;
     }
-    const runtime::GuardedReadScope guard;
-    return GuestCopyInner(dst, src, bytes);
+    return platform::GuardedMemcpy(dst, src, static_cast<size_t>(bytes));
 }
 
 void ResetMix(Voice& voice) {
@@ -579,22 +560,30 @@ void MixVoices(const std::vector<Voice*>& voices, float* left, float* right, u32
     g_audio_stats.voices_mixed_max = std::max(g_audio_stats.voices_mixed_max, mixed);
 }
 
-// ---- dispositivo de som: waveOut, 48 kHz estereo de 16 bits ---------------------------------
+// ---- dispositivo de som: waveOut (Windows) / SDL3 Audio (Linux), 48 kHz estereo 16-bit ----
 struct Device {
+#ifdef _WIN32
     static constexpr u32 kBuffers = 48;
     HWAVEOUT handle = nullptr;
     WAVEHDR headers[kBuffers]{};
     std::vector<s16> data[kBuffers];
+#else
+    SDL_AudioStream* stream = nullptr;
+#endif
     u32 opened_rate = 0;
     double next_try = 0.0;
     unsigned attempts = 0;
 
-    // 4.4.40: o problema do "sem audio" era aqui. Antes, a PRIMEIRA tentativa marcava <tried> para sempre: se o
-    // waveOutOpen falhasse no inicio (placa ainda subindo, saida trocada no Windows, fone ligado depois, driver em modo
-    // exclusivo por outro programa, saida HDMI desligada), o jogo ficava mudo a sessao inteira - e o log dizia
-    // "no audio device" mesmo com a placa funcionando. Agora tenta o dispositivo padrao, depois cada dispositivo
-    // enumerado, aceita 48 kHz / 44,1 kHz / a taxa pedida, e volta a tentar a cada 2 s.
+    bool IsOpen() const {
+#ifdef _WIN32
+        return handle != nullptr;
+#else
+        return stream != nullptr;
+#endif
+    }
+
     bool Open(u32 rate) {
+#ifdef _WIN32
         if (handle) {
             return true;
         }
@@ -639,33 +628,81 @@ struct Device {
         g_audio_stats.device_failed = true;
         char text[160] = "unknown";
         waveOutGetErrorTextA(last, text, sizeof(text));
-        if (attempts == 1 || attempts % 15 == 0) { // 1a vez e depois a cada ~30 s: nao enche o log
+        if (attempts == 1 || attempts % 15 == 0) {
             std::printf("[AUDIO] no sound output yet: waveOutOpen failed (%s; %u device(s) visible, %u tries). Retrying every "
                         "2 s - the game keeps running without sound until one works.\n",
                         text, count, attempts);
         }
         return false;
+#else
+        if (stream) {
+            return true;
+        }
+        const double now = AudioSeconds();
+        if (next_try > now) {
+            return false;
+        }
+        next_try = now + 2.0;
+        if (!SDL_WasInit(SDL_INIT_AUDIO)) {
+            if (!SDL_InitSubSystem(SDL_INIT_AUDIO)) {
+                ++attempts;
+                g_audio_stats.device_failed = true;
+                if (attempts == 1 || attempts % 15 == 0) {
+                    std::printf("[AUDIO] SDL_InitSubSystem(AUDIO) failed: %s\n", SDL_GetError());
+                }
+                return false;
+            }
+        }
+        const u32 hz = rate ? rate : 48000;
+        SDL_AudioSpec spec{};
+        spec.format = SDL_AUDIO_S16;
+        spec.channels = 2;
+        spec.freq = static_cast<int>(hz);
+        stream = SDL_OpenAudioDeviceStream(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, &spec, nullptr, nullptr);
+        if (!stream) {
+            ++attempts;
+            g_audio_stats.device_failed = true;
+            if (attempts == 1 || attempts % 15 == 0) {
+                std::printf("[AUDIO] SDL_OpenAudioDeviceStream failed: %s\n", SDL_GetError());
+            }
+            return false;
+        }
+        SDL_ResumeAudioStreamDevice(stream);
+        opened_rate = hz;
+        g_audio_stats.device_failed = false;
+        g_audio_stats.device_open = true;
+        std::printf("[AUDIO] audio device opened: %u Hz, stereo, 16-bit (SDL3, %s)\n", hz,
+                    SDL_GetCurrentAudioDriver() ? SDL_GetCurrentAudioDriver() : "?");
+        return true;
+#endif
     }
 
     u32 Queued() const {
+#ifdef _WIN32
         u32 count = 0;
         for (const WAVEHDR& header : headers) {
             count += (header.dwFlags & WHDR_INQUEUE) != 0;
         }
         return count;
+#else
+        if (!stream) return 0;
+        const int bytes = SDL_GetAudioStreamQueued(stream);
+        return bytes > 0 ? static_cast<u32>(bytes / (256 * 4)) : 0;
+#endif
     }
 
     void Write(const s16* stereo, u32 frames) {
+#ifdef _WIN32
         if (!handle) {
             return;
         }
         const u32 queued = Queued();
-        if (queued >= kBuffers - 10) { // so por seguranca: quem segura o ritmo e a espera em sceAudioOutOutput
+        if (queued >= kBuffers - 10) {
             ++g_audio_stats.device_dropped;
             return;
         }
         u32 repeat = 1;
-        if (queued == 0) { // fila seca: recomeca com uma folga de 8 buffers (~43 ms) para nao estalar de novo
+        if (queued == 0) {
             ++g_audio_stats.device_underruns;
             repeat = 9;
         }
@@ -691,6 +728,23 @@ struct Device {
                 break;
             }
         }
+#else
+        if (!stream) {
+            return;
+        }
+        const u32 queued = Queued();
+        if (queued >= 38) {
+            ++g_audio_stats.device_dropped;
+            return;
+        }
+        if (queued == 0) {
+            ++g_audio_stats.device_underruns;
+            std::vector<s16> silence(frames * 2 * 2, 0);
+            SDL_PutAudioStreamData(stream, silence.data(), static_cast<int>(silence.size() * sizeof(s16)));
+        }
+        SDL_PutAudioStreamData(stream, stereo, static_cast<int>(frames * 4));
+        ++g_audio_stats.device_buffers;
+#endif
     }
 } g_device;
 std::mutex g_device_mutex;
@@ -1205,6 +1259,10 @@ HLE_IMPL(int, sceAudioOutOpen, int user_id, int type, int index, u32 samples, u3
     if (g_audio_enabled) { // abrir aqui, e nao no primeiro Output: waveOutOpen leva dezenas de ms
         std::lock_guard device(g_device_mutex);
         g_device.Open(frequency ? frequency : 48000);
+        std::lock_guard lock(g_ports_mutex);
+        if (auto it = g_ports.find(handle); it != g_ports.end()) {
+            it->second.next_deadline = std::chrono::steady_clock::now();
+        }
     }
     return handle;
 }
@@ -1258,7 +1316,7 @@ HLE_IMPL(int, sceAudioOutOutput, int handle, const void* buffer) {
                 }
                 std::lock_guard device(g_device_mutex);
                 AudioDumpWrite(stereo.data(), samples);
-                if (!g_device.handle) {
+                if (!g_device.IsOpen()) {
                     g_device.Open(port.frequency); // 4.4.40: a saida pode aparecer depois da abertura do port
                 }
                 g_device.Write(stereo.data(), samples); // (o dispositivo e aberto em sceAudioOutOpen)
@@ -1273,7 +1331,11 @@ HLE_IMPL(int, sceAudioOutOutput, int handle, const void* buffer) {
     for (u32 waited = 0; waited < 200; ++waited) {
         {
             std::lock_guard device(g_device_mutex);
-            if (!g_device.handle || g_device.Queued() <= 12) {
+#ifdef _WIN32
+            if (!g_device.IsOpen() || g_device.Queued() <= 12) {
+#else
+            if (!g_device.IsOpen() || g_device.Queued() <= 18) {
+#endif
                 break;
             }
         }
@@ -1414,7 +1476,7 @@ void PrintNgs2Stats() {
     // travava a saida (o processo ficava aberto). Tenta por ate 1 s e, sem ele, pula este resumo.
     std::unique_lock lock(g_voice_mutex, std::defer_lock);
     for (int i = 0; i < 100 && !lock.try_lock(); ++i) {
-        Sleep(10);
+        platform::SleepMs(10);
     }
     if (!lock.owns_lock()) {
         std::printf("Ngs2 voices: (summary skipped: voice state busy at shutdown)\n");

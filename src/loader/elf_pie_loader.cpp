@@ -5,7 +5,12 @@
 #include <fstream>
 #include <string_view>
 
+#ifdef _WIN32
 #include <windows.h>
+#else
+#include <cerrno>
+#include <sys/mman.h>
+#endif
 
 #include "hle_symbol_table.h"
 
@@ -15,18 +20,32 @@ namespace {
 
 constexpr u64 kPageSize = 0x1000;
 
+#ifdef _WIN32
 DWORD ToWinProtect(u32 flags) {
     if (flags & PF_X) {
         return (flags & PF_W) ? PAGE_EXECUTE_READWRITE : PAGE_EXECUTE_READ;
     }
     return (flags & PF_W) ? PAGE_READWRITE : PAGE_READONLY;
 }
+#else
+int ToPosixProtect(u32 flags) {
+    int prot = PROT_NONE;
+    if (flags & PF_R) prot |= PROT_READ;
+    if (flags & PF_W) prot |= PROT_WRITE;
+    if (flags & PF_X) prot |= PROT_EXEC;
+    return prot;
+}
+#endif
 
 } // namespace
 
 ElfPieLoader::~ElfPieLoader() {
     if (base_) {
+#ifdef _WIN32
         VirtualFree(base_, 0, MEM_RELEASE);
+#else
+        munmap(base_, kReserveSize);
+#endif
     }
 }
 
@@ -98,6 +117,7 @@ bool ElfPieLoader::Load(const std::filesystem::path& path, u64 base) {
     }
 
     // Uma unica regiao contigua: a imagem no inicio, o resto fica livre para trampolins.
+#ifdef _WIN32
     base_ = static_cast<u8*>(VirtualAlloc(reinterpret_cast<void*>(base), kReserveSize,
                                           MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
     if (!base_) {
@@ -106,6 +126,21 @@ bool ElfPieLoader::Load(const std::filesystem::path& path, u64 base) {
                       static_cast<unsigned long long>(base), GetLastError());
         return Fail(buf);
     }
+#else
+    void* mapped = mmap(reinterpret_cast<void*>(base), kReserveSize, PROT_READ | PROT_WRITE,
+                        MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
+    if (mapped == MAP_FAILED) {
+        mapped = mmap(reinterpret_cast<void*>(base), kReserveSize, PROT_READ | PROT_WRITE,
+                      MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    }
+    if (mapped == MAP_FAILED) {
+        char buf[128];
+        std::snprintf(buf, sizeof(buf), "mmap at 0x%llx failed (errno %d)",
+                      static_cast<unsigned long long>(base), errno);
+        return Fail(buf);
+    }
+    base_ = static_cast<u8*>(mapped);
+#endif
 
     for (const auto& ph : phdrs_) {
         if (ph.p_type != PT_LOAD && ph.p_type != PT_SCE_RELRO) {
@@ -255,12 +290,22 @@ bool ElfPieLoader::Protect() {
         const u64 begin = AlignDown(seg.vaddr, kPageSize);
         const u64 end = AlignUp(seg.vaddr + seg.memsz, kPageSize);
         const u32 flags = seg.type == PT_SCE_RELRO ? PF_R : seg.flags;
+#ifdef _WIN32
         DWORD old;
         if (!VirtualProtect(base_ + begin, end - begin, ToWinProtect(flags), &old)) {
             return Fail("VirtualProtect failed");
         }
+#else
+        if (mprotect(base_ + begin, end - begin, ToPosixProtect(flags)) != 0) {
+            return Fail("mprotect failed");
+        }
+#endif
     }
+#ifdef _WIN32
     FlushInstructionCache(GetCurrentProcess(), base_, image_size_);
+#else
+    __builtin___clear_cache(reinterpret_cast<char*>(base_), reinterpret_cast<char*>(base_ + image_size_));
+#endif
     return true;
 }
 

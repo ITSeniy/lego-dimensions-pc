@@ -12,15 +12,20 @@
 #include <deque>
 #include <fcntl.h>
 #include <fstream>
+#ifdef _WIN32
 #include <io.h>
+#include <windows.h>
+#else
+#include <unistd.h>
+#include <SDL3/SDL.h>
+#endif
+
 #include <map>
 #include <mutex>
 #include <string>
 #include <chrono>
 #include <thread>
 #include <vector>
-
-#include <windows.h>
 
 #include "hle_symbol_table.h"
 #include "runtime/crash_handler.h"
@@ -347,7 +352,11 @@ void Shutdown(int exit_code) {
     PrintSummary();
     StopCapture();
     std::fflush(stdout);
+#ifdef _WIN32
     TerminateProcess(GetCurrentProcess(), static_cast<UINT>(exit_code));
+#else
+    _exit(exit_code);
+#endif
     std::abort();
 }
 
@@ -360,7 +369,11 @@ void Fatal(const char* fmt, ...) {
     FlushGameText();
     std::printf("\n[FATAL HLE] %s\n", msg);
     std::fflush(stdout);
+#ifdef _WIN32
     __debugbreak(); // o VEH imprime o dump e encerra
+#else
+    __builtin_trap();
+#endif
     Shutdown(5);
 }
 
@@ -507,9 +520,13 @@ void AppendCapturedLine(const std::string& raw_line) {
 void WriteAllFd(int fd, const char* data, int len) {
     int off = 0;
     while (fd >= 0 && off < len) {
+#ifdef _WIN32
         const int w = _write(fd, data + off, static_cast<unsigned int>(len - off));
+#else
+        const ssize_t w = write(fd, data + off, static_cast<size_t>(len - off));
+#endif
         if (w <= 0) break;
-        off += w;
+        off += static_cast<int>(w);
     }
 }
 
@@ -519,12 +536,16 @@ void CaptureTeeLoop() {
     std::string pending;
     pending.reserve(1024);
     for (;;) {
+#ifdef _WIN32
         const int n = _read(g_pipe_read, buf, sizeof(buf));
+#else
+        const ssize_t n = read(g_pipe_read, buf, sizeof(buf));
+#endif
         if (n <= 0) break;
         if (g_orig_out >= 0) {
-            WriteAllFd(g_orig_out, buf, n);
+            WriteAllFd(g_orig_out, buf, static_cast<int>(n));
         }
-        for (int i = 0; i < n; ++i) {
+        for (int i = 0; i < static_cast<int>(n); ++i) {
             const char c = buf[i];
             if (c == '\n') {
                 AppendCapturedLine(pending);
@@ -542,6 +563,7 @@ void CaptureTeeLoop() {
 }
 
 void CopyUtf8ToClipboard(const std::string& utf8) {
+#ifdef _WIN32
     if (!OpenClipboard(nullptr)) return;
     EmptyClipboard();
     const int wlen = MultiByteToWideChar(CP_UTF8, 0, utf8.c_str(), -1, nullptr, 0);
@@ -561,6 +583,9 @@ void CopyUtf8ToClipboard(const std::string& utf8) {
         }
     }
     CloseClipboard();
+#else
+    SDL_SetClipboardText(utf8.c_str());
+#endif
 }
 
 } // namespace
@@ -576,6 +601,7 @@ void StartCapture() {
     std::fflush(stdout);
     std::fflush(stderr);
 
+#ifdef _WIN32
     int orig_out = -1;
     int orig_err = -1;
     if (_get_osfhandle(1) != reinterpret_cast<intptr_t>(INVALID_HANDLE_VALUE) && _get_osfhandle(1) != -2) {
@@ -613,6 +639,18 @@ void StartCapture() {
     _close(fds[1]);
     SetHandleInformation(reinterpret_cast<HANDLE>(_get_osfhandle(1)), HANDLE_FLAG_INHERIT, 0);
     SetHandleInformation(reinterpret_cast<HANDLE>(_get_osfhandle(2)), HANDLE_FLAG_INHERIT, 0);
+#else
+    int orig_out = dup(1);
+    if (orig_out >= 0) fcntl(orig_out, F_SETFD, FD_CLOEXEC);
+    int fds[2]{-1, -1};
+    if (pipe2(fds, O_CLOEXEC) != 0) {
+        if (orig_out >= 0) close(orig_out);
+        return;
+    }
+    dup2(fds[1], 1);
+    dup2(fds[1], 2);
+    close(fds[1]);
+#endif
 
     g_orig_out = orig_out;
     g_pipe_read = fds[0];
@@ -624,6 +662,7 @@ void StopCapture() {
     if (!g_cap_active.exchange(false)) return;
     std::fflush(stdout);
     std::fflush(stderr);
+#ifdef _WIN32
     if (g_orig_out >= 0) {
         _dup2(g_orig_out, 1);
         _dup2(g_orig_out, 2);
@@ -642,6 +681,26 @@ void StopCapture() {
         _close(g_orig_out);
         g_orig_out = -1;
     }
+#else
+    if (g_orig_out >= 0) {
+        dup2(g_orig_out, 1);
+        dup2(g_orig_out, 2);
+    } else {
+        close(1);
+        close(2);
+    }
+    if (g_tee_thread.joinable() && std::this_thread::get_id() != g_tee_thread_id) {
+        g_tee_thread.join();
+    }
+    if (g_pipe_read >= 0) {
+        close(g_pipe_read);
+        g_pipe_read = -1;
+    }
+    if (g_orig_out >= 0) {
+        close(g_orig_out);
+        g_orig_out = -1;
+    }
+#endif
 }
 
 void FlushCapture() {
@@ -797,6 +856,7 @@ std::string SaveDiagnosticReport(LogFilter filter, const LogEntry* selected, boo
         if (!g_root_path.empty()) {
             dir = g_root_path / "build" / "logs";
         } else {
+#ifdef _WIN32
             wchar_t exe[MAX_PATH]{};
             if (GetModuleFileNameW(nullptr, exe, MAX_PATH)) {
                 auto p = std::filesystem::path(exe).parent_path();
@@ -805,17 +865,36 @@ std::string SaveDiagnosticReport(LogFilter filter, const LogEntry* selected, boo
             } else {
                 dir = std::filesystem::current_path() / "build" / "logs";
             }
+#else
+            char exe[4096]{};
+            const ssize_t n = readlink("/proc/self/exe", exe, sizeof(exe) - 1);
+            if (n > 0) {
+                auto p = std::filesystem::path(std::string(exe, static_cast<size_t>(n))).parent_path();
+                if (p.filename() == "build" || p.filename() == "build-linux") p = p.parent_path();
+                dir = p / "build" / "logs";
+            } else {
+                dir = std::filesystem::current_path() / "build" / "logs";
+            }
+#endif
         }
     }
 
     std::error_code ec;
     std::filesystem::create_directories(dir, ec);
 
+    char fname[64];
+#ifdef _WIN32
     SYSTEMTIME st{};
     GetLocalTime(&st);
-    char fname[64];
     std::snprintf(fname, sizeof(fname), "diag_%04u%02u%02u_%02u%02u%02u.log",
                   st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond);
+#else
+    const std::time_t now = std::time(nullptr);
+    std::tm lt{};
+    localtime_r(&now, &lt);
+    std::snprintf(fname, sizeof(fname), "diag_%04d%02d%02d_%02d%02d%02d.log",
+                  lt.tm_year + 1900, lt.tm_mon + 1, lt.tm_mday, lt.tm_hour, lt.tm_min, lt.tm_sec);
+#endif
     const std::filesystem::path out_path = dir / fname;
 
     LogStats stats{};

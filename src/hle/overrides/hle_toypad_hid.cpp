@@ -1,6 +1,7 @@
 // Fase 61: Toy Pad real pela API de HID do Windows. Ver hle_toypad_hid.h.
 #include "hle/overrides/hle_toypad_hid.h"
 
+#ifdef _WIN32
 #include <windows.h>
 
 #include <hidsdi.h>
@@ -164,3 +165,91 @@ bool IsOpen() {
 }
 
 } // namespace hle::toypadhid
+#else
+#include <algorithm>
+#include <atomic>
+#include <cstdio>
+#include <cstring>
+#include <mutex>
+#include <thread>
+#ifdef LD_HAS_HIDAPI
+#include <hidapi.h>
+#endif
+
+namespace hle::toypadhid {
+
+namespace {
+constexpr unsigned short kVendor = 0x0E6F, kProduct = 0x0241;
+std::mutex g_write_mutex;
+std::atomic<bool> g_open{false};
+#ifdef LD_HAS_HIDAPI
+hid_device* g_device = nullptr;
+
+void Reader(PacketCallback callback) {
+    u8 buf[64]{};
+    while (g_open.load()) {
+        const int got = hid_read_timeout(g_device, buf, sizeof(buf), 100);
+        if (got < 0) {
+            break;
+        }
+        if (got >= 2) {
+            u8 packet[32]{};
+            const u32 offset = (got >= 33 && buf[0] == 0) ? 1u : 0u;
+            std::memcpy(packet, buf + offset, std::min<u32>(32, static_cast<u32>(got) - offset));
+            callback(packet, 32);
+        }
+    }
+    g_open = false;
+}
+#endif
+} // namespace
+
+bool Open(std::string* description) {
+#ifdef LD_HAS_HIDAPI
+    if (hid_init() != 0) {
+        if (description) *description = "hidapi init failed";
+        return false;
+    }
+    g_device = hid_open(kVendor, kProduct, nullptr);
+    if (!g_device) {
+        if (description) *description = "no physical Toy Pad connected (check USB/udev permissions for 0e6f:0241)";
+        return false;
+    }
+    g_open = true;
+    if (description) *description = "Physical Toy Pad opened via hidapi-hidraw";
+    return true;
+#else
+    if (description) *description = "physical Toy Pad HID support not compiled (hidapi missing)";
+    return false;
+#endif
+}
+
+void Start(PacketCallback callback) {
+#ifdef LD_HAS_HIDAPI
+    if (g_open.load()) {
+        std::thread(Reader, callback).detach();
+    }
+#else
+    (void)callback;
+#endif
+}
+
+bool Write(const u8* data, u32 length) {
+#ifdef LD_HAS_HIDAPI
+    if (!g_open.load() || !g_device) return false;
+    std::lock_guard lock(g_write_mutex);
+    u8 report[33]{};
+    report[0] = 0;
+    std::memcpy(report + 1, data, std::min<u32>(length, 32));
+    return hid_write(g_device, report, sizeof(report)) >= 0;
+#else
+    (void)data;
+    (void)length;
+    return false;
+#endif
+}
+
+bool IsOpen() { return g_open.load(); }
+
+} // namespace hle::toypadhid
+#endif

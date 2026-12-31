@@ -168,8 +168,10 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('--app0', required=True)
     parser.add_argument('--patch', default='')
+    parser.add_argument('--out', default=OUT)
     parser.add_argument('--png', action='store_true')
     args = parser.parse_args()
+    out_dir = os.path.abspath(args.out)
     found = {}   # plataforma -> (pacote, dados); o da atualizacao (PATCH*) vence
     names = {}
     errors = collections.Counter()
@@ -204,29 +206,29 @@ def main():
         sprites, w, h, fourcc, blocks = sheet
         sheets[platform] = {'sheet': sheet, 'image': decode_dxt(blocks, w, h, fourcc)}
         print('icons %-8s %s: %dx%d %s, %d sprites' % (platform, pack, w, h, fourcc.decode(), len(sprites)), flush=True)
-    os.makedirs(OUT, exist_ok=True)
+    os.makedirs(out_dir, exist_ok=True)
     ps4 = sheets['ps4']
     _s, w4, h4, fourcc4, blocks4 = ps4['sheet']
     level0 = blocks4[:((w4 + 3) // 4) * ((h4 + 3) // 4) * (16 if fourcc4 == b'DXT5' else 8)]
-    with open(os.path.join(OUT, 'ps4_dxt5.hash'), 'w') as f:
+    with open(os.path.join(out_dir, 'ps4_dxt5.hash'), 'w') as f:
         f.write('%016x %d %d %d\n' % (fnv1a64(level0), w4, h4, len(level0)))
     for platform in PLATFORMS:
         if platform not in sheets:
             continue
         image = ps4['image'] if platform == 'ps4' else compose(ps4, sheets[platform], MAPS[platform])
-        with open(os.path.join(OUT, platform + '.rgba'), 'wb') as f:
+        with open(os.path.join(out_dir, platform + '.rgba'), 'wb') as f:
             f.write(b''.join(bytes(row) for row in image))
         if args.png:
-            write_png(os.path.join(OUT, platform + '.png'), image, w4, h4)
+            write_png(os.path.join(out_dir, platform + '.png'), image, w4, h4)
         print('icons %s ready' % platform, flush=True)
     if font is None:
         print('WARNING game font not found: no keyboard icons', flush=True)
     else:
         image = teclado.compose_keyboard(ps4, font)
-        with open(os.path.join(OUT, 'keyboard.rgba'), 'wb') as f:
+        with open(os.path.join(out_dir, 'keyboard.rgba'), 'wb') as f:
             f.write(b''.join(bytes(row) for row in image))
         if args.png:
-            write_png(os.path.join(OUT, 'keyboard.png'), image, w4, h4)
+            write_png(os.path.join(out_dir, 'keyboard.png'), image, w4, h4)
         print('icons keyboard ready', flush=True)
     return 0
 

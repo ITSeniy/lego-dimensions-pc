@@ -7,7 +7,15 @@
 #include <mutex>
 #include <thread>
 
+#ifdef _WIN32
 #include <windows.h>
+#else
+#include <chrono>
+#include <dlfcn.h>
+#include <fstream>
+#include <sstream>
+#include <string>
+#endif
 
 namespace runtime::hwmon {
 
@@ -17,6 +25,7 @@ std::mutex g_mutex;
 Snapshot g_snapshot;
 std::atomic<bool> g_started{false};
 
+#ifdef _WIN32
 // ---------------- AMD: ADL (ids do adl_defines.h do SDK do GPUOpen) ----------------
 constexpr int kAdlMaxSensors = 256;
 constexpr int kPmGfxClock = 1, kPmMemClock = 2, kPmTempEdge = 8, kPmTempVrVddc = 10, kPmActivityGfx = 19, kPmAsicPower = 23,
@@ -203,6 +212,91 @@ void Loop() {
         g_snapshot = s;
     }
 }
+#else
+struct NvUtil { unsigned gpu, memory; };
+struct NvMemory { unsigned long long total, free, used; };
+using NvInit = int (*)();
+using NvHandle = int (*)(unsigned, void**);
+using NvTemp = int (*)(void*, int, unsigned*);
+using NvUtilFn = int (*)(void*, NvUtil*);
+using NvClock = int (*)(void*, int, unsigned*);
+using NvPower = int (*)(void*, unsigned*);
+using NvMem = int (*)(void*, NvMemory*);
+
+struct NvmlLinux {
+    void* device = nullptr;
+    NvTemp temp = nullptr;
+    NvUtilFn util = nullptr;
+    NvClock clock = nullptr;
+    NvPower power = nullptr;
+    NvMem mem = nullptr;
+    bool Open() {
+        void* lib = dlopen("libnvidia-ml.so.1", RTLD_NOW | RTLD_LOCAL);
+        if (!lib) lib = dlopen("libnvidia-ml.so", RTLD_NOW | RTLD_LOCAL);
+        if (!lib) return false;
+        auto init = reinterpret_cast<NvInit>(dlsym(lib, "nvmlInit_v2"));
+        auto handle = reinterpret_cast<NvHandle>(dlsym(lib, "nvmlDeviceGetHandleByIndex_v2"));
+        temp = reinterpret_cast<NvTemp>(dlsym(lib, "nvmlDeviceGetTemperature"));
+        util = reinterpret_cast<NvUtilFn>(dlsym(lib, "nvmlDeviceGetUtilizationRates"));
+        clock = reinterpret_cast<NvClock>(dlsym(lib, "nvmlDeviceGetClockInfo"));
+        power = reinterpret_cast<NvPower>(dlsym(lib, "nvmlDeviceGetPowerUsage"));
+        mem = reinterpret_cast<NvMem>(dlsym(lib, "nvmlDeviceGetMemoryInfo"));
+        return init && handle && init() == 0 && handle(0, &device) == 0;
+    }
+    void Read(Snapshot& s) {
+        s.gpu_name = "NVIDIA";
+        unsigned value = 0;
+        if (temp && temp(device, 0, &value) == 0) s.gpu_temp = static_cast<int>(value);
+        NvUtil rates{};
+        if (util && util(device, &rates) == 0) s.gpu_load = static_cast<int>(rates.gpu);
+        if (clock && clock(device, 0, &value) == 0) s.gpu_clock = static_cast<int>(value);
+        if (clock && clock(device, 2, &value) == 0) s.mem_clock = static_cast<int>(value);
+        if (power && power(device, &value) == 0) s.gpu_power = value / 1000.0f;
+        NvMemory memory{};
+        if (mem && mem(device, &memory) == 0) s.vram_mb = static_cast<int>(memory.used >> 20);
+    }
+};
+
+void ReadCpuTicks(unsigned long long& idle_out, unsigned long long& total_out) {
+    std::ifstream in("/proc/stat");
+    std::string tag;
+    unsigned long long u = 0, n = 0, sy = 0, id = 0, io = 0, irq = 0, sirq = 0, st = 0;
+    if (in >> tag >> u >> n >> sy >> id >> io >> irq >> sirq >> st) {
+        idle_out = id + io;
+        total_out = u + n + sy + id + io + irq + sirq + st;
+    }
+}
+
+void Loop() {
+    NvmlLinux nvml;
+    const bool has_nvml = nvml.Open();
+    std::printf("[INFO] FPS counter: GPU %s\n", has_nvml ? "NVIDIA (NVML)" : "Linux /proc (CPU & RAM)");
+    unsigned long long idle0 = 0, total0 = 0;
+    ReadCpuTicks(idle0, total0);
+    for (;;) {
+        std::this_thread::sleep_for(std::chrono::seconds(1));
+        Snapshot s;
+        if (has_nvml) nvml.Read(s);
+        unsigned long long idle = 0, total = 0;
+        ReadCpuTicks(idle, total);
+        const unsigned long long dt = total - total0, di = idle - idle0;
+        s.cpu_load = dt ? static_cast<int>(100 * (dt - di) / dt) : 0;
+        idle0 = idle;
+        total0 = total;
+        std::ifstream mem("/proc/meminfo");
+        std::string key;
+        unsigned long long val = 0, total_kb = 0, avail_kb = 0;
+        while (mem >> key >> val) {
+            if (key == "MemTotal:") total_kb = val;
+            else if (key == "MemAvailable:") avail_kb = val;
+            mem.ignore(256, '\n');
+        }
+        if (total_kb > avail_kb) s.ram_mb = static_cast<int>((total_kb - avail_kb) >> 10);
+        std::lock_guard lock(g_mutex);
+        g_snapshot = s;
+    }
+}
+#endif
 
 } // namespace
 

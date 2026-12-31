@@ -12,11 +12,12 @@
 #include <cstring>
 #include <ctime>
 #include <utility>
+#ifdef _WIN32
 #include <malloc.h>
+#include <windows.h>
+#endif
 #include <mutex>
 #include <vector>
-
-#include <windows.h>
 
 #include "hle/overrides/hle_override.h"
 #include "runtime/crash_handler.h"
@@ -150,14 +151,34 @@ HLE_OVERRIDE(strcspn);
 HLE_IMPL(char*, strtok, char* s, const char* delim) {
     HLE_QUIET("%p", static_cast<void*>(s));
     static thread_local char* state = nullptr;
+#ifdef _WIN32
     return strtok_s(s, delim, &state);
+#else
+    return strtok_r(s, delim, &state);
+#endif
 }
 HLE_OVERRIDE(strtok);
 
 // ================================= heap ====================================
 // Heap do host, alinhado em 16 bytes como o malloc do Orbis.
 void* HeapAlloc_(u64 size) {
+#ifdef _WIN32
     return _aligned_malloc(size ? size : 1, 16);
+#else
+    void* p = nullptr;
+    if (posix_memalign(&p, 16, size ? size : 1) != 0) {
+        return nullptr;
+    }
+    return p;
+#endif
+}
+
+void HeapFree_(void* p) {
+#ifdef _WIN32
+    _aligned_free(p);
+#else
+    std::free(p);
+#endif
 }
 
 HLE_IMPL(void*, malloc, u64 size) {
@@ -169,7 +190,7 @@ HLE_OVERRIDE(malloc);
 
 HLE_IMPL(void, free, void* p) {
     HLE_QUIET("%p", p);
-    _aligned_free(p);
+    HeapFree_(p);
 }
 HLE_OVERRIDE(free);
 
@@ -196,13 +217,13 @@ HLE_OVERRIDE(_Znam);
 
 HLE_IMPL(void, _ZdlPv, void* p) {
     HLE_QUIET("%p", p);
-    _aligned_free(p);
+    HeapFree_(p);
 }
 HLE_OVERRIDE(_ZdlPv);
 
 HLE_IMPL(void, _ZdaPv, void* p) {
     HLE_QUIET("%p", p);
-    _aligned_free(p);
+    HeapFree_(p);
 }
 HLE_OVERRIDE(_ZdaPv);
 
@@ -253,17 +274,16 @@ HLE_IMPL(int, __cxa_atexit, CxaDtor dtor, void* arg, void* dso) {
 HLE_OVERRIDE(__cxa_atexit);
 
 // Guarda de inicializacao de static local: byte 0 = "ja inicializado".
-CRITICAL_SECTION g_guard_cs;
-const bool g_guard_cs_init = (InitializeCriticalSection(&g_guard_cs), true);
+std::recursive_mutex g_guard_mutex;
 
 HLE_IMPL(int, __cxa_guard_acquire, u8* guard) {
     HLE_QUIET("%p", static_cast<void*>(guard));
     if (guard[0]) {
         return 0;
     }
-    EnterCriticalSection(&g_guard_cs); // recursiva: inicializadores podem se aninhar
+    g_guard_mutex.lock(); // recursiva: inicializadores podem se aninhar
     if (guard[0]) {
-        LeaveCriticalSection(&g_guard_cs);
+        g_guard_mutex.unlock();
         return 0;
     }
     return 1;
@@ -273,7 +293,7 @@ HLE_OVERRIDE(__cxa_guard_acquire);
 HLE_IMPL(void, __cxa_guard_release, u8* guard) {
     HLE_QUIET("%p", static_cast<void*>(guard));
     guard[0] = 1;
-    LeaveCriticalSection(&g_guard_cs);
+    g_guard_mutex.unlock();
 }
 HLE_OVERRIDE(__cxa_guard_release);
 
@@ -489,19 +509,31 @@ HLE_OVERRIDE(srand);
 
 HLE_IMPL(s64, strtol, const char* s, char** end, int base) {
     HLE_QUIET("\"%.32s\"", s);
+#ifdef _WIN32
     return _strtoi64(s, end, base);
+#else
+    return std::strtoll(s, end, base);
+#endif
 }
 HLE_OVERRIDE(strtol);
 
 HLE_IMPL(u64, _Stoul, const char* s, char** end, int base) {
     HLE_QUIET("\"%.32s\"", s);
+#ifdef _WIN32
     return _strtoui64(s, end, base);
+#else
+    return std::strtoull(s, end, base);
+#endif
 }
 HLE_OVERRIDE(_Stoul);
 
 HLE_IMPL(s64, _Stoll, const char* s, char** end, int base) {
     HLE_QUIET("\"%.32s\"", s);
+#ifdef _WIN32
     return _strtoi64(s, end, base);
+#else
+    return std::strtoll(s, end, base);
+#endif
 }
 HLE_OVERRIDE(_Stoll);
 
@@ -526,11 +558,18 @@ HLE_IMPL(OrbisTm*, gmtime, const s64* timer) {
     if (!timer) {
         return nullptr;
     }
-    const __time64_t t = *timer;
     std::tm host{};
+#ifdef _WIN32
+    const __time64_t t = *timer;
     if (_gmtime64_s(&host, &t) != 0) {
         return nullptr;
     }
+#else
+    const std::time_t t = static_cast<std::time_t>(*timer);
+    if (!gmtime_r(&t, &host)) {
+        return nullptr;
+    }
+#endif
     result = {host.tm_sec, host.tm_min, host.tm_hour, host.tm_mday, host.tm_mon,
               host.tm_year, host.tm_wday, host.tm_yday, host.tm_isdst, 0, "UTC"};
     return &result;

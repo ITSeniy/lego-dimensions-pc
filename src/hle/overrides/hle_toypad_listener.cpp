@@ -13,8 +13,22 @@
 //   cmd 3 MOVE    da posicao de origem para (pad, indice)
 //   cmd 4 GET_LED -> 40 bytes (formato v2, Fase 60): 'L', contador, 2, 3, e 12 bytes por zona
 //   Varios comandos podem vir na mesma conexao (como no listener do Cemu); cada um e atendido na ordem.
+#ifdef _WIN32
 #include <winsock2.h>
 #include <ws2tcpip.h>
+#pragma comment(lib, "ws2_32.lib")
+#else
+#include <arpa/inet.h>
+#include <cerrno>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
+#include <sys/socket.h>
+#include <sys/time.h>
+#include <unistd.h>
+using SOCKET = int;
+constexpr SOCKET INVALID_SOCKET = -1;
+inline void closesocket(SOCKET s) { close(s); }
+#endif
 
 #include <algorithm>
 #include <atomic>
@@ -31,8 +45,6 @@
 
 #include "hle/overrides/hle_toypad.h"
 #include "common/toypad_catalog_protocol.h"
-
-#pragma comment(lib, "ws2_32.lib")
 
 namespace hle {
 
@@ -272,27 +284,44 @@ bool HandleCommand(SOCKET s) {
 void HandleClient(SOCKET s) {
     while (HandleCommand(s)) {
     }
+#ifdef _WIN32
     shutdown(s, SD_SEND);
+#else
+    shutdown(s, SHUT_WR);
+#endif
     closesocket(s);
     g_active_clients.fetch_sub(1, std::memory_order_relaxed);
 }
 
 void ListenerThread(int port) {
+#ifdef _WIN32
     WSADATA wsa;
     if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) {
         std::printf("[TOYPAD-APP] WSAStartup failed\n");
         return;
     }
+#endif
     const SOCKET listener = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+#ifndef _WIN32
+    if (listener != INVALID_SOCKET) {
+        int reuse = 1;
+        setsockopt(listener, SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof(reuse));
+    }
+#endif
     sockaddr_in address{};
     address.sin_family = AF_INET;
-    address.sin_port = htons(static_cast<u_short>(port));
+    address.sin_port = htons(static_cast<uint16_t>(port));
     address.sin_addr.s_addr = htonl(INADDR_LOOPBACK); // so a propria maquina
     if (listener == INVALID_SOCKET || bind(listener, reinterpret_cast<const sockaddr*>(&address), sizeof(address)) != 0 ||
         listen(listener, 16) != 0) {
+#ifdef _WIN32
+        const int err_code = WSAGetLastError();
+#else
+        const int err_code = errno;
+#endif
         std::printf("[TOYPAD-APP] could not listen on 127.0.0.1:%d (error %d). Port in use? (ShadToypadBridge uses "
                     "same)\n",
-                    port, WSAGetLastError());
+                    port, err_code);
         if (listener != INVALID_SOCKET) {
             closesocket(listener);
         }
@@ -305,10 +334,15 @@ void ListenerThread(int port) {
         if (client == INVALID_SOCKET) {
             break;
         }
-        BOOL nodelay = TRUE;
+        int nodelay = 1;
         setsockopt(client, IPPROTO_TCP, TCP_NODELAY, reinterpret_cast<const char*>(&nodelay), sizeof(nodelay));
+#ifdef _WIN32
         DWORD timeout_ms = 15000;
         setsockopt(client, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&timeout_ms), sizeof(timeout_ms));
+#else
+        timeval tv{15, 0};
+        setsockopt(client, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+#endif
         if (g_active_clients.fetch_add(1, std::memory_order_relaxed) < kMaxConcurrentClients) {
             std::thread(HandleClient, client).detach();
         } else {

@@ -1,6 +1,8 @@
 #pragma once
 
 #include <filesystem>
+#include <string>
+#include <vector>
 
 #include "common/types.h"
 
@@ -125,6 +127,21 @@ bool HasToypadCatalog();
 bool RequestToypadCatalog(bool quick_swap = false);
 // HWND da janela do jogo (nullptr se nao ha janela): dona dos dialogos do port.
 void* WindowHandle();
+
+#ifndef _WIN32
+struct SaveDialogRequest {
+    std::string title;
+    struct Row {
+        std::string line1;
+        std::string line2;
+    };
+    std::vector<Row> rows;
+    int selected = 0;
+};
+// Opens the Linux SaveData slot picker (in-game Vulkan/Cairo overlay when the game window is active,
+// or a standalone SDL3+Cairo window for --test-save-ui). Returns selected row index or -1 if canceled.
+int RunLinuxSaveDialogModal(const SaveDialogRequest& req);
+#endif
 
 } // namespace hle::videoout
 

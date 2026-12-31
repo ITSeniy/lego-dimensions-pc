@@ -1,4 +1,5 @@
 #include "runtime/crash_handler.h"
+#include "common/platform.h"
 
 #include <map>
 
@@ -16,15 +17,97 @@
 #include <mutex>
 #include <vector>
 
+#ifdef _WIN32
 #include <windows.h>
 
 #include <dbghelp.h>
 #include <psapi.h>
 #include <timeapi.h>
+#else
+#include <csetjmp>
+#include <dlfcn.h>
+#include <execinfo.h>
+#include <sys/syscall.h>
+#include <ucontext.h>
+#include <unistd.h>
+#endif
 
 #include <Zydis/Zydis.h>
 
 #include "hle/hle_log.h"
+
+#ifdef _WIN32
+namespace platform {
+
+namespace {
+__declspec(noinline) bool GuardedMemcpyWinInner(void* dst, const void* src, size_t n) {
+    __try {
+        std::memcpy(dst, src, n);
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+__declspec(noinline) bool GuardedMemsetWinInner(void* dst, int val, size_t n) {
+    __try {
+        std::memset(dst, val, n);
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+__declspec(noinline) bool GuardedCallWinInner(void (*fn)(void*), void* ctx) {
+    __try {
+        fn(ctx);
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+} // namespace
+
+bool GuardedCall(void (*fn)(void*), void* ctx) {
+    const runtime::GuardedReadScope guard;
+    return GuardedCallWinInner(fn, ctx);
+}
+
+void ReadProcessMemoryMb(u64* private_mb, u64* rss_mb) {
+    PROCESS_MEMORY_COUNTERS_EX mem{};
+    if (GetProcessMemoryInfo(GetCurrentProcess(), reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&mem), sizeof(mem))) {
+        if (private_mb) *private_mb = mem.PrivateUsage >> 20;
+        if (rss_mb) *rss_mb = mem.WorkingSetSize >> 20;
+    } else {
+        if (private_mb) *private_mb = 0;
+        if (rss_mb) *rss_mb = 0;
+    }
+}
+
+bool GuardedMemcpy(void* dst, const void* src, size_t n) {
+    const runtime::GuardedReadScope guard;
+    return GuardedMemcpyWinInner(dst, src, n);
+}
+
+bool GuardedMemset(void* dst, int val, size_t n) {
+    const runtime::GuardedReadScope guard;
+    return GuardedMemsetWinInner(dst, val, n);
+}
+
+bool IsMemoryReadable(u64 address, u64 size) {
+    MEMORY_BASIC_INFORMATION mbi;
+    if (!address || !VirtualQuery(reinterpret_cast<void*>(address), &mbi, sizeof(mbi))) {
+        return false;
+    }
+    if (mbi.State != MEM_COMMIT || (mbi.Protect & (PAGE_NOACCESS | PAGE_GUARD))) {
+        return false;
+    }
+    const u64 region_end = reinterpret_cast<u64>(mbi.BaseAddress) + mbi.RegionSize;
+    return address + size <= region_end;
+}
+
+} // namespace platform
+#endif
+
+#ifdef _WIN32
 
 namespace runtime {
 
@@ -749,3 +832,541 @@ void DumpAllThreads(const char* reason) {
 }
 
 } // namespace runtime
+#else
+// ========================== Linux / POSIX implementation ==========================
+namespace {
+
+thread_local sigjmp_buf* t_guard_jmp = nullptr;
+thread_local u64 t_fast_fault_rip = 0;
+
+struct GuardScope {
+    sigjmp_buf* prev;
+    explicit GuardScope(sigjmp_buf* env) : prev(t_guard_jmp) { t_guard_jmp = env; }
+    ~GuardScope() { t_guard_jmp = prev; }
+};
+
+inline bool LooksCanonicalAddr(u64 a) {
+    return a >= 0x10000 && a < 0x0000800000000000ULL;
+}
+
+} // namespace
+
+namespace platform {
+
+bool GuardedRead4(const void* src, u32* out) {
+    if (!LooksCanonicalAddr(reinterpret_cast<u64>(src))) {
+        return false;
+    }
+    u32 val = 0;
+    int ok = 0;
+    u64* slot = &t_fast_fault_rip;
+    __asm__ volatile(
+        "leaq 1f(%%rip), %%rax\n\t"
+        "movq %%rax, (%[slot])\n\t"
+        "movl (%[src]), %[val]\n\t"
+        "movq $0, (%[slot])\n\t"
+        "movl $1, %[ok]\n\t"
+        "jmp 2f\n\t"
+        "1:\n\t"
+        "xorl %[ok], %[ok]\n\t"
+        "2:\n\t"
+        : [val] "=&r"(val), [ok] "=&r"(ok)
+        : [slot] "r"(slot), [src] "r"(src)
+        : "rax", "cc", "memory");
+    if (ok) {
+        *out = val;
+        return true;
+    }
+    return false;
+}
+
+bool GuardedRead8(const void* src, u64* out) {
+    if (!LooksCanonicalAddr(reinterpret_cast<u64>(src))) {
+        return false;
+    }
+    u64 val = 0;
+    int ok = 0;
+    u64* slot = &t_fast_fault_rip;
+    __asm__ volatile(
+        "leaq 1f(%%rip), %%rax\n\t"
+        "movq %%rax, (%[slot])\n\t"
+        "movq (%[src]), %[val]\n\t"
+        "movq $0, (%[slot])\n\t"
+        "movl $1, %[ok]\n\t"
+        "jmp 2f\n\t"
+        "1:\n\t"
+        "xorl %[ok], %[ok]\n\t"
+        "2:\n\t"
+        : [val] "=&r"(val), [ok] "=&r"(ok)
+        : [slot] "r"(slot), [src] "r"(src)
+        : "rax", "cc", "memory");
+    if (ok) {
+        *out = val;
+        return true;
+    }
+    return false;
+}
+
+bool GuardedCopy16(void* dst, const void* src) {
+    if (!LooksCanonicalAddr(reinterpret_cast<u64>(dst)) || !LooksCanonicalAddr(reinterpret_cast<u64>(src))) {
+        return false;
+    }
+    int ok = 0;
+    u64* slot = &t_fast_fault_rip;
+    __asm__ volatile(
+        "leaq 1f(%%rip), %%rax\n\t"
+        "movq %%rax, (%[slot])\n\t"
+        "movdqu (%[src]), %%xmm0\n\t"
+        "movdqu %%xmm0, (%[dst])\n\t"
+        "movq $0, (%[slot])\n\t"
+        "movl $1, %[ok]\n\t"
+        "jmp 2f\n\t"
+        "1:\n\t"
+        "xorl %[ok], %[ok]\n\t"
+        "2:\n\t"
+        : [ok] "=&r"(ok)
+        : [slot] "r"(slot), [src] "r"(src), [dst] "r"(dst)
+        : "rax", "xmm0", "cc", "memory");
+    return ok != 0;
+}
+
+bool GuardedCopy32(void* dst, const void* src) {
+    if (!LooksCanonicalAddr(reinterpret_cast<u64>(dst)) || !LooksCanonicalAddr(reinterpret_cast<u64>(src))) {
+        return false;
+    }
+    int ok = 0;
+    u64* slot = &t_fast_fault_rip;
+    __asm__ volatile(
+        "leaq 1f(%%rip), %%rax\n\t"
+        "movq %%rax, (%[slot])\n\t"
+        "movdqu (%[src]), %%xmm0\n\t"
+        "movdqu 16(%[src]), %%xmm1\n\t"
+        "movdqu %%xmm0, (%[dst])\n\t"
+        "movdqu %%xmm1, 16(%[dst])\n\t"
+        "movq $0, (%[slot])\n\t"
+        "movl $1, %[ok]\n\t"
+        "jmp 2f\n\t"
+        "1:\n\t"
+        "xorl %[ok], %[ok]\n\t"
+        "2:\n\t"
+        : [ok] "=&r"(ok)
+        : [slot] "r"(slot), [src] "r"(src), [dst] "r"(dst)
+        : "rax", "xmm0", "xmm1", "cc", "memory");
+    return ok != 0;
+}
+
+__attribute__((noinline)) bool GuardedMemcpy(void* dst, const void* src, size_t n) {
+    if (!n) return true;
+    if (n == 16) return GuardedCopy16(dst, src);
+    if (n == 32) return GuardedCopy32(dst, src);
+    if (n == 8) {
+        u64 v = 0;
+        if (!GuardedRead8(src, &v)) return false;
+        std::memcpy(dst, &v, 8);
+        return true;
+    }
+    if (n == 4) {
+        u32 v = 0;
+        if (!GuardedRead4(src, &v)) return false;
+        std::memcpy(dst, &v, 4);
+        return true;
+    }
+    if (!LooksCanonicalAddr(reinterpret_cast<u64>(dst)) || !LooksCanonicalAddr(reinterpret_cast<u64>(src))) {
+        return false;
+    }
+    // Zero-sigsetjmp ERMS/FSRM guarded copy via RIP redirection in PosixSignalHandler.
+    int ok = 0;
+    u64* slot = &t_fast_fault_rip;
+    void* d = dst;
+    const void* s = src;
+    size_t count = n;
+    __asm__ volatile(
+        "leaq 1f(%%rip), %%rax\n\t"
+        "movq %%rax, (%[slot])\n\t"
+        "rep movsb\n\t"
+        "movq $0, (%[slot])\n\t"
+        "movl $1, %[ok]\n\t"
+        "jmp 2f\n\t"
+        "1:\n\t"
+        "xorl %[ok], %[ok]\n\t"
+        "2:\n\t"
+        : "+D"(d), "+S"(s), "+c"(count), [ok] "=&r"(ok)
+        : [slot] "r"(slot)
+        : "rax", "cc", "memory");
+    return ok != 0;
+}
+
+__attribute__((noinline)) bool GuardedMemset(void* dst, int val, size_t n) {
+    if (!n) return true;
+    if (!LooksCanonicalAddr(reinterpret_cast<u64>(dst))) {
+        return false;
+    }
+    sigjmp_buf env;
+    GuardScope scope(&env);
+    if (sigsetjmp(env, 0) != 0) {
+        return false;
+    }
+    std::memset(dst, val, n);
+    return true;
+}
+
+__attribute__((noinline)) bool GuardedCall(void (*fn)(void*), void* ctx) {
+    sigjmp_buf env;
+    GuardScope scope(&env);
+    if (sigsetjmp(env, 0) != 0) {
+        return false;
+    }
+    fn(ctx);
+    return true;
+}
+
+void ReadProcessMemoryMb(u64* private_mb, u64* rss_mb) {
+    u64 rss = 0, vmsize = 0;
+    if (std::FILE* f = std::fopen("/proc/self/statm", "r")) {
+        unsigned long long pages_total = 0, pages_rss = 0;
+        if (std::fscanf(f, "%llu %llu", &pages_total, &pages_rss) == 2) {
+            const u64 page = static_cast<u64>(sysconf(_SC_PAGESIZE));
+            vmsize = (pages_total * page) >> 20;
+            rss = (pages_rss * page) >> 20;
+        }
+        std::fclose(f);
+    }
+    if (private_mb) *private_mb = rss ? rss : vmsize;
+    if (rss_mb) *rss_mb = rss;
+}
+
+__attribute__((noinline)) bool IsMemoryReadable(u64 address, u64 size) {
+    if (!LooksCanonicalAddr(address)) return false;
+    if (!size) return true;
+    if (address + size < address || !LooksCanonicalAddr(address + size - 1)) return false;
+    sigjmp_buf env;
+    GuardScope scope(&env);
+    if (sigsetjmp(env, 0) != 0) {
+        return false;
+    }
+    volatile u8 sink = 0;
+    const u64 first_page = address & ~0xFFFULL;
+    const u64 last_page = (address + size - 1) & ~0xFFFULL;
+    for (u64 page = first_page; page <= last_page; page += 0x1000) {
+        const u64 probe = page < address ? address : page;
+        sink ^= *reinterpret_cast<const volatile u8*>(probe);
+        if (page == last_page) break;
+    }
+    (void)sink;
+    return true;
+}
+
+} // namespace platform
+
+namespace runtime {
+
+namespace {
+
+u64 g_base = 0;
+u64 g_image_size = 0;
+u64 g_reserve_size = 0;
+
+std::atomic_flag g_in_handler = ATOMIC_FLAG_INIT;
+std::mutex g_threads_mutex;
+std::vector<GuestThread*> g_threads;
+thread_local GuestThread* t_current = nullptr;
+thread_local int t_guarded_reads = 0;
+
+bool InImage(u64 address) {
+    return g_base && address >= g_base && address < g_base + g_image_size;
+}
+
+bool IsReadable(u64 address, u64 size) {
+    return platform::IsMemoryReadable(address, size);
+}
+
+const char* SignalName(int sig) {
+    switch (sig) {
+    case SIGSEGV: return "SIGSEGV (ACCESS_VIOLATION)";
+    case SIGBUS: return "SIGBUS (BUS_ERROR)";
+    case SIGILL: return "SIGILL (ILLEGAL_INSTRUCTION)";
+    case SIGFPE: return "SIGFPE (ARITHMETIC_ERROR)";
+    default: return "SIGNAL";
+    }
+}
+
+bool Disassemble(u64 address, int count, bool* uses_fs = nullptr) {
+    ZydisDecoder decoder;
+    ZydisFormatter formatter;
+    ZydisDecoderInit(&decoder, ZYDIS_MACHINE_MODE_LONG_64, ZYDIS_STACK_WIDTH_64);
+    ZydisFormatterInit(&formatter, ZYDIS_FORMATTER_STYLE_INTEL);
+
+    for (int i = 0; i < count; ++i) {
+        if (!IsReadable(address, 1)) {
+            return i > 0;
+        }
+        u64 avail = 15;
+        while (avail > 1 && !IsReadable(address, avail)) {
+            --avail;
+        }
+        ZydisDecodedInstruction insn;
+        ZydisDecodedOperand ops[ZYDIS_MAX_OPERAND_COUNT];
+        const auto* bytes = reinterpret_cast<const u8*>(address);
+        if (ZYAN_FAILED(ZydisDecoderDecodeFull(&decoder, bytes, avail, &insn, ops))) {
+            std::printf("  %s %-28s  (invalid bytes: %02x)\n", i == 0 ? "=>" : "  ",
+                        DescribeAddress(address).c_str(), bytes[0]);
+            return true;
+        }
+        char text[160];
+        ZydisFormatterFormatInstruction(&formatter, &insn, ops, insn.operand_count_visible, text,
+                                        sizeof(text), address, ZYAN_NULL);
+        char hex[3 * 15 + 1] = {};
+        for (u8 b = 0; b < insn.length; ++b) {
+            std::snprintf(hex + b * 3, 4, "%02x ", bytes[b]);
+        }
+        std::printf("  %s %-18s  %-33s %s\n", i == 0 ? "=>" : "  ",
+                    DescribeAddress(address).c_str(), hex, text);
+        if (i == 0 && uses_fs) {
+            *uses_fs = (insn.attributes & ZYDIS_ATTRIB_HAS_SEGMENT_FS) != 0;
+        }
+        address += insn.length;
+    }
+    return true;
+}
+
+void DumpContext(const ucontext_t* uc) {
+    const auto& r = uc->uc_mcontext.gregs;
+    const u64 rip = static_cast<u64>(r[REG_RIP]);
+    const u64 rsp = static_cast<u64>(r[REG_RSP]);
+    std::printf("Registers:\n");
+    std::printf("  RAX=%016" PRIx64 "  RBX=%016" PRIx64 "  RCX=%016" PRIx64 "  RDX=%016" PRIx64 "\n",
+                (u64)r[REG_RAX], (u64)r[REG_RBX], (u64)r[REG_RCX], (u64)r[REG_RDX]);
+    std::printf("  RSI=%016" PRIx64 "  RDI=%016" PRIx64 "  RBP=%016" PRIx64 "  RSP=%016" PRIx64 "\n",
+                (u64)r[REG_RSI], (u64)r[REG_RDI], (u64)r[REG_RBP], rsp);
+    std::printf("  R8 =%016" PRIx64 "  R9 =%016" PRIx64 "  R10=%016" PRIx64 "  R11=%016" PRIx64 "\n",
+                (u64)r[REG_R8], (u64)r[REG_R9], (u64)r[REG_R10], (u64)r[REG_R11]);
+    std::printf("  R12=%016" PRIx64 "  R13=%016" PRIx64 "  R14=%016" PRIx64 "  R15=%016" PRIx64 "\n",
+                (u64)r[REG_R12], (u64)r[REG_R13], (u64)r[REG_R14], (u64)r[REG_R15]);
+    std::printf("  RIP=%016" PRIx64 "  EFLAGS=%08" PRIx64 "  (%s)\n", rip, (u64)r[REG_EFL],
+                DescribeAddress(rip).c_str());
+
+    std::printf("Stack (from RSP):\n");
+    for (int i = 0; i < 8; ++i) {
+        const u64 addr = rsp + i * 8;
+        if (!IsReadable(addr, 8)) break;
+        const u64 value = *reinterpret_cast<const u64*>(addr);
+        std::printf("  [rsp+%02x] %016" PRIx64 "%s%s\n", i * 8, value, InImage(value) ? "  " : "",
+                    InImage(value) ? DescribeAddress(value).c_str() : "");
+    }
+    std::printf("Possible return addresses on stack:\n");
+    int found = 0;
+    for (u64 addr = rsp; found < 10 && addr < rsp + 0x800 && IsReadable(addr, 8); addr += 8) {
+        const u64 value = *reinterpret_cast<const u64*>(addr);
+        if (InImage(value)) {
+            std::printf("  [rsp+%03" PRIx64 "] %s\n", addr - rsp, DescribeAddress(value).c_str());
+            ++found;
+        }
+    }
+    if (!found) {
+        std::printf("  (none)\n");
+    }
+}
+
+void PrintHostStack(const char* why) {
+    hle::log::FlushGameText();
+    std::fflush(stdout);
+    std::printf("\n======================== %s ========================\n", why);
+    std::printf("Thread  : %s (tid %lu)\n", CurrentThreadName(), static_cast<unsigned long>(syscall(SYS_gettid)));
+    void* frames[48] = {};
+    const int n = backtrace(frames, 48);
+    for (int i = 0; i < n; ++i) {
+        Dl_info info{};
+        if (dladdr(frames[i], &info) && info.dli_fname) {
+            const char* base = std::strrchr(info.dli_fname, '/');
+            const u64 off = reinterpret_cast<u64>(frames[i]) - reinterpret_cast<u64>(info.dli_fbase);
+            std::printf("  #%02d %s+0x%" PRIx64 "%s%s\n", i, base ? base + 1 : info.dli_fname, off,
+                        info.dli_sname ? "  " : "", info.dli_sname ? info.dli_sname : "");
+        } else {
+            std::printf("  #%02d %s\n", i, DescribeAddress(reinterpret_cast<u64>(frames[i])).c_str());
+        }
+    }
+    std::printf("============================================================\n");
+    std::fflush(stdout);
+}
+
+void PosixSignalHandler(int sig, siginfo_t* si, void* uctx) {
+    if ((sig == SIGSEGV || sig == SIGBUS) && t_fast_fault_rip != 0 && uctx) {
+        auto* uc = static_cast<ucontext_t*>(uctx);
+        uc->uc_mcontext.gregs[REG_RIP] = static_cast<greg_t>(t_fast_fault_rip);
+        t_fast_fault_rip = 0;
+        return;
+    }
+    if ((sig == SIGSEGV || sig == SIGBUS) && t_guard_jmp != nullptr) {
+        sigjmp_buf* target = t_guard_jmp;
+        t_guard_jmp = nullptr;
+        siglongjmp(*target, 1);
+    }
+    if (g_in_handler.test_and_set()) {
+        _exit(3);
+    }
+    const auto* uc = static_cast<const ucontext_t*>(uctx);
+    const u64 rip = uc ? static_cast<u64>(uc->uc_mcontext.gregs[REG_RIP]) : 0;
+    const u64 rsp = uc ? static_cast<u64>(uc->uc_mcontext.gregs[REG_RSP]) : 0;
+    hle::log::FlushGameText();
+    std::fflush(stdout);
+    std::printf("\n======================== CRASH DUMP ========================\n");
+    std::printf("Signal  : %d %s\n", sig, SignalName(sig));
+    std::printf("Thread  : %s (tid %lu)\n", CurrentThreadName(), static_cast<unsigned long>(syscall(SYS_gettid)));
+    if (si && (sig == SIGSEGV || sig == SIGBUS)) {
+        std::printf("Fault   : 0x%016" PRIx64 " (si_code=%d)\n",
+                    static_cast<u64>(reinterpret_cast<uintptr_t>(si->si_addr)), si->si_code);
+    }
+    std::printf("Local   : %s\n", DescribeAddress(rip).c_str());
+    std::printf("Instruction:\n");
+    bool uses_fs = false;
+    if (!Disassemble(rip, 5, &uses_fs)) {
+        std::printf("  RIP points to unmapped memory (jump/call to invalid pointer).\n");
+        if (IsReadable(rsp, 8)) {
+            const u64 ret = *reinterpret_cast<const u64*>(rsp);
+            std::printf("  Likely caller: %s\n", DescribeAddress(ret).c_str());
+        }
+    }
+    if (uses_fs) {
+        std::printf("  ** Instruction uses FS segment and was not covered by TLS patcher. **\n");
+    }
+    if (uc) {
+        DumpContext(uc);
+    }
+    hle::log::DumpHistory();
+    std::printf("============================================================\n");
+    std::fflush(stdout);
+    hle::log::PrintSummary();
+    hle::log::StopCapture();
+    std::fflush(stdout);
+    _exit(2);
+}
+
+} // namespace
+
+void SetGuestImage(u64 base, u64 image_size, u64 reserve_size) {
+    g_base = base;
+    g_image_size = image_size;
+    g_reserve_size = reserve_size;
+}
+
+std::string DescribeAddress(u64 address) {
+    char buf[48];
+    if (InImage(address)) {
+        std::snprintf(buf, sizeof(buf), "eboot+0x%" PRIx64, address - g_base);
+    } else {
+        std::snprintf(buf, sizeof(buf), "0x%" PRIx64, address);
+    }
+    return buf;
+}
+
+void InstallCrashHandler() {
+    struct sigaction sa{};
+    sa.sa_sigaction = PosixSignalHandler;
+    sigemptyset(&sa.sa_mask);
+    sa.sa_flags = SA_SIGINFO | SA_NODEFER;
+    sigaction(SIGSEGV, &sa, nullptr);
+    sigaction(SIGBUS, &sa, nullptr);
+    sigaction(SIGILL, &sa, nullptr);
+    sigaction(SIGFPE, &sa, nullptr);
+    std::signal(SIGPIPE, SIG_IGN);
+    std::signal(SIGABRT, [](int) { PrintHostStack("ABORT"); });
+    std::set_terminate([] {
+        try {
+            if (auto e = std::current_exception()) std::rethrow_exception(e);
+            std::printf("std::terminate without exception\n");
+        } catch (const std::exception& e) {
+            std::printf("std::terminate: %s\n", e.what());
+        } catch (...) {
+            std::printf("std::terminate: unknown exception\n");
+        }
+        PrintHostStack("TERMINATE");
+        std::_Exit(3);
+    });
+}
+
+GuestThread* RegisterCurrentThread(const char* name) {
+    auto* t = new GuestThread;
+    std::snprintf(t->name, sizeof(t->name), "%s", name && *name ? name : "unnamed");
+    t->thread_id = static_cast<unsigned long>(syscall(SYS_gettid));
+    t->handle = reinterpret_cast<void*>(pthread_self());
+    t_current = t;
+    std::lock_guard lock(g_threads_mutex);
+    g_threads.push_back(t);
+    return t;
+}
+
+GuestThread* CurrentThread() { return t_current; }
+const char* CurrentThreadName() { return t_current ? t_current->name : "host"; }
+
+int AliveGuestThreads() {
+    std::lock_guard lock(g_threads_mutex);
+    int alive = 0;
+    for (const GuestThread* t : g_threads) {
+        alive += !t->finished.load();
+    }
+    return alive;
+}
+
+WaitScope::WaitScope(const char* what) : thread_(t_current) {
+    if (thread_) previous_ = thread_->waiting.exchange(what);
+}
+
+WaitScope::~WaitScope() {
+    if (thread_) {
+        thread_->waiting.store(previous_);
+        thread_->waits_completed.fetch_add(1, std::memory_order_relaxed);
+    }
+}
+
+__attribute__((noinline)) bool CallGuardedWalker(void* function, const u32* user_data, u32* flat) {
+    using Walker = void __attribute__((sysv_abi)) (*)(const u32*, u32*);
+    sigjmp_buf env;
+    GuardScope scope(&env);
+    if (sigsetjmp(env, 0) != 0) {
+        return false;
+    }
+    reinterpret_cast<Walker>(function)(user_data, flat);
+    return true;
+}
+
+GuardedReadScope::GuardedReadScope() { ++t_guarded_reads; }
+GuardedReadScope::~GuardedReadScope() { --t_guarded_reads; }
+
+void SampleThreads(double seconds, const char* reason) {
+    (void)seconds;
+    std::printf("[PROFILE] SampleThreads(%s) is not implemented on Linux yet.\n", reason ? reason : "");
+}
+
+void ProfileThreadDeep(const char* thread_name, double seconds, const char* reason) {
+    (void)thread_name;
+    (void)seconds;
+    std::printf("[PROFILE] ProfileThreadDeep(%s) is not implemented on Linux yet.\n", reason ? reason : "");
+}
+
+void DumpStallStacks(const char* reason) {
+    std::printf("[STALL-STACKS] %s (Linux thread list)\n", reason ? reason : "");
+    DumpAllThreads(reason ? reason : "STALL");
+}
+
+void DumpAllThreads(const char* reason) {
+    std::vector<GuestThread*> live;
+    {
+        std::lock_guard lock(g_threads_mutex);
+        for (GuestThread* t : g_threads) {
+            if (!t->finished.load()) live.push_back(t);
+        }
+    }
+    std::printf("\n======================== %s ========================\n", reason);
+    std::printf("%zu live game thread(s):\n", live.size());
+    for (const GuestThread* t : live) {
+        const char* waiting = t->waiting.load();
+        std::printf("* %-24s tid=%-6lu %s%s  (%llu completed waits)\n", t->name, t->thread_id,
+                    waiting ? "BLOCKED in " : "running", waiting ? waiting : "",
+                    static_cast<unsigned long long>(t->waits_completed.load()));
+    }
+    hle::log::DumpHistory();
+    std::printf("============================================================\n");
+}
+
+} // namespace runtime
+#endif

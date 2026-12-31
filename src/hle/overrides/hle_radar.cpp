@@ -140,7 +140,11 @@ void Configure(const std::filesystem::path& index_dir, const std::filesystem::pa
         g_log = nullptr;
     }
     if (!log_file.empty()) {
+#ifdef _WIN32
         g_log = _wfopen(log_file.c_str(), L"w");
+#else
+        g_log = std::fopen(log_file.c_str(), "w");
+#endif
     }
 }
 

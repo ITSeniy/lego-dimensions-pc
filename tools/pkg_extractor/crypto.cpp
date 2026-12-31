@@ -9,11 +9,22 @@
 #include <stdexcept>
 #include <vector>
 
+#ifdef _WIN32
 #include <windows.h>
 
 #include <bcrypt.h>
+#else
+#include <openssl/bn.h>
+#include <openssl/core_names.h>
+#include <openssl/evp.h>
+#include <openssl/hmac.h>
+#include <openssl/param_build.h>
+#include <openssl/rsa.h>
+#endif
 
 #include "crypto.h"
+
+#ifdef _WIN32
 
 namespace {
 
@@ -188,3 +199,180 @@ void Crypto::decryptPFS(std::span<const u8, 16> dataKey, std::span<const u8, 16>
         dst_image[i] = work[i] ^ per_block[i];
     }
 }
+#else
+
+namespace {
+
+void CheckOssl(int ok, const char* what) {
+    if (ok <= 0) {
+        throw std::runtime_error(what);
+    }
+}
+
+void AesCbcDecrypt(const u8* key, const u8* iv_in, const u8* src, u8* dst, size_t size) {
+    size &= ~size_t(15);
+    if (!size) return;
+    EVP_CIPHER_CTX* ctx = EVP_CIPHER_CTX_new();
+    if (!ctx) throw std::runtime_error("EVP_CIPHER_CTX_new");
+    try {
+        CheckOssl(EVP_DecryptInit_ex(ctx, EVP_aes_128_cbc(), nullptr, key, iv_in), "EVP_DecryptInit_ex CBC");
+        CheckOssl(EVP_CIPHER_CTX_set_padding(ctx, 0), "EVP_CIPHER_CTX_set_padding");
+        int out_len = 0, fin_len = 0;
+        CheckOssl(EVP_DecryptUpdate(ctx, dst, &out_len, src, static_cast<int>(size)), "EVP_DecryptUpdate CBC");
+        CheckOssl(EVP_DecryptFinal_ex(ctx, dst + out_len, &fin_len), "EVP_DecryptFinal_ex CBC");
+    } catch (...) {
+        EVP_CIPHER_CTX_free(ctx);
+        throw;
+    }
+    EVP_CIPHER_CTX_free(ctx);
+}
+
+void AesEcbCrypt(const u8* key, const u8* src, u8* dst, size_t size, bool encrypt) {
+    if (!size) return;
+    EVP_CIPHER_CTX* ctx = EVP_CIPHER_CTX_new();
+    if (!ctx) throw std::runtime_error("EVP_CIPHER_CTX_new");
+    try {
+        CheckOssl(EVP_CipherInit_ex(ctx, EVP_aes_128_ecb(), nullptr, key, nullptr, encrypt ? 1 : 0), "EVP_CipherInit_ex ECB");
+        CheckOssl(EVP_CIPHER_CTX_set_padding(ctx, 0), "EVP_CIPHER_CTX_set_padding ECB");
+        int out_len = 0, fin_len = 0;
+        CheckOssl(EVP_CipherUpdate(ctx, dst, &out_len, src, static_cast<int>(size)), "EVP_CipherUpdate ECB");
+        CheckOssl(EVP_CipherFinal_ex(ctx, dst + out_len, &fin_len), "EVP_CipherFinal_ex ECB");
+    } catch (...) {
+        EVP_CIPHER_CTX_free(ctx);
+        throw;
+    }
+    EVP_CIPHER_CTX_free(ctx);
+}
+
+template <typename KeySet>
+EVP_PKEY* BuildRsaPrivateKey() {
+    auto bn = [](const u8* p, size_t n) {
+        BIGNUM* b = BN_bin2bn(p, static_cast<int>(n), nullptr);
+        if (!b) throw std::runtime_error("BN_bin2bn");
+        return b;
+    };
+    BIGNUM* n = bn(KeySet::Modulus, sizeof(KeySet::Modulus));
+    BIGNUM* e = bn(KeySet::PublicExponent, sizeof(KeySet::PublicExponent));
+    BIGNUM* d = bn(KeySet::PrivateExponent, sizeof(KeySet::PrivateExponent));
+    BIGNUM* p = bn(KeySet::Prime1, sizeof(KeySet::Prime1));
+    BIGNUM* q = bn(KeySet::Prime2, sizeof(KeySet::Prime2));
+    BIGNUM* dmp1 = bn(KeySet::Exponent1, sizeof(KeySet::Exponent1));
+    BIGNUM* dmq1 = bn(KeySet::Exponent2, sizeof(KeySet::Exponent2));
+    BIGNUM* iqmp = bn(KeySet::Coefficient, sizeof(KeySet::Coefficient));
+    OSSL_PARAM_BLD* bld = OSSL_PARAM_BLD_new();
+    OSSL_PARAM* params = nullptr;
+    EVP_PKEY_CTX* pctx = nullptr;
+    EVP_PKEY* pkey = nullptr;
+    try {
+        if (!bld) throw std::runtime_error("OSSL_PARAM_BLD_new");
+        CheckOssl(OSSL_PARAM_BLD_push_BN(bld, OSSL_PKEY_PARAM_RSA_N, n), "push n");
+        CheckOssl(OSSL_PARAM_BLD_push_BN(bld, OSSL_PKEY_PARAM_RSA_E, e), "push e");
+        CheckOssl(OSSL_PARAM_BLD_push_BN(bld, OSSL_PKEY_PARAM_RSA_D, d), "push d");
+        CheckOssl(OSSL_PARAM_BLD_push_BN(bld, OSSL_PKEY_PARAM_RSA_FACTOR1, p), "push p");
+        CheckOssl(OSSL_PARAM_BLD_push_BN(bld, OSSL_PKEY_PARAM_RSA_FACTOR2, q), "push q");
+        CheckOssl(OSSL_PARAM_BLD_push_BN(bld, OSSL_PKEY_PARAM_RSA_EXPONENT1, dmp1), "push dmp1");
+        CheckOssl(OSSL_PARAM_BLD_push_BN(bld, OSSL_PKEY_PARAM_RSA_EXPONENT2, dmq1), "push dmq1");
+        CheckOssl(OSSL_PARAM_BLD_push_BN(bld, OSSL_PKEY_PARAM_RSA_COEFFICIENT1, iqmp), "push iqmp");
+        params = OSSL_PARAM_BLD_to_param(bld);
+        if (!params) throw std::runtime_error("OSSL_PARAM_BLD_to_param");
+        pctx = EVP_PKEY_CTX_new_from_name(nullptr, "RSA", nullptr);
+        if (!pctx) throw std::runtime_error("EVP_PKEY_CTX_new_from_name");
+        CheckOssl(EVP_PKEY_fromdata_init(pctx), "EVP_PKEY_fromdata_init");
+        CheckOssl(EVP_PKEY_fromdata(pctx, &pkey, EVP_PKEY_KEYPAIR, params), "EVP_PKEY_fromdata");
+    } catch (...) {
+        EVP_PKEY_CTX_free(pctx);
+        OSSL_PARAM_free(params);
+        OSSL_PARAM_BLD_free(bld);
+        BN_free(n); BN_free(e); BN_free(d); BN_free(p); BN_free(q); BN_free(dmp1); BN_free(dmq1); BN_free(iqmp);
+        throw;
+    }
+    EVP_PKEY_CTX_free(pctx);
+    OSSL_PARAM_free(params);
+    OSSL_PARAM_BLD_free(bld);
+    BN_free(n); BN_free(e); BN_free(d); BN_free(p); BN_free(q); BN_free(dmp1); BN_free(dmq1); BN_free(iqmp);
+    return pkey;
+}
+
+} // namespace
+
+void Crypto::RSA2048Decrypt(std::span<u8, 32> dec_key, std::span<const u8, 256> ciphertext, bool is_dk3) {
+    EVP_PKEY* pkey = is_dk3 ? BuildRsaPrivateKey<PkgDerivedKey3Keyset>() : BuildRsaPrivateKey<FakeKeyset>();
+    EVP_PKEY_CTX* ctx = EVP_PKEY_CTX_new(pkey, nullptr);
+    std::array<u8, 256> decrypted{};
+    size_t out_len = decrypted.size();
+    try {
+        if (!ctx) throw std::runtime_error("EVP_PKEY_CTX_new");
+        CheckOssl(EVP_PKEY_decrypt_init(ctx), "EVP_PKEY_decrypt_init");
+        CheckOssl(EVP_PKEY_CTX_set_rsa_padding(ctx, RSA_PKCS1_PADDING), "EVP_PKEY_CTX_set_rsa_padding");
+        CheckOssl(EVP_PKEY_decrypt(ctx, decrypted.data(), &out_len, ciphertext.data(), ciphertext.size()), "EVP_PKEY_decrypt");
+    } catch (...) {
+        EVP_PKEY_CTX_free(ctx);
+        EVP_PKEY_free(pkey);
+        throw;
+    }
+    EVP_PKEY_CTX_free(ctx);
+    EVP_PKEY_free(pkey);
+    std::copy(decrypted.begin(), decrypted.begin() + dec_key.size(), dec_key.begin());
+}
+
+void Crypto::ivKeyHASH256(std::span<const u8, 64> cipher_input, std::span<u8, 32> ivkey_result) {
+    unsigned int out_len = 0;
+    CheckOssl(EVP_Digest(cipher_input.data(), cipher_input.size(), ivkey_result.data(), &out_len, EVP_sha256(), nullptr),
+              "EVP_Digest SHA256");
+}
+
+void Crypto::aesCbcCfb128Decrypt(std::span<const u8, 32> ivkey, std::span<const u8, 256> ciphertext,
+                                 std::span<u8, 256> decrypted) {
+    AesCbcDecrypt(ivkey.data() + 16, ivkey.data(), ciphertext.data(), decrypted.data(), decrypted.size());
+}
+
+void Crypto::aesCbcCfb128DecryptEntry(std::span<const u8, 32> ivkey, std::span<u8> ciphertext,
+                                      std::span<u8> decrypted) {
+    AesCbcDecrypt(ivkey.data() + 16, ivkey.data(), ciphertext.data(), decrypted.data(), decrypted.size());
+}
+
+void Crypto::PfsGenCryptoKey(std::span<const u8, 32> ekpfs, std::span<const u8, 16> seed,
+                             std::span<u8, 16> dataKey, std::span<u8, 16> tweakKey) {
+    std::array<u8, 20> d{};
+    const u32 index = 1;
+    std::memcpy(d.data(), &index, sizeof(index));
+    std::memcpy(d.data() + sizeof(index), seed.data(), seed.size());
+    std::array<u8, 32> data_tweak_key{};
+    unsigned int out_len = 0;
+    if (!HMAC(EVP_sha256(), ekpfs.data(), static_cast<int>(ekpfs.size()), d.data(), d.size(), data_tweak_key.data(), &out_len)) {
+        throw std::runtime_error("HMAC SHA256");
+    }
+    std::copy(data_tweak_key.begin(), data_tweak_key.begin() + dataKey.size(), tweakKey.begin());
+    std::copy(data_tweak_key.begin() + tweakKey.size(), data_tweak_key.begin() + tweakKey.size() + dataKey.size(), dataKey.begin());
+}
+
+void Crypto::decryptPFS(std::span<const u8, 16> dataKey, std::span<const u8, 16> tweakKey,
+                        std::span<const u8> src_image, std::span<u8> dst_image, u64 sector) {
+    const size_t sectors = src_image.size() / 0x1000;
+    if (!sectors) return;
+    std::vector<u8> tweaks(sectors * 16, 0);
+    for (size_t s = 0; s < sectors; s++) {
+        const u64 current_sector = sector + s;
+        std::memcpy(tweaks.data() + s * 16, &current_sector, sizeof(u64));
+    }
+    AesEcbCrypt(tweakKey.data(), tweaks.data(), tweaks.data(), tweaks.size(), true);
+    const size_t size = sectors * 0x1000;
+    std::vector<u8> per_block(size);
+    for (size_t s = 0; s < sectors; s++) {
+        std::array<u8, 16> t;
+        std::memcpy(t.data(), tweaks.data() + s * 16, 16);
+        for (size_t off = 0; off < 0x1000; off += 16) {
+            std::memcpy(per_block.data() + s * 0x1000 + off, t.data(), 16);
+            xtsMult(t);
+        }
+    }
+    std::vector<u8> work(size);
+    for (size_t i = 0; i < size; i++) {
+        work[i] = src_image[i] ^ per_block[i];
+    }
+    AesEcbCrypt(dataKey.data(), work.data(), work.data(), size, false);
+    for (size_t i = 0; i < size; i++) {
+        dst_image[i] = work[i] ^ per_block[i];
+    }
+}
+#endif

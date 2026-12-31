@@ -277,8 +277,13 @@ int GuestScan(const char* input, const char* fmt, SysVVaList& ap) {
             tmp[max] = 0;
             const int base = conv == 'i' ? 0 : (conv == 'x' || conv == 'X') ? 16 : conv == 'o' ? 8 : 10;
             char* end;
+#ifdef _WIN32
             const u64 v = (conv == 'd' || conv == 'i') ? static_cast<u64>(_strtoi64(tmp, &end, base))
                                                        : _strtoui64(tmp, &end, base);
+#else
+            const u64 v = (conv == 'd' || conv == 'i') ? static_cast<u64>(std::strtoll(tmp, &end, base))
+                                                       : std::strtoull(tmp, &end, base);
+#endif
             if (end == tmp) {
                 return assigned;
             }

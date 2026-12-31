@@ -43,24 +43,233 @@
 #include <string>
 #include <mutex>
 #include <optional>
+#include <random>
 #include <thread>
 #include <vector>
 
+#ifdef _WIN32
 #include <windows.h>
 #include <bcrypt.h>
 #include <dwmapi.h>
 #include <objidl.h>
 #include <gdiplus.h>
-
 #include <intrin.h>
+#else
+#include <cwctype>
+#include <sys/socket.h>
+#include <sys/un.h>
+#include <unistd.h>
+#include <x86intrin.h>
+#include <SDL3/SDL.h>
+#ifdef LD_HAS_CAIRO
+#include <cairo/cairo.h>
+#include <pango/pangocairo.h>
+#endif
+#endif
 
+#include "common/platform.h"
 #include "common/toypad_catalog_protocol.h"
 #include "hle/overrides/hle_equeue.h"
 #include "hle/overrides/hle_filesystem.h"
 #include "hle/overrides/hle_override.h"
+#include "hle/overrides/hle_pad_sdl.h"
 #include "hle/hle_log.h"
 #include "runtime/crash_handler.h"
 #include "runtime/hwmon.h"
+
+#ifndef _WIN32
+namespace {
+
+struct RECT {
+    long left = 0, top = 0, right = 0, bottom = 0;
+};
+
+int _wcsicmp(const wchar_t* a, const wchar_t* b) {
+    while (*a && *b) {
+        const wint_t ca = std::towlower(*a++), cb = std::towlower(*b++);
+        if (ca != cb) return ca < cb ? -1 : 1;
+    }
+    return (*a == *b) ? 0 : (*a < *b ? -1 : 1);
+}
+
+std::string WToUtf8(const std::wstring& ws) {
+    std::string out;
+    out.reserve(ws.size());
+    for (wchar_t wc : ws) {
+        const uint32_t cp = static_cast<uint32_t>(wc);
+        if (cp < 0x80) {
+            out.push_back(static_cast<char>(cp));
+        } else if (cp < 0x800) {
+            out.push_back(static_cast<char>(0xC0 | (cp >> 6)));
+            out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+        } else if (cp < 0x10000) {
+            out.push_back(static_cast<char>(0xE0 | (cp >> 12)));
+            out.push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3F)));
+            out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+        } else {
+            out.push_back(static_cast<char>(0xF0 | (cp >> 18)));
+            out.push_back(static_cast<char>(0x80 | ((cp >> 12) & 0x3F)));
+            out.push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3F)));
+            out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+        }
+    }
+    return out;
+}
+
+std::wstring Utf8ToW(const std::string& s) {
+    std::wstring out;
+    out.reserve(s.size());
+    for (size_t i = 0; i < s.size();) {
+        const unsigned char c = static_cast<unsigned char>(s[i]);
+        uint32_t cp = c;
+        if (c < 0x80) {
+            ++i;
+        } else if ((c & 0xE0) == 0xC0 && i + 1 < s.size()) {
+            cp = ((c & 0x1F) << 6) | (static_cast<unsigned char>(s[i + 1]) & 0x3F);
+            i += 2;
+        } else if ((c & 0xF0) == 0xE0 && i + 2 < s.size()) {
+            cp = ((c & 0x0F) << 12) | ((static_cast<unsigned char>(s[i + 1]) & 0x3F) << 6) |
+                 (static_cast<unsigned char>(s[i + 2]) & 0x3F);
+            i += 3;
+        } else if ((c & 0xF8) == 0xF0 && i + 3 < s.size()) {
+            cp = ((c & 0x07) << 18) | ((static_cast<unsigned char>(s[i + 1]) & 0x3F) << 12) |
+                 ((static_cast<unsigned char>(s[i + 2]) & 0x3F) << 6) | (static_cast<unsigned char>(s[i + 3]) & 0x3F);
+            i += 4;
+        } else {
+            ++i;
+        }
+        out.push_back(static_cast<wchar_t>(cp));
+    }
+    return out;
+}
+
+std::mutex g_ini_mutex;
+
+std::string ReadIniUtf8(const std::string& path, const std::string& section, const std::string& key,
+                        const std::string& def) {
+    std::lock_guard lock(g_ini_mutex);
+    std::ifstream in(path);
+    if (!in) return def;
+    std::string line;
+    bool in_sec = false;
+    while (std::getline(in, line)) {
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        size_t s = line.find_first_not_of(" \t");
+        if (s == std::string::npos || line[s] == ';' || line[s] == '#') continue;
+        if (line[s] == '[') {
+            const size_t e = line.find(']', s + 1);
+            if (e != std::string::npos) {
+                const std::string sec = line.substr(s + 1, e - s - 1);
+                in_sec = platform::StrCaseCmp(sec.c_str(), section.c_str()) == 0;
+            }
+            continue;
+        }
+        if (!in_sec) continue;
+        const size_t eq = line.find('=', s);
+        if (eq == std::string::npos) continue;
+        std::string k = line.substr(s, eq - s);
+        while (!k.empty() && (k.back() == ' ' || k.back() == '\t')) k.pop_back();
+        if (platform::StrCaseCmp(k.c_str(), key.c_str()) == 0) {
+            std::string v = line.substr(eq + 1);
+            size_t vs = v.find_first_not_of(" \t");
+            return vs == std::string::npos ? std::string() : v.substr(vs);
+        }
+    }
+    return def;
+}
+
+void WriteIniUtf8(const std::string& path, const std::string& section, const std::string& key, const std::string& val) {
+    std::lock_guard lock(g_ini_mutex);
+    std::vector<std::string> lines;
+    {
+        std::ifstream in(path);
+        std::string line;
+        while (std::getline(in, line)) {
+            if (!line.empty() && line.back() == '\r') line.pop_back();
+            lines.push_back(std::move(line));
+        }
+    }
+    bool in_sec = false, found_sec = false, updated = false;
+    size_t insert_at = lines.size();
+    for (size_t i = 0; i < lines.size(); ++i) {
+        const std::string& line = lines[i];
+        size_t s = line.find_first_not_of(" \t");
+        if (s == std::string::npos || line[s] == ';' || line[s] == '#') continue;
+        if (line[s] == '[') {
+            if (in_sec && !updated) insert_at = i;
+            const size_t e = line.find(']', s + 1);
+            if (e != std::string::npos) {
+                const std::string sec = line.substr(s + 1, e - s - 1);
+                in_sec = platform::StrCaseCmp(sec.c_str(), section.c_str()) == 0;
+                if (in_sec) found_sec = true;
+            }
+            continue;
+        }
+        if (!in_sec) continue;
+        const size_t eq = line.find('=', s);
+        if (eq == std::string::npos) continue;
+        std::string k = line.substr(s, eq - s);
+        while (!k.empty() && (k.back() == ' ' || k.back() == '\t')) k.pop_back();
+        if (platform::StrCaseCmp(k.c_str(), key.c_str()) == 0) {
+            lines[i] = key + "=" + val;
+            updated = true;
+            break;
+        }
+        insert_at = i + 1;
+    }
+    if (!updated) {
+        if (!found_sec) {
+            lines.push_back("[" + section + "]");
+            lines.push_back(key + "=" + val);
+        } else {
+            lines.insert(lines.begin() + static_cast<std::ptrdiff_t>(insert_at), key + "=" + val);
+        }
+    }
+    std::ofstream out(path, std::ios::trunc);
+    for (const std::string& l : lines) out << l << "\n";
+}
+
+u32 GetPrivateProfileStringW(const wchar_t* sec, const wchar_t* key, const wchar_t* def, wchar_t* out, u32 cap,
+                             const wchar_t* file) {
+    if (!out || !cap) return 0;
+    const std::string val = ReadIniUtf8(WToUtf8(file ? file : L""), WToUtf8(sec ? sec : L""),
+                                        WToUtf8(key ? key : L""), WToUtf8(def ? def : L""));
+    const std::wstring w = Utf8ToW(val);
+    const size_t n = std::min<size_t>(w.size(), cap - 1);
+    std::memcpy(out, w.data(), n * sizeof(wchar_t));
+    out[n] = L'\0';
+    return static_cast<u32>(n);
+}
+
+int GetPrivateProfileIntW(const wchar_t* sec, const wchar_t* key, int def, const wchar_t* file) {
+    const std::string val = ReadIniUtf8(WToUtf8(file ? file : L""), WToUtf8(sec ? sec : L""),
+                                        WToUtf8(key ? key : L""), "");
+    if (val.empty()) return def;
+    try {
+        return std::stoi(val);
+    } catch (...) {
+        return def;
+    }
+}
+
+void WritePrivateProfileStringW(const wchar_t* sec, const wchar_t* key, const wchar_t* val, const wchar_t* file) {
+    WriteIniUtf8(WToUtf8(file ? file : L""), WToUtf8(sec ? sec : L""), WToUtf8(key ? key : L""),
+                 WToUtf8(val ? val : L""));
+}
+
+bool GetWindowRectPx(void* win, RECT* rc) {
+    if (!win || !rc) return false;
+    int w = 0, h = 0;
+    if (!SDL_GetWindowSizeInPixels(static_cast<SDL_Window*>(win), &w, &h) || w <= 0 || h <= 0) return false;
+    rc->left = 0;
+    rc->top = 0;
+    rc->right = w;
+    rc->bottom = h;
+    return true;
+}
+
+} // namespace
+#endif
 
 namespace hle::gnm {
 void WarmupStatus(char* text, size_t size); // hle_gnm.cpp
@@ -135,8 +344,15 @@ std::vector<FlipListener> g_listeners;
 std::deque<PendingFlip> g_pending;
 FlipStatus g_status{};
 std::atomic<u64> g_flip_count{0};
+#ifdef _WIN32
 std::atomic<HWND> g_hwnd{nullptr};
 std::atomic<HWND> g_toypad_input_window{nullptr};
+#else
+std::atomic<void*> g_hwnd{nullptr};
+std::atomic<bool> g_window_focused{false};
+std::atomic<int> g_req_fullscreen{-1};
+std::atomic<u64> g_req_resize{0};
+#endif
 std::atomic<bool> g_toypad_open_queued{false};
 std::filesystem::path g_toypad_catalog_path;
 bool g_toypad_classic_mode = false;
@@ -148,7 +364,9 @@ u64 NowMicros() {
 }
 
 // ------------------------------- janela -------------------------------------
+#ifdef _WIN32
 constexpr UINT_PTR kTitleTimer = 1, kToypadOpenTimer = 2;
+#endif
 
 // Fase 60: tela cheia sem bordas (janela WS_POPUP do tamanho do monitor). O swapchain acompanha o novo
 // tamanho como num redimensionamento comum. F11 alterna; --fullscreen abre assim.
@@ -202,7 +420,7 @@ constexpr std::array<float, 4> kPropDistanceSquared{1.0f, 1.25f * 1.25f, 1.50f *
 
 bool NativeOptionsVisible() {
     const u64 last = g_options_last_render.load(std::memory_order_relaxed);
-    return last && GetTickCount64() - last < 350;
+    return last && platform::TickMs() - last < 350;
 }
 
 u8* NativeOption(u8* screen, size_t offset) {
@@ -216,7 +434,7 @@ std::array<u8*, 3> NativeOptionWidgets(u8* entry) {
 }
 
 void HLE_SYSV_ABI DrawNativeOptions(const void* data, u8* screen) {
-    g_options_last_render.store(GetTickCount64(), std::memory_order_relaxed);
+    g_options_last_render.store(platform::TickMs(), std::memory_order_relaxed);
     auto* active_entry = screen == g_native_options_screen && g_native_graphics_slot
         ? NativeOption(screen, g_native_graphics_slot) : nullptr;
     if (g_native_confirm && (!active_entry || active_entry != g_native_graphics_entry || !active_entry[0x229])) {
@@ -267,7 +485,7 @@ void HLE_SYSV_ABI DrawLegacyGraphics(u8* screen, const char* back, const int* me
         g_legacy_graphics_row = row;
         log::Tagged("VIDEO-MENU", "pause graphics item enabled (row %d)", row);
     }
-    g_options_last_render.store(GetTickCount64(), std::memory_order_relaxed);
+    g_options_last_render.store(platform::TickMs(), std::memory_order_relaxed);
     g_legacy_menu_line(screen, lang::Pt() ? "Gr\xc3\xa1" "ficos" : "Graphics", alpha);
 }
 
@@ -313,7 +531,9 @@ std::atomic<int> g_menu_selected{0};
 std::atomic<int> g_save_confirm_timer{0};
 std::atomic<bool> g_save_needs_xess_restart{false};
 std::atomic<bool> g_save_needs_resolution_restart{false};
+#ifdef _WIN32
 WINDOWPLACEMENT g_windowed_placement{sizeof(WINDOWPLACEMENT)};
+#endif
 
 static std::vector<int> GetFilteredAchievements(int filter) {
     size_t count = 0;
@@ -535,12 +755,23 @@ constexpr std::array<int, 5> kAnisotropyLevels{0, 2, 4, 8, 16};
 
 static std::filesystem::path GetLauncherIniPath() {
     if (!g_launcher_ini_path.empty()) return g_launcher_ini_path;
+#ifdef _WIN32
     wchar_t exe[MAX_PATH];
     if (GetModuleFileNameW(nullptr, exe, MAX_PATH)) {
         std::filesystem::path root = std::filesystem::path(exe).parent_path();
         if (root.filename() == L"build") root = root.parent_path();
         return root / L"launcher.ini";
     }
+#else
+    char exe[4096] = {};
+    const ssize_t n = readlink("/proc/self/exe", exe, sizeof(exe) - 1);
+    if (n > 0) {
+        std::filesystem::path root = std::filesystem::path(std::string(exe, static_cast<size_t>(n))).parent_path();
+        const std::string fn = root.filename().string();
+        if (fn == "build" || fn == "build-linux") root = root.parent_path();
+        return root / "launcher.ini";
+    }
+#endif
     return {};
 }
 
@@ -563,10 +794,14 @@ static std::wstring ReadLauncherIni(const wchar_t* key, const wchar_t* def = L""
 
 static std::string Narrow(const std::wstring& ws) {
     if (ws.empty()) return {};
+#ifdef _WIN32
     int size = WideCharToMultiByte(CP_UTF8, 0, ws.data(), static_cast<int>(ws.size()), nullptr, 0, nullptr, nullptr);
     std::string s(size, 0);
     WideCharToMultiByte(CP_UTF8, 0, ws.data(), static_cast<int>(ws.size()), s.data(), size, nullptr, nullptr);
     return s;
+#else
+    return WToUtf8(ws);
+#endif
 }
 
 // ---- Controles de imagem ao vivo (aba F5) ----
@@ -736,10 +971,12 @@ static std::string FormatImageSliderValue(int slider_idx) {
     return std::string(buf);
 }
 
-void SetFullscreen(HWND hwnd, bool enabled) {
+void SetFullscreen(void* win, bool enabled) {
     if (enabled == g_fullscreen) {
         return;
     }
+#ifdef _WIN32
+    HWND hwnd = static_cast<HWND>(win);
     if (enabled) {
         GetWindowPlacement(hwnd, &g_windowed_placement);
         int screen_w = GetSystemMetrics(SM_CXSCREEN);
@@ -752,6 +989,10 @@ void SetFullscreen(HWND hwnd, bool enabled) {
         SetWindowPlacement(hwnd, &g_windowed_placement);
         SetWindowPos(hwnd, nullptr, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_FRAMECHANGED | SWP_SHOWWINDOW);
     }
+#else
+    (void)win;
+    g_req_fullscreen.store(enabled ? 1 : 0, std::memory_order_release);
+#endif
     g_fullscreen = enabled;
     log::Tagged("WINDOW", "%s", enabled ? "fullscreen" : "window");
     render::VulkanRenderer::Instance().RequestSwapchainRebuild();
@@ -813,13 +1054,12 @@ void InstallNativeGraphicsMenu(const loader::ElfPieLoader& elf) {
         0x55, 0x48, 0x89, 0xe5, 0x41, 0x57, 0x41, 0x56, 0x41, 0x54, 0x53, 0x48, 0x83, 0xec, 0x20, 0x48};
     // O ultimo byte da assinatura inicia o mov seguinte e fica no eboot.
     if (g_original_options_event && matches(confirm, confirm_code)) {
-        if (auto* thunk = static_cast<u8*>(VirtualAlloc(nullptr, 4096, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE))) {
+        if (auto* thunk = static_cast<u8*>(platform::AllocPages(nullptr, 4096, false))) {
             const size_t prologue = confirm_code.size() - 1;
             std::memcpy(thunk, confirm_code.data(), prologue);
             absolute_jump(thunk + prologue, elf.base_address() + confirm + prologue);
-            DWORD old = 0;
-            if (VirtualProtect(thunk, 4096, PAGE_EXECUTE_READ, &old)) {
-                FlushInstructionCache(GetCurrentProcess(), thunk, prologue + 12);
+            if (platform::ProtectPages(thunk, 4096, true, false, true)) {
+                platform::FlushICache(thunk, prologue + 12);
                 g_native_get_child = reinterpret_cast<NativeGetChild>(elf.base() + 0xb74cf0);
                 g_native_set_text = reinterpret_cast<NativeSetText>(elf.base() + 0xb816a0);
                 g_native_get_focus = reinterpret_cast<NativeGetFocus>(elf.base() + 0xb7fef0);
@@ -827,7 +1067,7 @@ void InstallNativeGraphicsMenu(const loader::ElfPieLoader& elf) {
                 absolute_jump(elf.base() + confirm, reinterpret_cast<u64>(ConfirmNativeOptions));
                 std::fill(elf.base() + confirm + 12, elf.base() + confirm + prologue, 0x90);
             } else {
-                VirtualFree(thunk, 0, MEM_RELEASE);
+                platform::FreePages(thunk, 4096);
             }
         }
     }
@@ -841,13 +1081,12 @@ void InstallNativeGraphicsMenu(const loader::ElfPieLoader& elf) {
     constexpr std::array<u8, 13> legacy_update_code{
         0x55,0x48,0x89,0xe5,0x41,0x57,0x41,0x56,0x41,0x55,0x41,0x54,0x53};
     if (matches(legacy_line, legacy_line_code) && matches(legacy_update, legacy_update_code)) {
-        if (auto* thunk = static_cast<u8*>(VirtualAlloc(nullptr, 4096, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE))) {
+        if (auto* thunk = static_cast<u8*>(platform::AllocPages(nullptr, 4096, false))) {
             const auto prologue = legacy_update_code.size();
             std::memcpy(thunk, legacy_update_code.data(), prologue);
             absolute_jump(thunk + prologue, elf.base_address() + legacy_update + prologue);
-            DWORD old = 0;
-            if (VirtualProtect(thunk, 4096, PAGE_EXECUTE_READ, &old)) {
-                FlushInstructionCache(GetCurrentProcess(), thunk, prologue + 12);
+            if (platform::ProtectPages(thunk, 4096, true, false, true)) {
+                platform::FlushICache(thunk, prologue + 12);
                 g_legacy_options_update = reinterpret_cast<LegacyOptionsUpdate>(thunk);
                 g_legacy_menu_line = reinterpret_cast<LegacyMenuLine>(elf.base() + 0xb51d20);
                 absolute_jump(elf.base() + legacy_update, reinterpret_cast<u64>(UpdateLegacyOptions));
@@ -864,7 +1103,7 @@ void InstallNativeGraphicsMenu(const loader::ElfPieLoader& elf) {
                 code[24] = 0xd0;
                 std::memcpy(elf.base() + legacy_line, code.data(), code.size());
             } else {
-                VirtualFree(thunk, 0, MEM_RELEASE);
+                platform::FreePages(thunk, 4096);
             }
         }
     }
@@ -922,8 +1161,7 @@ void InstallNativeGraphicsMenu(const loader::ElfPieLoader& elf) {
         const auto near_base = elf.base_address() + loader::ElfPieLoader::kReserveSize;
         u8* page = nullptr;
         for (u64 gap = 0; !page && gap < 0x400000; gap += 0x10000) {
-            page = static_cast<u8*>(VirtualAlloc(reinterpret_cast<void*>(near_base + gap), 4096,
-                                                MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+            page = static_cast<u8*>(platform::AllocPages(reinterpret_cast<void*>(near_base + gap), 4096, false));
         }
         if (page) {
             const auto write_jump = [](u8* at, const u8* dest) {
@@ -965,9 +1203,8 @@ void InstallNativeGraphicsMenu(const loader::ElfPieLoader& elf) {
                 std::memcpy(extra + 3, &disabled, sizeof(disabled));
                 write_jump(extra + select.size(), elf.base() + dof_sites[i].offset + kDofLoadBytes);
             }
-            DWORD old = 0;
-            if (VirtualProtect(page, 4096, PAGE_EXECUTE_READ, &old)) {
-                FlushInstructionCache(GetCurrentProcess(), page, 4096);
+            if (platform::ProtectPages(page, 4096, true, false, true)) {
+                platform::FlushICache(page, 4096);
                 const auto install_jump = [&](u64 offset, size_t size, const u8* thunk) {
                     auto* at = elf.base() + offset;
                     write_jump(at, thunk);
@@ -986,7 +1223,7 @@ void InstallNativeGraphicsMenu(const loader::ElfPieLoader& elf) {
                 g_scene_distance_supported = patch_distance;
                 g_props_distance_supported = patch_props;
             } else {
-                VirtualFree(page, 0, MEM_RELEASE);
+                platform::FreePages(page, 4096);
             }
         }
     }
@@ -997,6 +1234,7 @@ void InstallNativeGraphicsMenu(const loader::ElfPieLoader& elf) {
 void SetWindowResolution(u32 width, u32 height) {
     g_window_width = width;
     g_window_height = height;
+#ifdef _WIN32
     HWND hwnd = static_cast<HWND>(WindowHandle());
     if (hwnd && !g_fullscreen) {
         RECT rect{0, 0, static_cast<LONG>(width), static_cast<LONG>(height)};
@@ -1009,6 +1247,11 @@ void SetWindowResolution(u32 width, u32 height) {
         int y = (screen_h > win_h) ? (screen_h - win_h) / 2 : 0;
         SetWindowPos(hwnd, nullptr, x, y, win_w, win_h, SWP_NOZORDER | SWP_FRAMECHANGED | SWP_SHOWWINDOW);
     }
+#else
+    if (WindowHandle() && !g_fullscreen) {
+        g_req_resize.store((static_cast<u64>(width) << 32) | height, std::memory_order_release);
+    }
+#endif
     render::VulkanRenderer::Instance().RequestSwapchainRebuild();
 }
 
@@ -1025,7 +1268,7 @@ static void ApplyAndSaveVideoSettings() {
         hle::videoout::OpenMpRoomDialog();
         return;
     }
-    HWND hwnd = static_cast<HWND>(WindowHandle());
+    void* hwnd = WindowHandle();
 
     // Resolution: both the window and internal render targets apply live!
     auto& renderer = render::VulkanRenderer::Instance();
@@ -1337,9 +1580,8 @@ static void InitMenuDefaults() {
         else g_menu_items[kMenuTrophySound].selected = 0;
 
         GetPrivateProfileStringW(L"launcher", L"popup_style", L"ps5", buf, 64, ini.wstring().c_str());
-        char style[64]{};
-        WideCharToMultiByte(CP_ACP, 0, buf, -1, style, sizeof(style), nullptr, nullptr);
-        g_menu_items[kMenuPopupStyle].selected = std::max(0, hle::trophy_popup::StyleIndex(style));
+        const std::string style = Narrow(buf);
+        g_menu_items[kMenuPopupStyle].selected = std::max(0, hle::trophy_popup::StyleIndex(style.c_str()));
 
         int bf = GetPrivateProfileIntW(L"launcher", L"blank_frequency", 900, ini.wstring().c_str());
         if (bf == 600) g_menu_items[kMenuBlankFreq].selected = 1;
@@ -1685,6 +1927,7 @@ void MpCopyInvite() {
     }
     text += pt ? L"\r\nNo jogo: F3 > código e senha > Entrar na Sala" : L"\r\nIn game: F3 > code and password > Join Room";
     bool ok = false;
+#ifdef _WIN32
     if (OpenClipboard(static_cast<HWND>(WindowHandle()))) {
         EmptyClipboard();
         const size_t bytes = (text.size() + 1) * sizeof(wchar_t);
@@ -1696,6 +1939,9 @@ void MpCopyInvite() {
         }
         CloseClipboard();
     }
+#else
+    ok = SDL_SetClipboardText(Narrow(text).c_str());
+#endif
     MpFlash(ok ? (pt ? "CONVITE COPIADO: COLE NO DISCORD / WHATSAPP" : "INVITE COPIED: PASTE IT IN DISCORD / WHATSAPP")
                : (pt ? "NAO DEU PARA COPIAR (AREA DE TRANSFERENCIA OCUPADA)" : "COULD NOT COPY (CLIPBOARD BUSY)"));
 }
@@ -1821,6 +2067,7 @@ std::string MpRefusedText() {
 }
 
 // ---- Dialogo Win32 de configuracao / entrada de sala (F3) ----
+#ifdef _WIN32
 static HWND s_mp_dialog = nullptr;
 static HWND s_mp_edits[4] = {}; // servidor, sala, nome, senha
 static bool s_mp_dialog_new = false; // 4.5.4: a janela aberta e "criar rede nova"
@@ -2250,6 +2497,487 @@ void OpenMpRoomDialog(bool new_network) {
 bool IsMpDialogOpen() {
     return s_mp_dialog != nullptr && IsWindow(s_mp_dialog);
 }
+#else
+// ---- Linux F3 Multiplayer Room modal (Cairo+Vulkan overlay with SDL3 text input & clipboard) ----
+struct SavedNetworkLinux {
+    std::string code, pass;
+};
+
+static std::vector<SavedNetworkLinux> LoadSavedNetworksLinux() {
+    std::vector<SavedNetworkLinux> out;
+    for (int i = 1; i <= 8; ++i) {
+        const std::wstring v = ReadLauncherIni((L"mp_rede" + std::to_wstring(i)).c_str(), L"");
+        if (v.empty()) continue;
+        const std::string s = Narrow(v);
+        const size_t tab = s.find('\t');
+        out.push_back({s.substr(0, tab), tab == std::string::npos ? std::string() : s.substr(tab + 1)});
+    }
+    return out;
+}
+
+static void RememberNetworkLinux(const std::string& code, const std::string& pass) {
+    if (code.empty()) return;
+    std::vector<SavedNetworkLinux> list = LoadSavedNetworksLinux();
+    std::erase_if(list, [&](const SavedNetworkLinux& n) { return n.code == code; });
+    list.insert(list.begin(), {code, pass});
+    for (int i = 1; i <= 8; ++i) {
+        const std::wstring key = L"mp_rede" + std::to_wstring(i);
+        if (i <= static_cast<int>(list.size())) {
+            const std::string val = list[i - 1].code + "\t" + list[i - 1].pass;
+            WriteLauncherIni(key.c_str(), std::wstring(val.begin(), val.end()).c_str());
+        } else {
+            WriteLauncherIni(key.c_str(), L"");
+        }
+    }
+}
+
+static std::string CleanRoomLinux(const std::string& room) {
+    std::string out;
+    for (char c : room) {
+        if (c >= 'a' && c <= 'z') c = static_cast<char>(c - 32);
+        if ((c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')) out += c;
+    }
+    if (out.size() > 12) out.resize(12);
+    return out;
+}
+
+static std::string GenerateRoomCodeLinux() {
+    static const char kChars[] = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+    std::random_device rd;
+    std::string code;
+    for (int i = 0; i < 8; ++i) code += kChars[rd() % 32];
+    return code;
+}
+
+static std::string MpDialogStatusLinux(bool pt, bool* bad) {
+    *bad = false;
+    if (runtime::multiplayer::Leaving()) {
+        *bad = true;
+        return pt ? "SAINDO DA REDE..." : "LEAVING THE NETWORK...";
+    }
+    if (!runtime::multiplayer::Enabled()) {
+        const std::string error = runtime::multiplayer::LastError();
+        if (!error.empty()) {
+            *bad = true;
+            return (pt ? "NAO CONECTOU: " : "COULD NOT CONNECT: ") + error;
+        }
+        return pt ? "FORA DA REDE - crie uma rede nova abaixo ou entre com um codigo"
+                  : "OFFLINE - create a new network below or join with a code";
+    }
+    const std::string room = runtime::mp_net::RoomCode();
+    std::string text = (pt ? "NA REDE " : "IN NETWORK ") + room;
+    if (runtime::mp_net::SelfId() && runtime::mp_net::OwnerId() == runtime::mp_net::SelfId())
+        text += pt ? " - VOCE E O DONO" : " - YOU ARE THE OWNER";
+    if (runtime::mp_net::RoomLocked()) text += pt ? " (TRANCADA)" : " (LOCKED)";
+    return text;
+}
+
+constexpr int kMpDlgW = 560;
+constexpr int kMpDlgH = 520;
+constexpr u64 kMpDialogTexKey = 0x7E0F'A11C'0000'0003ull;
+
+struct MpModalState {
+    std::mutex mutex;
+    bool new_network = false;
+    std::string fields[4]; // 0=server, 1=room, 2=name, 3=pass
+    std::vector<SavedNetworkLinux> saved;
+    int saved_idx = -1; // -1 = none picked
+    int focus = 2;      // 0=saved, 1=server, 2=room, 3=name, 4=pass, 5=new_room, 6=leave, 7=cancel, 8=join
+    std::string status;
+    bool status_bad = false;
+    u32 version = 0;
+    float card_x = 0, card_y = 0, card_w = 0, card_h = 0;
+};
+
+static MpModalState g_mp_modal;
+static std::atomic<bool> g_mp_modal_open{false};
+
+static void MpModalSubmitLocked() {
+    std::string server = g_mp_modal.fields[0];
+    std::erase(server, '"');
+    std::erase(server, ' ');
+    if (server.empty()) server = "wss://lego-dimensions-mp-server.onrender.com";
+    std::string room = CleanRoomLinux(g_mp_modal.fields[1]);
+    std::string name = g_mp_modal.fields[2];
+    std::erase(name, '"');
+    if (name.empty()) name = "Jogador";
+    std::string pass = g_mp_modal.fields[3];
+    std::erase(pass, '"');
+    std::erase(pass, '|');
+
+    WriteLauncherIni(L"multiplayer", L"1");
+    WriteLauncherIni(L"mp_servidor", std::wstring(server.begin(), server.end()).c_str());
+    WriteLauncherIni(L"mp_sala", std::wstring(room.begin(), room.end()).c_str());
+    WriteLauncherIni(L"mp_nome", std::wstring(name.begin(), name.end()).c_str());
+    WriteLauncherIni(L"mp_senha", std::wstring(pass.begin(), pass.end()).c_str());
+    RememberNetworkLinux(room, pass);
+
+    runtime::multiplayer::SetRoomCreator(g_mp_modal.new_network);
+    if (!runtime::multiplayer::Connect(server, room, name, pass)) {
+        bool bad = false;
+        g_mp_modal.status = MpDialogStatusLinux(lang::Pt(), &bad);
+        g_mp_modal.status_bad = true;
+        ++g_mp_modal.version;
+        return;
+    }
+    g_mp_modal_open.store(false, std::memory_order_release);
+    if (!g_mp_panel_open.load()) {
+        ToggleMpRoomMenu();
+    }
+}
+
+static void MpModalStepFocusLocked(int delta) {
+    const bool has_leave = runtime::multiplayer::Enabled();
+    for (int tries = 0; tries < 9; ++tries) {
+        g_mp_modal.focus = (g_mp_modal.focus + delta + 9) % 9;
+        if (g_mp_modal.focus == 0 && g_mp_modal.saved.empty()) continue;
+        if (g_mp_modal.focus == 6 && !has_leave) continue;
+        break;
+    }
+    ++g_mp_modal.version;
+}
+
+static void MpModalStepSavedLocked(int delta) {
+    if (g_mp_modal.saved.empty()) return;
+    const int n = static_cast<int>(g_mp_modal.saved.size());
+    if (g_mp_modal.saved_idx < 0) g_mp_modal.saved_idx = delta > 0 ? 0 : n - 1;
+    else g_mp_modal.saved_idx = (g_mp_modal.saved_idx + delta + n) % n;
+    g_mp_modal.fields[1] = g_mp_modal.saved[g_mp_modal.saved_idx].code;
+    g_mp_modal.fields[3] = g_mp_modal.saved[g_mp_modal.saved_idx].pass;
+    ++g_mp_modal.version;
+}
+
+static void MpModalHandleText(const char* text) {
+    if (!text) return;
+    std::lock_guard lock(g_mp_modal.mutex);
+    if (g_mp_modal.focus < 1 || g_mp_modal.focus > 4) return;
+    const int idx = g_mp_modal.focus - 1;
+    const size_t limit = idx == 0 ? 200 : (idx == 1 ? 12 : (idx == 3 ? 32 : 16));
+    std::string& dst = g_mp_modal.fields[idx];
+    for (const char* p = text; *p; ++p) {
+        const unsigned char ch = static_cast<unsigned char>(*p);
+        if (ch < 32 || ch == 127) continue;
+        if (dst.size() >= limit) break;
+        if (idx == 1) {
+            char u = static_cast<char>(std::toupper(ch));
+            if ((u >= 'A' && u <= 'Z') || (u >= '0' && u <= '9')) dst += u;
+        } else {
+            dst += static_cast<char>(ch);
+        }
+    }
+    ++g_mp_modal.version;
+}
+
+static void MpModalHandleKey(const SDL_KeyboardEvent& kev) {
+    const SDL_Scancode sc = kev.scancode;
+    const bool fresh = !kev.repeat;
+    const SDL_Keymod mods = SDL_GetModState();
+    std::lock_guard lock(g_mp_modal.mutex);
+    if (sc == SDL_SCANCODE_ESCAPE && fresh) {
+        g_mp_modal_open.store(false, std::memory_order_release);
+        return;
+    }
+    if (sc == SDL_SCANCODE_TAB) {
+        MpModalStepFocusLocked((mods & SDL_KMOD_SHIFT) ? -1 : 1);
+        return;
+    }
+    if (sc == SDL_SCANCODE_UP) {
+        MpModalStepFocusLocked(-1);
+        return;
+    }
+    if (sc == SDL_SCANCODE_DOWN) {
+        MpModalStepFocusLocked(1);
+        return;
+    }
+    if (g_mp_modal.focus == 0 && (sc == SDL_SCANCODE_LEFT || sc == SDL_SCANCODE_RIGHT)) {
+        MpModalStepSavedLocked(sc == SDL_SCANCODE_RIGHT ? 1 : -1);
+        return;
+    }
+    if (g_mp_modal.focus >= 1 && g_mp_modal.focus <= 4) {
+        std::string& dst = g_mp_modal.fields[g_mp_modal.focus - 1];
+        if (sc == SDL_SCANCODE_BACKSPACE && !dst.empty()) {
+            dst.pop_back();
+            ++g_mp_modal.version;
+            return;
+        }
+        if ((mods & SDL_KMOD_CTRL) && sc == SDL_SCANCODE_U && fresh) {
+            dst.clear();
+            ++g_mp_modal.version;
+            return;
+        }
+        if ((mods & SDL_KMOD_CTRL) && sc == SDL_SCANCODE_V && fresh) {
+            if (char* clip = SDL_GetClipboardText()) {
+                const int idx = g_mp_modal.focus - 1;
+                const size_t limit = idx == 0 ? 200 : (idx == 1 ? 12 : (idx == 3 ? 32 : 16));
+                for (const char* p = clip; *p && dst.size() < limit; ++p) {
+                    const unsigned char ch = static_cast<unsigned char>(*p);
+                    if (ch < 32 || ch == 127) continue;
+                    if (idx == 1) {
+                        char u = static_cast<char>(std::toupper(ch));
+                        if ((u >= 'A' && u <= 'Z') || (u >= '0' && u <= '9')) dst += u;
+                    } else {
+                        dst += static_cast<char>(ch);
+                    }
+                }
+                SDL_free(clip);
+                ++g_mp_modal.version;
+            }
+            return;
+        }
+    }
+    if ((sc == SDL_SCANCODE_RETURN || sc == SDL_SCANCODE_KP_ENTER) && fresh) {
+        if (g_mp_modal.focus == 5) {
+            g_mp_modal.fields[1] = GenerateRoomCodeLinux();
+            ++g_mp_modal.version;
+        } else if (g_mp_modal.focus == 6) {
+            runtime::multiplayer::Disconnect();
+            g_mp_modal_open.store(false, std::memory_order_release);
+        } else if (g_mp_modal.focus == 7) {
+            g_mp_modal_open.store(false, std::memory_order_release);
+        } else {
+            MpModalSubmitLocked();
+        }
+    }
+}
+
+static void MpModalHandleMouse(float mx, float my) {
+    std::lock_guard lock(g_mp_modal.mutex);
+    if (g_mp_modal.card_w <= 0.0f || g_mp_modal.card_h <= 0.0f) return;
+    const float sx = (mx - g_mp_modal.card_x) * (static_cast<float>(kMpDlgW) / g_mp_modal.card_w);
+    const float sy = (my - g_mp_modal.card_y) * (static_cast<float>(kMpDlgH) / g_mp_modal.card_h);
+    if (sx < 0 || sx > kMpDlgW || sy < 0 || sy > kMpDlgH) return;
+    auto in_rect = [&](float x, float y, float w, float h) { return sx >= x && sx <= x + w && sy >= y && sy <= y + h; };
+
+    if (in_rect(24, 134, 512, 30) && !g_mp_modal.saved.empty()) {
+        g_mp_modal.focus = 0;
+        MpModalStepSavedLocked(sx < 280 ? -1 : 1);
+        return;
+    }
+    for (int i = 0; i < 4; ++i) {
+        const float y = 194.0f + i * 58.0f;
+        const float w = (i == 1) ? 356.0f : 512.0f;
+        if (in_rect(24, y, w, 30)) {
+            g_mp_modal.focus = 1 + i;
+            ++g_mp_modal.version;
+            return;
+        }
+    }
+    if (in_rect(394, 194 + 58, 142, 30)) { // New room
+        g_mp_modal.focus = 5;
+        g_mp_modal.fields[1] = GenerateRoomCodeLinux();
+        ++g_mp_modal.version;
+        return;
+    }
+    if (runtime::multiplayer::Enabled() && in_rect(24, 412, 180, 32)) { // Leave
+        runtime::multiplayer::Disconnect();
+        g_mp_modal_open.store(false, std::memory_order_release);
+        return;
+    }
+    if (in_rect(24, 456, 190, 40)) { // Cancel
+        g_mp_modal_open.store(false, std::memory_order_release);
+        return;
+    }
+    if (in_rect(316, 456, 220, 40)) { // Join / Create and Join
+        MpModalSubmitLocked();
+        return;
+    }
+}
+
+static bool RenderMpDialogRgba(std::vector<u32>* out_rgba) {
+#ifdef LD_HAS_CAIRO
+    const bool pt = lang::Pt();
+    bool new_net = false, status_bad = false;
+    std::string fields[4], status;
+    std::vector<SavedNetworkLinux> saved;
+    int saved_idx = -1, focus = 0;
+    {
+        std::lock_guard lock(g_mp_modal.mutex);
+        new_net = g_mp_modal.new_network;
+        for (int i = 0; i < 4; ++i) fields[i] = g_mp_modal.fields[i];
+        saved = g_mp_modal.saved;
+        saved_idx = g_mp_modal.saved_idx;
+        focus = g_mp_modal.focus;
+        status = g_mp_modal.status;
+        status_bad = g_mp_modal.status_bad;
+    }
+
+    cairo_surface_t* surf = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, kMpDlgW, kMpDlgH);
+    if (!surf || cairo_surface_status(surf) != CAIRO_STATUS_SUCCESS) {
+        if (surf) cairo_surface_destroy(surf);
+        return false;
+    }
+    cairo_t* cr = cairo_create(surf);
+    cairo_set_source_rgb(cr, 20.0 / 255.0, 24.0 / 255.0, 32.0 / 255.0);
+    cairo_paint(cr);
+    cairo_set_source_rgb(cr, 72.0 / 255.0, 92.0 / 255.0, 128.0 / 255.0);
+    cairo_set_line_width(cr, 2.0);
+    cairo_rectangle(cr, 1.0, 1.0, kMpDlgW - 2.0, kMpDlgH - 2.0);
+    cairo_stroke(cr);
+
+    auto draw_text = [&](const std::string& text, double px, PangoWeight weight,
+                         double r, double g, double b, double x, double y, double max_w, bool center = false, double box_h = 0.0) {
+        PangoLayout* lay = pango_cairo_create_layout(cr);
+        PangoFontDescription* fd = pango_font_description_new();
+        pango_font_description_set_family(fd, "Noto Sans, DejaVu Sans, Liberation Sans, sans-serif");
+        pango_font_description_set_weight(fd, weight);
+        pango_font_description_set_absolute_size(fd, px * PANGO_SCALE);
+        pango_layout_set_font_description(lay, fd);
+        pango_layout_set_text(lay, text.data(), static_cast<int>(text.size()));
+        pango_layout_set_width(lay, static_cast<int>(max_w * PANGO_SCALE));
+        if (!center) {
+            pango_layout_set_height(lay, 0);
+            pango_layout_set_ellipsize(lay, PANGO_ELLIPSIZE_END);
+        }
+        PangoRectangle logical{};
+        pango_layout_get_pixel_extents(lay, nullptr, &logical);
+        double tx = center ? (x + (max_w - logical.width) * 0.5) : x;
+        double ty = box_h > 0.0 ? (y + (box_h - logical.height) * 0.5) : y;
+        cairo_set_source_rgb(cr, r / 255.0, g / 255.0, b / 255.0);
+        cairo_move_to(cr, tx, ty);
+        pango_cairo_show_layout(cr, lay);
+        pango_font_description_free(fd);
+        g_object_unref(lay);
+    };
+
+    auto draw_box = [&](double x, double y, double w, double h, bool focused, bool accent = false) {
+        if (accent) cairo_set_source_rgb(cr, focused ? 0.14 : 0.06, focused ? 0.52 : 0.44, focused ? 0.88 : 0.78);
+        else cairo_set_source_rgb(cr, 34.0 / 255.0, 40.0 / 255.0, 52.0 / 255.0);
+        cairo_rectangle(cr, x, y, w, h);
+        cairo_fill(cr);
+        if (focused) cairo_set_source_rgb(cr, 90.0 / 255.0, 180.0 / 255.0, 255.0 / 255.0);
+        else cairo_set_source_rgb(cr, 68.0 / 255.0, 78.0 / 255.0, 98.0 / 255.0);
+        cairo_set_line_width(cr, focused ? 2.0 : 1.0);
+        cairo_rectangle(cr, x + 0.5, y + 0.5, w - 1.0, h - 1.0);
+        cairo_stroke(cr);
+    };
+
+    draw_text(new_net ? (pt ? "CRIAR REDE NOVA" : "CREATE A NEW NETWORK")
+                      : (pt ? "MULTIPLAYER ONLINE (F3)" : "ONLINE MULTIPLAYER (F3)"),
+              18.0, PANGO_WEIGHT_BOLD, 240, 244, 250, 24, 16, 512);
+
+    if (status_bad) draw_text(status, 13.5, PANGO_WEIGHT_BOLD, 255, 120, 110, 24, 44, 512);
+    else if (runtime::multiplayer::Enabled()) draw_text(status, 13.5, PANGO_WEIGHT_BOLD, 120, 220, 255, 24, 44, 512);
+    else draw_text(status, 13.5, PANGO_WEIGHT_BOLD, 150, 158, 172, 24, 44, 512);
+
+    draw_text(pt ? "Quem usar o mesmo codigo (e servidor) joga junto, ate 16 pessoas."
+                 : "Everyone with the same code (and server) plays together, up to 16.",
+              12.5, PANGO_WEIGHT_NORMAL, 185, 195, 212, 24, 70, 512);
+    draw_text(pt ? "Tab/Setas: navegar | Ctrl+V: colar | Enter: entrar | Esc: fechar"
+                 : "Tab/Arrows: navigate | Ctrl+V: paste | Enter: join | Esc: close",
+              11.5, PANGO_WEIGHT_NORMAL, 135, 148, 168, 24, 90, 512);
+
+    // Saved networks row
+    draw_text(pt ? "REDES SALVAS (< / >):" : "SAVED NETWORKS (< / >):", 12.0, PANGO_WEIGHT_SEMIBOLD, 210, 218, 232, 24, 114, 512);
+    draw_box(24, 134, 512, 30, focus == 0);
+    std::string saved_label;
+    if (saved.empty()) {
+        saved_label = pt ? "(nenhuma ainda)" : "(none yet)";
+    } else if (saved_idx < 0 || saved_idx >= static_cast<int>(saved.size())) {
+        saved_label = pt ? "< clique ou use setas para preencher rede salva >" : "< click or press Left/Right to pick saved network >";
+    } else {
+        const auto& n = saved[saved_idx];
+        saved_label = "< " + n.code + (n.pass.empty() ? (pt ? "  (sem senha)" : "  (no password)") : (pt ? "  (com senha)" : "  (password)")) + " >";
+    }
+    draw_text(saved_label, 13.5, PANGO_WEIGHT_NORMAL, saved.empty() ? 120 : 230, saved.empty() ? 126 : 236, saved.empty() ? 140 : 246, 34, 134, 492, false, 30);
+
+    const char* labels[4] = {
+        pt ? "SERVIDOR (WEBSOCKET):" : "SERVER (WEBSOCKET):",
+        pt ? "CODIGO DA SALA:" : "ROOM CODE:",
+        pt ? "SEU NOME NO JOGO:" : "YOUR NICKNAME:",
+        pt ? "SENHA DA SALA (OPCIONAL):" : "ROOM PASSWORD (OPTIONAL):"
+    };
+    for (int i = 0; i < 4; ++i) {
+        const double ly = 174.0 + i * 58.0;
+        const double by = 194.0 + i * 58.0;
+        const double bw = (i == 1) ? 356.0 : 512.0;
+        draw_text(labels[i], 12.0, PANGO_WEIGHT_SEMIBOLD, 210, 218, 232, 24, ly, 512);
+        const bool active = (focus == 1 + i);
+        draw_box(24, by, bw, 30, active);
+        std::string shown = (i == 3) ? std::string(fields[i].size(), '*') : fields[i];
+        if (active) shown += "|";
+        draw_text(shown, 14.0, PANGO_WEIGHT_NORMAL, 245, 248, 255, 34, by, bw - 18.0, false, 30);
+    }
+
+    // New room button
+    draw_box(394, 194 + 58, 142, 30, focus == 5);
+    draw_text(pt ? "Nova sala" : "New room", 13.5, PANGO_WEIGHT_SEMIBOLD, 235, 240, 250, 394, 194 + 58, 142, true, 30);
+
+    if (runtime::multiplayer::Enabled()) {
+        draw_box(24, 412, 180, 32, focus == 6);
+        draw_text(pt ? "Sair da rede" : "Leave network", 13.5, PANGO_WEIGHT_SEMIBOLD, 255, 160, 150, 24, 412, 180, true, 32);
+    }
+
+    draw_box(24, 456, 190, 40, focus == 7);
+    draw_text(pt ? "Cancelar (Esc)" : "Cancel (Esc)", 14.0, PANGO_WEIGHT_SEMIBOLD, 225, 230, 240, 24, 456, 190, true, 40);
+
+    draw_box(316, 456, 220, 40, focus == 8, true);
+    draw_text(new_net ? (pt ? "Criar e Entrar" : "Create and Join") : (pt ? "Entrar na Sala" : "Join Room"),
+              15.0, PANGO_WEIGHT_BOLD, 255, 255, 255, 316, 456, 220, true, 40);
+
+    cairo_destroy(cr);
+    cairo_surface_flush(surf);
+
+    out_rgba->resize(static_cast<size_t>(kMpDlgW) * kMpDlgH);
+    const unsigned char* data = cairo_image_surface_get_data(surf);
+    const int stride = cairo_image_surface_get_stride(surf);
+    for (int y = 0; y < kMpDlgH; ++y) {
+        const auto* src = reinterpret_cast<const u32*>(data + static_cast<ptrdiff_t>(y) * stride);
+        u32* dst = &(*out_rgba)[static_cast<size_t>(y) * kMpDlgW];
+        for (int x = 0; x < kMpDlgW; ++x) {
+            const u32 px = src[x];
+            dst[x] = ((px >> 16) & 0xFF) | (px & 0xFF00) | ((px & 0xFF) << 16) | 0xFF000000u;
+        }
+    }
+    cairo_surface_destroy(surf);
+    return true;
+#else
+    (void)out_rgba;
+    return false;
+#endif
+}
+
+} // namespace
+
+void OpenMpRoomDialog(bool new_network) {
+    g_video_menu_open = false;
+    g_achievements_overlay_open = false;
+    g_logs_overlay_open = false;
+
+    std::lock_guard lock(g_mp_modal.mutex);
+    g_mp_modal.new_network = new_network;
+    std::string server = Narrow(ReadLauncherIni(L"mp_servidor", L"wss://lego-dimensions-mp-server.onrender.com"));
+    if (server.empty()) server = "wss://lego-dimensions-mp-server.onrender.com";
+    std::string room = Narrow(ReadLauncherIni(L"mp_sala", L""));
+    if (room.empty() && !runtime::mp_net::RoomCode().empty()) room = runtime::mp_net::RoomCode();
+    std::string name = Narrow(ReadLauncherIni(L"mp_nome", L""));
+    if (name.empty()) {
+        const std::string sn = runtime::mp_net::SelfName();
+        name = sn.empty() ? "Jogador" : sn;
+    }
+    std::string pass = Narrow(ReadLauncherIni(L"mp_senha", L""));
+    if (new_network) {
+        room = GenerateRoomCodeLinux();
+        pass.clear();
+    }
+    g_mp_modal.fields[0] = server;
+    g_mp_modal.fields[1] = room;
+    g_mp_modal.fields[2] = name;
+    g_mp_modal.fields[3] = pass;
+    g_mp_modal.saved = LoadSavedNetworksLinux();
+    g_mp_modal.saved_idx = -1;
+    g_mp_modal.focus = new_network ? 4 : (room.empty() ? 2 : 1);
+    if (!runtime::multiplayer::Enabled()) runtime::multiplayer::ClearLastError();
+    bool bad = false;
+    g_mp_modal.status = MpDialogStatusLinux(lang::Pt(), &bad);
+    g_mp_modal.status_bad = bad;
+    ++g_mp_modal.version;
+    g_mp_modal_open.store(true, std::memory_order_release);
+}
+
+bool IsMpDialogOpen() {
+    return g_mp_modal_open.load(std::memory_order_acquire);
+}
+#endif
 
 void ToggleMpRoomMenu() {
     const bool next = !g_mp_panel_open.load();
@@ -2348,7 +3076,7 @@ void InstallWideCamera(const loader::ElfPieLoader& elf) {
     const auto near_base = elf.base_address() + loader::ElfPieLoader::kReserveSize;
     u8* page = nullptr;
     for (u64 gap = 0x10000; !page && gap < 0x400000; gap += 0x10000) {
-        page = static_cast<u8*>(VirtualAlloc(reinterpret_cast<void*>(near_base + gap), 4096, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+        page = static_cast<u8*>(platform::AllocPages(reinterpret_cast<void*>(near_base + gap), 4096, false));
     }
     if (!page) {
         std::printf("[CAMERA] no memory near the eboot: ultrawide culling not installed\n");
@@ -2377,12 +3105,11 @@ void InstallWideCamera(const loader::ElfPieLoader& elf) {
     const auto back = static_cast<s32>(reinterpret_cast<s64>(at + 6) - reinterpret_cast<s64>(page + thunk.size()));
     std::memcpy(thunk.data() + thunk.size() - 4, &back, sizeof(back));
     std::memcpy(page, thunk.data(), thunk.size());
-    DWORD old = 0;
-    if (!VirtualProtect(page, 4096, PAGE_EXECUTE_READ, &old)) {
-        VirtualFree(page, 0, MEM_RELEASE);
+    if (!platform::ProtectPages(page, 4096, true, false, true)) {
+        platform::FreePages(page, 4096);
         return;
     }
-    FlushInstructionCache(GetCurrentProcess(), page, 4096);
+    platform::FlushICache(page, 4096);
     // O eboot ainda nao foi protegido (elf.Protect vem depois): o codigo esta gravavel aqui
     at[0] = 0xe9;
     const auto jump = static_cast<s32>(reinterpret_cast<s64>(page) - reinterpret_cast<s64>(at + 5));
@@ -2741,6 +3468,7 @@ void HandleAchievementsMenuController(u32 pressed) {
 
 namespace {
 
+#ifdef _WIN32
 HWND FindToypadPanelWindow() {
     if (g_toypad_classic_mode) {
         if (HWND classic = FindWindowW(toypad_catalog::kClassicWindowClass, nullptr)) return classic;
@@ -3372,6 +4100,589 @@ void WindowThread() {
         DispatchMessageA(&msg);
     }
 }
+#else
+bool g_check_modules = false;
+
+// ---- Linux SaveData slot picker modal (in-game Cairo+Vulkan overlay & standalone SDL3 fallback) ----
+namespace {
+constexpr int kSaveRowH = 74;
+constexpr int kSaveHeaderH = 70;
+constexpr int kSaveFooterH = 46;
+constexpr int kSaveDlgW = 760;
+constexpr u64 kSaveDialogTexKey = 0x7E0F'A11C'0000'0002ull;
+
+struct SaveModalState {
+    std::mutex mutex;
+    std::condition_variable cv;
+    hle::videoout::SaveDialogRequest req;
+    int selected = 0;
+    int result = -1;
+    bool finished = false;
+    u32 version = 0;
+    float card_x = 0.0f, card_y = 0.0f, card_w = 0.0f, card_h = 0.0f;
+    u32 last_buttons = ~0u;
+    int confirm_armed = 0; // 1 = Cross, 2 = Circle
+    u64 last_pad_ms = 0;
+};
+
+SaveModalState g_save_modal;
+std::atomic<bool> g_save_modal_open{false};
+
+void SaveModalFinishLocked(bool canceled) {
+    g_save_modal.result = (canceled || g_save_modal.req.rows.empty()) ? -1 : g_save_modal.selected;
+    g_save_modal.finished = true;
+    g_save_modal_open.store(false, std::memory_order_release);
+    g_save_modal.cv.notify_all();
+}
+
+void SaveModalMove(int delta) {
+    std::lock_guard lock(g_save_modal.mutex);
+    const int n = static_cast<int>(g_save_modal.req.rows.size());
+    if (n <= 0) return;
+    g_save_modal.selected = (g_save_modal.selected + delta + n) % n;
+    ++g_save_modal.version;
+}
+
+void SaveModalConfirm(bool canceled) {
+    std::lock_guard lock(g_save_modal.mutex);
+    if (!g_save_modal.finished) {
+        SaveModalFinishLocked(canceled);
+    }
+}
+
+void SaveModalHandleMouse(float mx, float my, int clicks) {
+    std::lock_guard lock(g_save_modal.mutex);
+    if (g_save_modal.finished || g_save_modal.card_w <= 0.0f || g_save_modal.card_h <= 0.0f) return;
+    const int rows = std::max(1, static_cast<int>(g_save_modal.req.rows.size()));
+    const int logical_h = kSaveHeaderH + rows * kSaveRowH + kSaveFooterH;
+    const float sx = (mx - g_save_modal.card_x) * (static_cast<float>(kSaveDlgW) / g_save_modal.card_w);
+    const float sy = (my - g_save_modal.card_y) * (static_cast<float>(logical_h) / g_save_modal.card_h);
+    if (sx < 0.0f || sx > kSaveDlgW || sy < kSaveHeaderH) return;
+    const int row = static_cast<int>((sy - kSaveHeaderH) / kSaveRowH);
+    if (row >= 0 && row < static_cast<int>(g_save_modal.req.rows.size())) {
+        g_save_modal.selected = row;
+        ++g_save_modal.version;
+        if (clicks >= 2) {
+            SaveModalFinishLocked(false);
+        }
+    }
+}
+
+void SaveModalPollGamepad() {
+    if (!g_save_modal_open.load(std::memory_order_acquire)) return;
+    const u64 now = platform::TickMs();
+    std::lock_guard lock(g_save_modal.mutex);
+    if (g_save_modal.finished || now - g_save_modal.last_pad_ms < 25) return;
+    g_save_modal.last_pad_ms = now;
+    padsdl::State pad;
+    if (!padsdl::Read(&pad)) return;
+    const u32 pressed = g_save_modal.last_buttons == ~0u ? 0 : (pad.buttons & ~g_save_modal.last_buttons);
+    g_save_modal.last_buttons = pad.buttons;
+    if (g_save_modal.confirm_armed) {
+        if (!(pad.buttons & (g_save_modal.confirm_armed == 1 ? 0x4000u : 0x2000u))) {
+            SaveModalFinishLocked(g_save_modal.confirm_armed == 2);
+        }
+        return;
+    }
+    const int n = static_cast<int>(g_save_modal.req.rows.size());
+    if (pressed & 0x10u) {
+        if (n > 0) {
+            g_save_modal.selected = (g_save_modal.selected - 1 + n) % n;
+            ++g_save_modal.version;
+        }
+    } else if (pressed & 0x40u) {
+        if (n > 0) {
+            g_save_modal.selected = (g_save_modal.selected + 1) % n;
+            ++g_save_modal.version;
+        }
+    } else if ((pressed & 0x4000u) && n > 0) {
+        g_save_modal.confirm_armed = 1;
+    } else if (pressed & 0x2000u) {
+        g_save_modal.confirm_armed = 2;
+    }
+}
+
+bool RenderSaveDialogRgba(const hle::videoout::SaveDialogRequest& req, int selected, int* out_w, int* out_h, std::vector<u32>* out_rgba) {
+#ifdef LD_HAS_CAIRO
+    const int count = static_cast<int>(req.rows.size());
+    const int rows = std::max(1, count);
+    const int w = kSaveDlgW;
+    const int h = kSaveHeaderH + rows * kSaveRowH + kSaveFooterH;
+    cairo_surface_t* surf = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, w, h);
+    if (!surf || cairo_surface_status(surf) != CAIRO_STATUS_SUCCESS) {
+        if (surf) cairo_surface_destroy(surf);
+        return false;
+    }
+    cairo_t* cr = cairo_create(surf);
+    cairo_set_source_rgb(cr, 18.0 / 255.0, 22.0 / 255.0, 34.0 / 255.0);
+    cairo_paint(cr);
+    cairo_set_source_rgb(cr, 72.0 / 255.0, 88.0 / 255.0, 122.0 / 255.0);
+    cairo_set_line_width(cr, 2.0);
+    cairo_rectangle(cr, 1.0, 1.0, w - 2.0, h - 2.0);
+    cairo_stroke(cr);
+
+    auto draw_text = [&](const std::string& text, double px, PangoWeight weight,
+                         double r, double g, double b, double x, double y, double max_w, bool vcenter, double box_h) {
+        PangoLayout* lay = pango_cairo_create_layout(cr);
+        PangoFontDescription* fd = pango_font_description_new();
+        pango_font_description_set_family(fd, "Noto Sans, DejaVu Sans, Liberation Sans, sans-serif");
+        pango_font_description_set_weight(fd, weight);
+        pango_font_description_set_absolute_size(fd, px * PANGO_SCALE);
+        pango_layout_set_font_description(lay, fd);
+        pango_layout_set_text(lay, text.data(), static_cast<int>(text.size()));
+        pango_layout_set_width(lay, static_cast<int>(max_w * PANGO_SCALE));
+        pango_layout_set_height(lay, 0);
+        pango_layout_set_ellipsize(lay, PANGO_ELLIPSIZE_END);
+        double ty = y;
+        if (vcenter) {
+            PangoRectangle logical{};
+            pango_layout_get_pixel_extents(lay, nullptr, &logical);
+            ty = y + (box_h - logical.height) * 0.5;
+        }
+        cairo_set_source_rgb(cr, r / 255.0, g / 255.0, b / 255.0);
+        cairo_move_to(cr, x, ty);
+        pango_cairo_show_layout(cr, lay);
+        pango_font_description_free(fd);
+        g_object_unref(lay);
+    };
+
+    draw_text(req.title, 23.0, PANGO_WEIGHT_SEMIBOLD, 255, 255, 255, 24.0, 12.0, w - 48.0, true, kSaveHeaderH - 12.0);
+
+    for (int i = 0; i < count; ++i) {
+        const double rx = 16.0;
+        const double ry = kSaveHeaderH + i * kSaveRowH;
+        const double rw = w - 32.0;
+        const double rh = kSaveRowH - 8.0;
+        if (i == selected) {
+            cairo_set_source_rgb(cr, 0.0 / 255.0, 112.0 / 255.0, 204.0 / 255.0);
+        } else {
+            cairo_set_source_rgb(cr, 34.0 / 255.0, 40.0 / 255.0, 58.0 / 255.0);
+        }
+        cairo_rectangle(cr, rx, ry, rw, rh);
+        cairo_fill(cr);
+
+        draw_text(req.rows[i].line1, 17.5, PANGO_WEIGHT_SEMIBOLD, 255, 255, 255, rx + 16.0, ry + 8.0, rw - 32.0, false, 0.0);
+        if (i == selected) {
+            draw_text(req.rows[i].line2, 13.5, PANGO_WEIGHT_NORMAL, 225, 238, 255, rx + 16.0, ry + 38.0, rw - 32.0, false, 0.0);
+        } else {
+            draw_text(req.rows[i].line2, 13.5, PANGO_WEIGHT_NORMAL, 160, 170, 190, rx + 16.0, ry + 38.0, rw - 32.0, false, 0.0);
+        }
+    }
+
+    if (count == 0) {
+        draw_text(lang::T("Nenhum salvamento encontrado.", "No saves found."),
+                  17.5, PANGO_WEIGHT_SEMIBOLD, 200, 205, 220, 24.0, kSaveHeaderH, w - 48.0, true, kSaveRowH);
+    }
+
+    draw_text(lang::T("Direcional / setas: escolher      X / Enter: confirmar      O / Esc: voltar",
+                      "D-pad / arrows: choose      X / Enter: confirm      O / Esc: back"),
+              13.5, PANGO_WEIGHT_NORMAL, 160, 170, 190, 24.0, h - kSaveFooterH, w - 48.0, true, kSaveFooterH - 4.0);
+
+    cairo_destroy(cr);
+    cairo_surface_flush(surf);
+
+    out_rgba->resize(static_cast<size_t>(w) * h);
+    const unsigned char* data = cairo_image_surface_get_data(surf);
+    const int stride = cairo_image_surface_get_stride(surf);
+    for (int y = 0; y < h; ++y) {
+        const auto* src = reinterpret_cast<const u32*>(data + static_cast<ptrdiff_t>(y) * stride);
+        u32* dst = &(*out_rgba)[static_cast<size_t>(y) * w];
+        for (int x = 0; x < w; ++x) {
+            const u32 px = src[x];
+            const u32 r = (px >> 16) & 0xFF;
+            const u32 g = (px >> 8) & 0xFF;
+            const u32 b = px & 0xFF;
+            dst[x] = r | (g << 8) | (b << 16) | 0xFF000000u;
+        }
+    }
+    cairo_surface_destroy(surf);
+    *out_w = w;
+    *out_h = h;
+    return true;
+#else
+    (void)req; (void)selected; (void)out_w; (void)out_h; (void)out_rgba;
+    return false;
+#endif
+}
+
+} // namespace
+
+void HandleSdlKeyDown(SDL_Window* win, const SDL_KeyboardEvent& kev) {
+    const SDL_Scancode sc = kev.scancode;
+    const bool fresh = !kev.repeat;
+    if (g_save_modal_open.load(std::memory_order_acquire)) {
+        if (sc == SDL_SCANCODE_UP) SaveModalMove(-1);
+        else if (sc == SDL_SCANCODE_DOWN) SaveModalMove(1);
+        else if ((sc == SDL_SCANCODE_RETURN || sc == SDL_SCANCODE_KP_ENTER || sc == SDL_SCANCODE_SPACE) && fresh) SaveModalConfirm(false);
+        else if (sc == SDL_SCANCODE_ESCAPE && fresh) SaveModalConfirm(true);
+        return;
+    }
+    if (g_mp_modal_open.load(std::memory_order_acquire)) {
+        MpModalHandleKey(kev);
+        return;
+    }
+    if (g_mp_chat_typing && (g_mp_panel_open.load() || runtime::multiplayer::Enabled())) {
+        if (sc == SDL_SCANCODE_RETURN || sc == SDL_SCANCODE_KP_ENTER) {
+            MpSubmitChat();
+        } else if (sc == SDL_SCANCODE_ESCAPE) {
+            MpCancelChat();
+        } else if (sc == SDL_SCANCODE_BACKSPACE && !g_mp_chat_buf.empty()) {
+            g_mp_chat_buf.pop_back();
+        }
+        return;
+    }
+    if (g_mp_chat_typing && !g_mp_panel_open.load() && !runtime::multiplayer::Enabled()) {
+        g_mp_chat_typing = false;
+        g_mp_chat_buf.clear();
+    }
+    if (sc == SDL_SCANCODE_TAB && fresh && !ToypadOwnsInput()) {
+        if (RequestToypadCatalog((SDL_GetModState() & SDL_KMOD_SHIFT) == 0)) return;
+    }
+    if (ToypadOwnsInput()) return;
+    if (sc == SDL_SCANCODE_F1 && fresh) { ToggleVideoSettingsMenu(); return; }
+    if (sc == SDL_SCANCODE_F2 && fresh && !g_video_menu_open.load() && !g_image_menu_open.load()) {
+        TogglePadKeyboardPlayer();
+        return;
+    }
+    if (sc == SDL_SCANCODE_F3 && fresh) { OpenMpRoomDialog(); return; }
+    if (sc == SDL_SCANCODE_F4 && fresh) { ToggleMpRoomMenu(); return; }
+    if (sc == SDL_SCANCODE_F5 && fresh) { ToggleImageSettingsMenu(); return; }
+    if (sc == SDL_SCANCODE_F6 && fresh) {
+        const SDL_Keymod mods = SDL_GetModState();
+        if (mods & SDL_KMOD_ALT) {
+            const bool open = g_gpu_profiler_open.load(std::memory_order_relaxed);
+            if (!open) {
+                g_perf_profiler_open.store(false, std::memory_order_relaxed);
+                g_gpu_profiler_open.store(true, std::memory_order_relaxed);
+                runtime::gpu_profiler::SetEnabled(true);
+                runtime::hwmon::Start();
+            } else {
+                const int next_tab = (g_gpu_profiler_tab.load(std::memory_order_relaxed) + 1) % 3;
+                g_gpu_profiler_tab.store(next_tab, std::memory_order_relaxed);
+            }
+        } else if (mods & SDL_KMOD_CTRL) {
+            std::string saved_path;
+            const bool ok = runtime::gpu_profiler::SaveReport(&saved_path);
+            std::lock_guard lock(g_perf_toast_mutex);
+            g_perf_toast_text = ok ? ("SAVED " + saved_path) : "SAVE FAILED";
+            g_perf_toast_until = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+        } else if (mods & SDL_KMOD_SHIFT) {
+            runtime::gpu_profiler::Reset();
+            std::lock_guard lock(g_perf_toast_mutex);
+            g_perf_toast_text = "GPU STATS RESET";
+            g_perf_toast_until = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+        } else {
+            const bool next = !g_gpu_profiler_open.load(std::memory_order_relaxed);
+            if (next) {
+                g_perf_profiler_open.store(false, std::memory_order_relaxed);
+                runtime::hwmon::Start();
+            }
+            g_gpu_profiler_open.store(next, std::memory_order_relaxed);
+            runtime::gpu_profiler::SetEnabled(next);
+        }
+        return;
+    }
+    if (sc == SDL_SCANCODE_F7 && fresh) {
+        const SDL_Keymod mods = SDL_GetModState();
+        if (mods & SDL_KMOD_CTRL) {
+            std::string saved_path;
+            const bool ok = runtime::perf_profiler::SaveReport(&saved_path);
+            std::lock_guard lock(g_perf_toast_mutex);
+            g_perf_toast_text = ok ? ("SAVED " + saved_path) : "SAVE FAILED";
+            g_perf_toast_until = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+        } else if (mods & SDL_KMOD_SHIFT) {
+            runtime::perf_profiler::Reset();
+            std::lock_guard lock(g_perf_toast_mutex);
+            g_perf_toast_text = "STATS RESET";
+            g_perf_toast_until = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+        } else {
+            const bool next = !g_perf_profiler_open.load(std::memory_order_relaxed);
+            if (next && g_gpu_profiler_open.load(std::memory_order_relaxed)) {
+                g_gpu_profiler_open.store(false, std::memory_order_relaxed);
+                runtime::gpu_profiler::SetEnabled(false);
+            }
+            g_perf_profiler_open.store(next, std::memory_order_relaxed);
+        }
+        return;
+    }
+    if (sc == SDL_SCANCODE_F8 && fresh) { ToggleAchievementsMenu(); return; }
+    if (sc == SDL_SCANCODE_C && fresh && !g_mp_panel_open.load() && runtime::multiplayer::Enabled() &&
+        !runtime::multiplayer::Leaving() && !g_video_menu_open.load() && !g_image_menu_open.load() &&
+        !g_achievements_overlay_open.load() && !g_logs_overlay_open.load() && !IsMpDialogOpen()) {
+        if (MpStartChat()) g_mp_chat_skip_c = true;
+        return;
+    }
+    if (g_mp_panel_open.load()) {
+        if (sc == SDL_SCANCODE_UP) MpMove(-1);
+        else if (sc == SDL_SCANCODE_DOWN) MpMove(1);
+        else if ((sc == SDL_SCANCODE_LEFT || sc == SDL_SCANCODE_RIGHT) && fresh) {
+            const auto rows = MpRows();
+            if (g_mp_selected >= 0 && g_mp_selected < static_cast<int>(rows.size()) && MpIsToggle(rows[g_mp_selected].id)) MpActivate();
+        } else if ((sc == SDL_SCANCODE_RETURN || sc == SDL_SCANCODE_KP_ENTER) && fresh) MpActivate();
+        else if (sc == SDL_SCANCODE_DELETE && fresh) MpActivate(true);
+        else if (sc == SDL_SCANCODE_C && fresh) { if (MpStartChat()) g_mp_chat_skip_c = g_mp_chat_typing; }
+        else if (sc == SDL_SCANCODE_P && fresh) {
+            const auto rows = MpRows();
+            if (g_mp_selected >= 0 && g_mp_selected < static_cast<int>(rows.size()) && rows[g_mp_selected].id > 0) MpActivate();
+        } else if ((sc == SDL_SCANCODE_ESCAPE || sc == SDL_SCANCODE_F4) && fresh) g_mp_panel_open = false;
+        return;
+    }
+    if (sc == SDL_SCANCODE_F9 && fresh) { ToggleLogsMenu(); return; }
+    if (g_logs_overlay_open.load()) {
+        if (sc == SDL_SCANCODE_UP) LogsMoveSelection(-1);
+        else if (sc == SDL_SCANCODE_DOWN) LogsMoveSelection(1);
+        else if (sc == SDL_SCANCODE_PAGEUP) LogsMoveSelection(-g_logs_visible_count);
+        else if (sc == SDL_SCANCODE_PAGEDOWN) LogsMoveSelection(g_logs_visible_count);
+        else if (sc == SDL_SCANCODE_HOME && fresh) { g_logs_auto_follow = false; g_logs_selected = 0; g_logs_scroll = 0; }
+        else if (sc == SDL_SCANCODE_END && fresh) { g_logs_auto_follow = true; LogsSyncBounds(static_cast<int>(hle::log::GetCapturedLogs(g_logs_filter).size())); }
+        else if ((sc == SDL_SCANCODE_TAB || sc == SDL_SCANCODE_RIGHT) && fresh) LogsSelectFilter(1);
+        else if (sc == SDL_SCANCODE_LEFT && fresh) LogsSelectFilter(-1);
+        else if (sc == SDL_SCANCODE_F && fresh) {
+            g_logs_auto_follow = !g_logs_auto_follow;
+            if (g_logs_auto_follow) LogsSyncBounds(static_cast<int>(hle::log::GetCapturedLogs(g_logs_filter).size()));
+            SetLogsBanner(g_logs_auto_follow ? "AUTO-FOLLOW (LIVE) ON." : "AUTO-FOLLOW OFF.");
+        } else if (sc == SDL_SCANCODE_P && fresh) {
+            const bool next = !hle::log::IsCapturePaused();
+            hle::log::SetCapturePaused(next);
+            SetLogsBanner(next ? "LOG CAPTURE PAUSED." : "LOG CAPTURE RESUMED.");
+        } else if (sc == SDL_SCANCODE_C && fresh) {
+            hle::log::ClearCapture(); g_logs_selected = 0; g_logs_scroll = 0;
+            SetLogsBanner("PANEL CLEARED (SESSION LOG FILE KEPT).");
+        } else if (sc == SDL_SCANCODE_V && fresh) {
+            hle::log::g_verbose = !hle::log::g_verbose;
+            SetLogsBanner(hle::log::g_verbose ? "VERBOSE HLE ENABLED." : "VERBOSE HLE DISABLED.");
+        } else if (sc == SDL_SCANCODE_D && fresh) LogsSnapshotAction();
+        else if (sc == SDL_SCANCODE_X && fresh) LogsForceStopAvAction();
+        else if ((sc == SDL_SCANCODE_S || sc == SDL_SCANCODE_RETURN) && fresh) LogsSaveReportAction();
+        else if (sc == SDL_SCANCODE_ESCAPE && fresh) g_logs_overlay_open = false;
+        return;
+    }
+    if (g_achievements_overlay_open.load()) {
+        const auto filtered = GetFilteredAchievements(g_achievements_filter);
+        const int total_items = static_cast<int>(filtered.size());
+        if (sc == SDL_SCANCODE_UP && g_achievements_selected > 0) --g_achievements_selected;
+        else if (sc == SDL_SCANCODE_DOWN && g_achievements_selected + 1 < total_items) ++g_achievements_selected;
+        else if (sc == SDL_SCANCODE_PAGEUP) g_achievements_selected = std::max(0, g_achievements_selected - g_achievements_visible_count);
+        else if (sc == SDL_SCANCODE_PAGEDOWN) g_achievements_selected = std::min(std::max(0, total_items - 1), g_achievements_selected + g_achievements_visible_count);
+        else if ((sc == SDL_SCANCODE_X || sc == SDL_SCANCODE_TAB) && fresh) {
+            g_achievements_filter = (g_achievements_filter + 1) % 3;
+            g_achievements_selected = 0; g_achievements_scroll = 0;
+        } else if (sc == SDL_SCANCODE_ESCAPE && fresh) g_achievements_overlay_open = false;
+        if (g_achievements_selected < g_achievements_scroll) g_achievements_scroll = g_achievements_selected;
+        if (g_achievements_selected >= g_achievements_scroll + g_achievements_visible_count)
+            g_achievements_scroll = std::max(0, g_achievements_selected - g_achievements_visible_count + 1);
+        return;
+    }
+    if (g_video_menu_open.load()) {
+        if (sc == SDL_SCANCODE_UP) g_menu_selected = (g_menu_selected - 1 + VideoMenuItemCount()) % VideoMenuItemCount();
+        else if (sc == SDL_SCANCODE_DOWN) g_menu_selected = (g_menu_selected + 1) % VideoMenuItemCount();
+        else if (sc == SDL_SCANCODE_LEFT) StepVideoMenuOption(-1);
+        else if (sc == SDL_SCANCODE_RIGHT) StepVideoMenuOption(1);
+        else if (sc == SDL_SCANCODE_TAB && fresh && !g_graphics_from_options) SwitchVideoImageTab(true);
+        else if ((sc == SDL_SCANCODE_RETURN || sc == SDL_SCANCODE_KP_ENTER) && fresh) ApplyAndSaveVideoSettings();
+        else if (sc == SDL_SCANCODE_ESCAPE && fresh) g_video_menu_open = false;
+        return;
+    }
+    if (g_image_menu_open.load()) {
+        if (sc == SDL_SCANCODE_UP) g_img_selected = (g_img_selected - 1 + kImgCount) % kImgCount;
+        else if (sc == SDL_SCANCODE_DOWN) g_img_selected = (g_img_selected + 1) % kImgCount;
+        else if (sc == SDL_SCANCODE_LEFT) AdjustImageRow(g_img_selected, -1);
+        else if (sc == SDL_SCANCODE_RIGHT) AdjustImageRow(g_img_selected, 1);
+        else if (sc == SDL_SCANCODE_TAB && fresh) SwitchVideoImageTab(false);
+        else if (sc == SDL_SCANCODE_M && fresh) { g_img_dock_left = !g_img_dock_left; g_img_ini_dirty = true; }
+        else if (sc == SDL_SCANCODE_R && fresh) ApplyImagePreset(0, true);
+        else if ((sc == SDL_SCANCODE_RETURN || sc == SDL_SCANCODE_KP_ENTER) && fresh) {
+            if (g_img_selected == kImgReset) ApplyImagePreset(0, true);
+            else SaveImageSettingsToIni(true, false);
+        } else if ((sc == SDL_SCANCODE_ESCAPE || sc == SDL_SCANCODE_F5) && fresh) CloseImageMenuInternal();
+        return;
+    }
+    if (sc == SDL_SCANCODE_F11 && fresh) { SetFullscreen(win, !g_fullscreen); return; }
+    if (sc == SDL_SCANCODE_F10 && fresh) { SetStatsOverlay(!g_stats_overlay); return; }
+}
+
+void WindowThread() {
+    InitMenuDefaults();
+    LoadImageSettingsFromIni();
+    padsdl::SetExternalEventPump(true);
+    SDL_SetHint(SDL_HINT_NO_SIGNAL_HANDLERS, "1");
+    if (!SDL_Init(SDL_INIT_VIDEO | SDL_INIT_GAMEPAD)) {
+        std::printf("WARNING: SDL_Init(VIDEO|GAMEPAD) failed: %s\n", SDL_GetError());
+        return;
+    }
+    const u32 target_w = g_window_width.load() ? g_window_width.load() : 1280;
+    const u32 target_h = g_window_height.load() ? g_window_height.load() : 720;
+    SDL_WindowFlags flags = SDL_WINDOW_VULKAN | SDL_WINDOW_RESIZABLE;
+    if (g_start_fullscreen.load()) {
+        flags |= SDL_WINDOW_FULLSCREEN;
+        g_fullscreen = true;
+    }
+    SDL_Window* win = SDL_CreateWindow("[LEGO Dimensions PC]", static_cast<int>(target_w),
+                                       static_cast<int>(target_h), flags);
+    if (!win) {
+        std::printf("WARNING: SDL_CreateWindow failed: %s\n", SDL_GetError());
+        return;
+    }
+    g_hwnd.store(win);
+    g_window_focused.store(true);
+    auto& renderer = render::VulkanRenderer::Instance();
+    if (renderer.Initialize(win)) {
+        log::Tagged("VULKAN", "initialized: %s", renderer.Describe().c_str());
+        log::Tagged("VULKAN", "game shaders: %s; validation: %s",
+                    renderer.GameShadersSupported() ? "device supports features required by modules (pairs in shaders_spv/pairs)"
+                                                    : "device MISSING required features - base shaders only",
+                    renderer.ValidationActive() ? "VK_LAYER_KHRONOS_validation enabled" : "desligada");
+        if (g_check_modules && !render::GameSpirvDirectory().empty() && !renderer.ValidationActive()) {
+            u32 total = 0;
+            const u32 accepted = renderer.CheckGameShaderModules(render::GameSpirvDirectory(), &total);
+            log::Tagged("VULKAN", "game SPIR-V modules in %s: %u of %u accepted by vkCreateShaderModule",
+                        render::GameSpirvDirectory().c_str(), accepted, total);
+        }
+    } else {
+        log::Tagged("VULKAN", "NOT initialized: %s", renderer.LastError().c_str());
+    }
+
+    u64 last_title_ms = platform::TickMs();
+    u64 last_mouse_move_ms = 0;
+    bool chat_text_active = false;
+    bool cursor_visible = true;
+    auto sync_cursor = [&](bool force) {
+        const bool focused = g_window_focused.load(std::memory_order_relaxed);
+        const bool modal_open = g_save_modal_open.load(std::memory_order_acquire) ||
+                                g_mp_modal_open.load(std::memory_order_acquire);
+        const bool recent_mouse = !g_fullscreen && last_mouse_move_ms != 0 &&
+                                  (platform::TickMs() - last_mouse_move_ms) < 2500;
+        const bool want_visible = !focused || modal_open || recent_mouse;
+        if (force || want_visible != cursor_visible) {
+            cursor_visible = want_visible;
+            if (cursor_visible) SDL_ShowCursor();
+            else SDL_HideCursor();
+        }
+    };
+    sync_cursor(true);
+    for (;;) {
+        const int req_fs = g_req_fullscreen.exchange(-1, std::memory_order_acq_rel);
+        if (req_fs >= 0) {
+            SDL_SetWindowFullscreen(win, req_fs != 0);
+            g_fullscreen = (req_fs != 0);
+            sync_cursor(true);
+            renderer.RequestSwapchainRebuild();
+        }
+        sync_cursor(false);
+        const u64 req_sz = g_req_resize.exchange(0, std::memory_order_acq_rel);
+        if (req_sz) {
+            SDL_SetWindowSize(win, static_cast<int>(req_sz >> 32), static_cast<int>(req_sz & 0xFFFFFFFFu));
+            renderer.RequestSwapchainRebuild();
+        }
+        const bool want_text_input = g_mp_chat_typing || g_mp_modal_open.load(std::memory_order_acquire);
+        if (want_text_input != chat_text_active) {
+            chat_text_active = want_text_input;
+            if (chat_text_active) SDL_StartTextInput(win);
+            else SDL_StopTextInput(win);
+        }
+        SDL_Event ev;
+        while (SDL_PollEvent(&ev)) {
+            switch (ev.type) {
+            case SDL_EVENT_QUIT:
+            case SDL_EVENT_WINDOW_CLOSE_REQUESTED:
+                std::printf("\nWindow closed by user.\n");
+                FlushImageSettingsIni();
+                hle::toypad::SavePortalState();
+                render::VulkanRenderer::Instance().SavePipelineCache();
+                hle::log::StopCapture();
+                runtime::discord_rpc::Stop();
+                runtime::mp_net::Stop();
+                _exit(0);
+                break;
+            case SDL_EVENT_WINDOW_RESIZED:
+            case SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED:
+                if (renderer.Active()) renderer.RequestSwapchainRebuild();
+                break;
+            case SDL_EVENT_WINDOW_FOCUS_GAINED:
+                g_window_focused.store(true, std::memory_order_relaxed);
+                sync_cursor(true);
+                break;
+            case SDL_EVENT_WINDOW_FOCUS_LOST:
+                g_window_focused.store(false, std::memory_order_relaxed);
+                padsdl::ClearKeys();
+                sync_cursor(true);
+                break;
+            case SDL_EVENT_WINDOW_MOUSE_ENTER:
+                sync_cursor(true);
+                break;
+            case SDL_EVENT_MOUSE_MOTION:
+                if (!g_fullscreen) {
+                    last_mouse_move_ms = platform::TickMs();
+                    sync_cursor(false);
+                }
+                break;
+            case SDL_EVENT_KEY_DOWN:
+                padsdl::SetKeyDown(ev.key.scancode, true);
+                HandleSdlKeyDown(win, ev.key);
+                break;
+            case SDL_EVENT_KEY_UP:
+                padsdl::SetKeyDown(ev.key.scancode, false);
+                break;
+            case SDL_EVENT_TEXT_INPUT:
+                if (g_mp_modal_open.load(std::memory_order_acquire)) {
+                    MpModalHandleText(ev.text.text);
+                } else if (g_mp_chat_typing && ev.text.text) {
+                    for (const char* p = ev.text.text; *p; ++p) {
+                        const char c = MpFoldChar(static_cast<unsigned char>(*p));
+                        if (g_mp_chat_skip_c && (c == 'c' || c == 'C')) { g_mp_chat_skip_c = false; continue; }
+                        g_mp_chat_skip_c = false;
+                        if (c && g_mp_chat_buf.size() < 100) g_mp_chat_buf += c;
+                    }
+                }
+                break;
+            case SDL_EVENT_MOUSE_BUTTON_DOWN:
+                if (ev.button.button == SDL_BUTTON_LEFT) {
+                    if (g_save_modal_open.load(std::memory_order_acquire)) {
+                        SaveModalHandleMouse(ev.button.x, ev.button.y, ev.button.clicks);
+                    } else if (g_mp_modal_open.load(std::memory_order_acquire)) {
+                        MpModalHandleMouse(ev.button.x, ev.button.y);
+                    }
+                }
+                break;
+            case SDL_EVENT_MOUSE_WHEEL: {
+                const int steps = ev.wheel.y > 0 ? -3 : (ev.wheel.y < 0 ? 3 : 0);
+                if (steps != 0 && g_logs_overlay_open.load()) LogsMoveSelection(steps);
+                else if (steps != 0 && g_achievements_overlay_open.load()) {
+                    const auto filtered = GetFilteredAchievements(g_achievements_filter);
+                    const int total_items = static_cast<int>(filtered.size());
+                    g_achievements_selected = std::clamp(g_achievements_selected + steps, 0, std::max(0, total_items - 1));
+                    if (g_achievements_selected < g_achievements_scroll) g_achievements_scroll = g_achievements_selected;
+                    if (g_achievements_selected >= g_achievements_scroll + g_achievements_visible_count)
+                        g_achievements_scroll = std::max(0, g_achievements_selected - g_achievements_visible_count + 1);
+                }
+                break;
+            }
+            case SDL_EVENT_GAMEPAD_ADDED:
+            case SDL_EVENT_GAMEPAD_REMOVED:
+            case SDL_EVENT_GAMEPAD_BUTTON_DOWN:
+            case SDL_EVENT_GAMEPAD_BUTTON_UP:
+                padsdl::ProcessSdlEvent(&ev);
+                break;
+            default:
+                break;
+            }
+        }
+        padsdl::PollAll();
+        SaveModalPollGamepad();
+        const u64 now_ms = platform::TickMs();
+        if (now_ms - last_title_ms >= 1000) {
+            last_title_ms = now_ms;
+            char title[224], warm[64];
+            gnm::WarmupStatus(warm, sizeof(warm));
+            std::snprintf(title, sizeof(title),
+                          "[LEGO Dimensions PC] Frames (Flips): %" PRIu64 " | .DAT open: %" PRIu64 " | Threads: %d%s",
+                          g_flip_count.load(), fs::DatFilesOpened(), runtime::AliveGuestThreads(), warm);
+            SDL_SetWindowTitle(win, title);
+        }
+        platform::SleepMs(4);
+    }
+}
+#endif
 
 // ------------------------------- VSync --------------------------------------
 // A cada periodo conclui no maximo um flip pendente: atualiza o status e dispara o evento.
@@ -3428,7 +4739,11 @@ void VsyncThread() {
                 std::this_thread::sleep_until(next - kSpinMargin);
             }
             while (!g_unlocked_fps.load(std::memory_order_relaxed) && std::chrono::steady_clock::now() < next) {
+#ifdef _WIN32
                 YieldProcessor();
+#else
+                _mm_pause();
+#endif
             }
         }
         g_vsync_tick_ns.store(static_cast<u64>(next.time_since_epoch().count()), std::memory_order_release);
@@ -3825,7 +5140,12 @@ void DrawLoading(const std::vector<LoadingVertex>& vertices) {
         draw.target_size[0] = 1280.0f;
         draw.target_size[1] = 720.0f;
         RECT rc{};
-        if (HWND hwnd = static_cast<HWND>(WindowHandle()); hwnd && GetClientRect(hwnd, &rc) && rc.right > 0 && rc.bottom > 0) {
+#ifdef _WIN32
+        const bool have_rc = WindowHandle() && GetClientRect(static_cast<HWND>(WindowHandle()), &rc) && rc.right > 0 && rc.bottom > 0;
+#else
+        const bool have_rc = GetWindowRectPx(WindowHandle(), &rc);
+#endif
+        if (have_rc) {
             const float win_w = static_cast<float>(rc.right);
             const float win_h = static_cast<float>(rc.bottom);
             draw.target_size[0] = win_w;
@@ -3872,6 +5192,11 @@ static bool g_gdiplus_inited = false;
 static std::mutex g_thumb_mutex;
 
 static const TrophyThumbnail* GetTrophyThumbnail(int slot_id, const char* icon_name) {
+#if !defined(_WIN32) && !defined(LD_HAS_CAIRO)
+    (void)slot_id;
+    (void)icon_name;
+    return nullptr;
+#else
     if (!icon_name || !*icon_name) return nullptr;
     const int idx = (slot_id < 0) ? 128 : slot_id;
     if (idx < 0 || idx >= 129) return nullptr;
@@ -3885,18 +5210,19 @@ static const TrophyThumbnail* GetTrophyThumbnail(int slot_id, const char* icon_n
     if (root.empty()) return nullptr;
     thumb.tried = true;
 
+    const std::filesystem::path icon_paths[] = {
+        root / "assets" / "trophy" / "NPWR07423_00" / "Icons" / icon_name,
+        root / "assets" / "trophy" / icon_name,
+        root / "assets" / "trophy" / "Icons" / icon_name
+    };
+
+#ifdef _WIN32
     if (!g_gdiplus_inited) {
         static ULONG_PTR s_token = 0;
         Gdiplus::GdiplusStartupInput input;
         Gdiplus::GdiplusStartup(&s_token, &input, nullptr);
         g_gdiplus_inited = true;
     }
-
-    const std::filesystem::path icon_paths[] = {
-        root / "assets" / "trophy" / "NPWR07423_00" / "Icons" / icon_name,
-        root / "assets" / "trophy" / icon_name,
-        root / "assets" / "trophy" / "Icons" / icon_name
-    };
 
     for (const auto& p : icon_paths) {
         std::error_code ec;
@@ -3920,7 +5246,59 @@ static const TrophyThumbnail* GetTrophyThumbnail(int slot_id, const char* icon_n
         thumb.loaded = true;
         return &thumb;
     }
+#else
+    (void)g_gdiplus_inited;
+    for (const auto& p : icon_paths) {
+        std::error_code ec;
+        if (!std::filesystem::exists(p, ec)) continue;
+
+        cairo_surface_t* src = cairo_image_surface_create_from_png(p.string().c_str());
+        if (!src || cairo_surface_status(src) != CAIRO_STATUS_SUCCESS) {
+            if (src) cairo_surface_destroy(src);
+            continue;
+        }
+        const int sw = cairo_image_surface_get_width(src);
+        const int sh = cairo_image_surface_get_height(src);
+        if (sw <= 0 || sh <= 0) {
+            cairo_surface_destroy(src);
+            continue;
+        }
+        cairo_surface_t* dst = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, TrophyThumbnail::kSize, TrophyThumbnail::kSize);
+        cairo_t* cr = cairo_create(dst);
+        cairo_scale(cr, double(TrophyThumbnail::kSize) / sw, double(TrophyThumbnail::kSize) / sh);
+        cairo_set_source_surface(cr, src, 0.0, 0.0);
+        cairo_pattern_set_filter(cairo_get_source(cr), CAIRO_FILTER_BEST);
+        cairo_paint(cr);
+        cairo_destroy(cr);
+        cairo_surface_destroy(src);
+        cairo_surface_flush(dst);
+
+        const unsigned char* data = cairo_image_surface_get_data(dst);
+        const int stride = cairo_image_surface_get_stride(dst);
+        for (int y = 0; y < TrophyThumbnail::kSize; ++y) {
+            const auto* row = reinterpret_cast<const uint32_t*>(data + y * stride);
+            for (int x = 0; x < TrophyThumbnail::kSize; ++x) {
+                const uint32_t px = row[x];
+                const uint32_t a = (px >> 24) & 0xFF;
+                uint32_t r = (px >> 16) & 0xFF;
+                uint32_t g = (px >> 8) & 0xFF;
+                uint32_t b = px & 0xFF;
+                if (a > 0 && a < 255) {
+                    r = std::min(255u, (r * 255u + a / 2) / a);
+                    g = std::min(255u, (g * 255u + a / 2) / a);
+                    b = std::min(255u, (b * 255u + a / 2) / a);
+                }
+                thumb.pixels[y * TrophyThumbnail::kSize + x] =
+                    Rgba(static_cast<uint8_t>(r), static_cast<uint8_t>(g), static_cast<uint8_t>(b), static_cast<uint8_t>(a));
+            }
+        }
+        cairo_surface_destroy(dst);
+        thumb.loaded = true;
+        return &thumb;
+    }
+#endif
     return nullptr;
+#endif
 }
 
 struct OverlayCanvas {
@@ -4668,7 +6046,11 @@ bool DrawNativeGraphicsPage(OverlayCanvas& canvas) {
     const float right = cx + 472.0f * scale;
     const u32 yellow = Rgba(255, 196, 20), selected = Rgba(244, 244, 244);
     const auto text = [&](const std::string& value, float x, float y, float height, u32 color, int align) {
+#ifdef _WIN32
         const auto wide = Widen(value);
+#else
+        const auto wide = Utf8ToW(value);
+#endif
         const float ratio = height / font.line;
         const auto glyph_for = [&](wchar_t ch) -> const nu_font::NuFont::Glyph* {
             const auto it = font.chars.find(ch);
@@ -4787,9 +6169,13 @@ void QueueStatsOverlay() {
         window_frames = 0;
         window_start = now;
     }
-    HWND hwnd = static_cast<HWND>(WindowHandle());
+    void* hwnd = WindowHandle();
     RECT client{};
-    if (!hwnd || !GetClientRect(hwnd, &client) || client.right < 64 || client.bottom < 64) {
+#ifdef _WIN32
+    if (!hwnd || !GetClientRect(static_cast<HWND>(hwnd), &client) || client.right < 64 || client.bottom < 64) {
+#else
+    if (!hwnd || !GetWindowRectPx(hwnd, &client) || client.right < 64 || client.bottom < 64) {
+#endif
         return;
     }
     const bool has_toast = hle::trophy::TrophyManager::Instance().HasActiveToast();
@@ -4836,7 +6222,12 @@ void QueueStatsOverlay() {
     const bool show_welcome = s_welcome_done && now - s_welcome_since < std::chrono::seconds(12);
     if (!g_stats_overlay.load() && !g_perf_profiler_open.load() && !g_gpu_profiler_open.load() && !g_video_menu_open.load() && !g_image_menu_open.load() &&
         !g_achievements_overlay_open.load() && !g_logs_overlay_open.load() && !has_toast &&
-        tags.empty() && !g_mp_panel_open.load() && !g_mp_chat_typing && !show_refused && !show_chat && !show_welcome) {
+        tags.empty() && !g_mp_panel_open.load() && !g_mp_chat_typing && !show_refused && !show_chat && !show_welcome
+#ifndef _WIN32
+        && !g_save_modal_open.load(std::memory_order_acquire)
+        && !g_mp_modal_open.load(std::memory_order_acquire)
+#endif
+    ) {
         return;
     }
     static std::vector<LoadingVertex> vertices;
@@ -4940,7 +6331,7 @@ void QueueStatsOverlay() {
         static std::vector<LoadingVertex> s_perf_verts;
         static auto s_perf_time = std::chrono::steady_clock::time_point{};
         static auto s_vram_time = std::chrono::steady_clock::time_point{};
-        static LONG s_perf_w = 0, s_perf_h = 0;
+        static long s_perf_w = 0, s_perf_h = 0;
         static std::string s_perf_prev_toast;
         static u64 s_vram_used = 0, s_vram_budget = 0;
         static bool s_has_vram = false;
@@ -5257,7 +6648,7 @@ void QueueStatsOverlay() {
         static std::vector<LoadingVertex> s_gpu_verts;
         static auto s_gpu_time = std::chrono::steady_clock::time_point{};
         static auto s_gpu_vram_time = std::chrono::steady_clock::time_point{};
-        static LONG s_gpu_w = 0, s_gpu_h = 0;
+        static decltype(client.right) s_gpu_w = 0, s_gpu_h = 0;
         static int s_gpu_prev_tab = -1;
         static std::string s_gpu_prev_toast;
         static u64 s_gpu_vram_used = 0, s_gpu_vram_budget = 0;
@@ -6545,6 +7936,194 @@ void QueueStatsOverlay() {
     if (popup && popup->remaining >= 0.0f) {
         QueuePopup(c.w, c.h, popup->elapsed, popup->remaining);
     }
+#ifndef _WIN32
+    if (g_save_modal_open.load(std::memory_order_acquire)) {
+        static u32 s_uploaded_ver = 0;
+        static int s_tex_w = 0, s_tex_h = 0;
+        static bool s_uploaded = false;
+        static std::vector<u32> s_rgba;
+        hle::videoout::SaveDialogRequest req_copy;
+        int sel_copy = 0;
+        u32 ver_copy = 0;
+        {
+            std::lock_guard lock(g_save_modal.mutex);
+            ver_copy = g_save_modal.version;
+            if (!s_uploaded || ver_copy != s_uploaded_ver) {
+                req_copy = g_save_modal.req;
+                sel_copy = g_save_modal.selected;
+            }
+        }
+        auto& renderer = render::VulkanRenderer::Instance();
+        if (!s_uploaded || ver_copy != s_uploaded_ver) {
+            int nw = 0, nh = 0;
+            if (RenderSaveDialogRgba(req_copy, sel_copy, &nw, &nh, &s_rgba)) {
+                render::TextureData tex;
+                tex.format = render::TextureData::kRgba8;
+                tex.width = static_cast<u32>(nw);
+                tex.height = static_cast<u32>(nh);
+                tex.data = s_rgba.data();
+                tex.bytes = s_rgba.size() * 4;
+                const bool same_dims = s_uploaded && nw == s_tex_w && nh == s_tex_h && renderer.HasTexture(kSaveDialogTexKey);
+                if (same_dims ? renderer.UpdateTexture(kSaveDialogTexKey, tex) : renderer.UploadTexture(kSaveDialogTexKey, tex)) {
+                    s_uploaded = true;
+                    s_uploaded_ver = ver_copy;
+                    s_tex_w = nw;
+                    s_tex_h = nh;
+                }
+            }
+        }
+        if (s_uploaded && s_tex_w > 0 && s_tex_h > 0) {
+            std::vector<LoadingVertex> dim_verts;
+            OverlayCanvas dim{dim_verts, c.w, c.h};
+            dim.Rect(0.0f, 0.0f, c.w, c.h, Rgba(0, 0, 0, 175));
+            render::DrawCall dim_draw;
+            dim_draw.vertex_data = dim_verts.data();
+            dim_draw.vertex_count = static_cast<u32>(dim_verts.size());
+            dim_draw.stride = sizeof(LoadingVertex);
+            dim_draw.position_offset = 0;
+            dim_draw.position_format = render::DrawCall::kFloat3;
+            dim_draw.has_color = true;
+            dim_draw.color_offset = 12;
+            dim_draw.primitive = render::DrawCall::kTriangleList;
+            dim_draw.blend = true;
+            static const float kId[16] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
+            std::memcpy(dim_draw.mvp, kId, sizeof(kId));
+            dim_draw.viewport[0] = dim_draw.viewport[1] = 0.0f;
+            dim_draw.viewport[2] = dim_draw.target_size[0] = c.w;
+            dim_draw.viewport[3] = dim_draw.target_size[1] = c.h;
+            renderer.QueueDraw(dim_draw);
+
+            const float scale = std::min({1.0f, (c.w * 0.9f) / s_tex_w, (c.h * 0.9f) / s_tex_h});
+            const float dw = s_tex_w * scale;
+            const float dh = s_tex_h * scale;
+            const float dx = std::round((c.w - dw) * 0.5f);
+            const float dy = std::round((c.h - dh) * 0.5f);
+            {
+                std::lock_guard lock(g_save_modal.mutex);
+                g_save_modal.card_x = dx;
+                g_save_modal.card_y = dy;
+                g_save_modal.card_w = dw;
+                g_save_modal.card_h = dh;
+            }
+            const auto vx = [&](float x) { return x / (c.w * 0.5f) - 1.0f; };
+            const auto vy = [&](float y) { return 1.0f - y / (c.h * 0.5f); };
+            PopupVertex verts[6] = {
+                {vx(dx), vy(dy), 0.0f, 0xFFFFFFFFu, 0.0f, 0.0f},
+                {vx(dx + dw), vy(dy), 0.0f, 0xFFFFFFFFu, 1.0f, 0.0f},
+                {vx(dx + dw), vy(dy + dh), 0.0f, 0xFFFFFFFFu, 1.0f, 1.0f},
+                {vx(dx), vy(dy), 0.0f, 0xFFFFFFFFu, 0.0f, 0.0f},
+                {vx(dx + dw), vy(dy + dh), 0.0f, 0xFFFFFFFFu, 1.0f, 1.0f},
+                {vx(dx), vy(dy + dh), 0.0f, 0xFFFFFFFFu, 0.0f, 1.0f},
+            };
+            render::DrawCall card_draw;
+            card_draw.vertex_data = verts;
+            card_draw.vertex_count = 6;
+            card_draw.stride = sizeof(PopupVertex);
+            card_draw.position_offset = 0;
+            card_draw.position_format = render::DrawCall::kFloat3;
+            card_draw.has_color = true;
+            card_draw.color_offset = 12;
+            card_draw.primitive = render::DrawCall::kTriangleList;
+            card_draw.blend = true;
+            card_draw.uv_format = render::DrawCall::kUvFloat2;
+            card_draw.uv_offset = 16;
+            card_draw.texture_key = kSaveDialogTexKey;
+            std::memcpy(card_draw.mvp, kId, sizeof(kId));
+            card_draw.viewport[0] = card_draw.viewport[1] = 0.0f;
+            card_draw.viewport[2] = card_draw.target_size[0] = c.w;
+            card_draw.viewport[3] = card_draw.target_size[1] = c.h;
+            renderer.QueueDraw(card_draw);
+        }
+    }
+    if (g_mp_modal_open.load(std::memory_order_acquire)) {
+        static u32 s_mp_ver = 0;
+        static bool s_mp_uploaded = false;
+        static std::vector<u32> s_mp_rgba;
+        u32 cur_ver = 0;
+        {
+            std::lock_guard lock(g_mp_modal.mutex);
+            cur_ver = g_mp_modal.version;
+        }
+        auto& renderer = render::VulkanRenderer::Instance();
+        if (!s_mp_uploaded || cur_ver != s_mp_ver) {
+            if (RenderMpDialogRgba(&s_mp_rgba)) {
+                render::TextureData tex;
+                tex.format = render::TextureData::kRgba8;
+                tex.width = static_cast<u32>(kMpDlgW);
+                tex.height = static_cast<u32>(kMpDlgH);
+                tex.data = s_mp_rgba.data();
+                tex.bytes = s_mp_rgba.size() * 4;
+                const bool upd = s_mp_uploaded && renderer.HasTexture(kMpDialogTexKey);
+                if (upd ? renderer.UpdateTexture(kMpDialogTexKey, tex) : renderer.UploadTexture(kMpDialogTexKey, tex)) {
+                    s_mp_uploaded = true;
+                    s_mp_ver = cur_ver;
+                }
+            }
+        }
+        if (s_mp_uploaded) {
+            std::vector<LoadingVertex> dim_verts;
+            OverlayCanvas dim{dim_verts, c.w, c.h};
+            dim.Rect(0.0f, 0.0f, c.w, c.h, Rgba(0, 0, 0, 175));
+            render::DrawCall dim_draw;
+            dim_draw.vertex_data = dim_verts.data();
+            dim_draw.vertex_count = static_cast<u32>(dim_verts.size());
+            dim_draw.stride = sizeof(LoadingVertex);
+            dim_draw.position_offset = 0;
+            dim_draw.position_format = render::DrawCall::kFloat3;
+            dim_draw.has_color = true;
+            dim_draw.color_offset = 12;
+            dim_draw.primitive = render::DrawCall::kTriangleList;
+            dim_draw.blend = true;
+            static const float kId[16] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
+            std::memcpy(dim_draw.mvp, kId, sizeof(kId));
+            dim_draw.viewport[0] = dim_draw.viewport[1] = 0.0f;
+            dim_draw.viewport[2] = dim_draw.target_size[0] = c.w;
+            dim_draw.viewport[3] = dim_draw.target_size[1] = c.h;
+            renderer.QueueDraw(dim_draw);
+
+            const float scale = std::min({1.0f, (c.w * 0.9f) / kMpDlgW, (c.h * 0.9f) / kMpDlgH});
+            const float dw = kMpDlgW * scale;
+            const float dh = kMpDlgH * scale;
+            const float dx = std::round((c.w - dw) * 0.5f);
+            const float dy = std::round((c.h - dh) * 0.5f);
+            {
+                std::lock_guard lock(g_mp_modal.mutex);
+                g_mp_modal.card_x = dx;
+                g_mp_modal.card_y = dy;
+                g_mp_modal.card_w = dw;
+                g_mp_modal.card_h = dh;
+            }
+            const auto vx = [&](float x) { return x / (c.w * 0.5f) - 1.0f; };
+            const auto vy = [&](float y) { return 1.0f - y / (c.h * 0.5f); };
+            PopupVertex verts[6] = {
+                {vx(dx), vy(dy), 0.0f, 0xFFFFFFFFu, 0.0f, 0.0f},
+                {vx(dx + dw), vy(dy), 0.0f, 0xFFFFFFFFu, 1.0f, 0.0f},
+                {vx(dx + dw), vy(dy + dh), 0.0f, 0xFFFFFFFFu, 1.0f, 1.0f},
+                {vx(dx), vy(dy), 0.0f, 0xFFFFFFFFu, 0.0f, 0.0f},
+                {vx(dx + dw), vy(dy + dh), 0.0f, 0xFFFFFFFFu, 1.0f, 1.0f},
+                {vx(dx), vy(dy + dh), 0.0f, 0xFFFFFFFFu, 0.0f, 1.0f},
+            };
+            render::DrawCall card_draw;
+            card_draw.vertex_data = verts;
+            card_draw.vertex_count = 6;
+            card_draw.stride = sizeof(PopupVertex);
+            card_draw.position_offset = 0;
+            card_draw.position_format = render::DrawCall::kFloat3;
+            card_draw.has_color = true;
+            card_draw.color_offset = 12;
+            card_draw.primitive = render::DrawCall::kTriangleList;
+            card_draw.blend = true;
+            card_draw.uv_format = render::DrawCall::kUvFloat2;
+            card_draw.uv_offset = 16;
+            card_draw.texture_key = kMpDialogTexKey;
+            std::memcpy(card_draw.mvp, kId, sizeof(kId));
+            card_draw.viewport[0] = card_draw.viewport[1] = 0.0f;
+            card_draw.viewport[2] = card_draw.target_size[0] = c.w;
+            card_draw.viewport[3] = card_draw.target_size[1] = c.h;
+            renderer.QueueDraw(card_draw);
+        }
+    }
+#endif
 }
 
 bool OpenWindowEarly(u32 timeout_ms) {
@@ -6557,7 +8136,7 @@ bool OpenWindowEarly(u32 timeout_ms) {
     }
     auto& renderer = render::VulkanRenderer::Instance();
     for (u32 waited = 0; waited < timeout_ms && !renderer.Active(); waited += 20) {
-        Sleep(20);
+        platform::SleepMs(20);
     }
     return renderer.Active();
 }
@@ -6581,7 +8160,11 @@ bool RunLoadingScreen(u32 max_seconds, bool prewarm_only) {
     if (!all && !stamp.empty() && !stamp_file.empty()) {
         const char* gate = std::getenv("LD_PREWARM_GATE");
         std::string saved;
+#ifdef _WIN32
         if (std::FILE* f = _wfopen(stamp_file.c_str(), L"rb")) {
+#else
+        if (std::FILE* f = std::fopen(stamp_file.c_str(), "rb")) {
+#endif
             char buffer[2048];
             saved.assign(buffer, std::fread(buffer, 1, sizeof(buffer), f));
             std::fclose(f);
@@ -6656,7 +8239,11 @@ bool RunLoadingScreen(u32 max_seconds, bool prewarm_only) {
                         st.pack_finished ? "read" : "INCOMPLETO", st.pairs_done, st.pipelines_done, st.pipelines_total, all ? ", all" : "",
                         st.aot_done, st.aot_total, done ? "" : " - time limit reached, starting game anyway");
             if (done && all && !stamp.empty() && !stamp_file.empty()) {
+#ifdef _WIN32
                 if (std::FILE* f = _wfopen(stamp_file.c_str(), L"wb")) { // so com tudo pronto: a proxima abertura volta a Fase 72
+#else
+                if (std::FILE* f = std::fopen(stamp_file.c_str(), "wb")) {
+#endif
                     std::fprintf(f, "%s\n", stamp.c_str());
                     std::fclose(f);
                 }
@@ -6664,7 +8251,7 @@ bool RunLoadingScreen(u32 max_seconds, bool prewarm_only) {
             gnm::SetPrewarmAll(false);
             return done;
         }
-        Sleep(33);
+        platform::SleepMs(33);
     }
 }
 
@@ -6720,11 +8307,16 @@ void* WindowHandle() {
 }
 
 bool WindowHasFocus() {
+#ifdef _WIN32
     const HWND hwnd = g_hwnd.load();
     return hwnd && GetForegroundWindow() == hwnd;
+#else
+    return g_hwnd.load() != nullptr && g_window_focused.load(std::memory_order_relaxed);
+#endif
 }
 
 bool ToypadOwnsInput() {
+#ifdef _WIN32
     const HWND game = g_hwnd.load(std::memory_order_relaxed);
     HWND panel = g_toypad_input_window.load(std::memory_order_relaxed);
     if (panel) {
@@ -6763,9 +8355,34 @@ bool ToypadOwnsInput() {
     }
     if (ev && WaitForSingleObject(ev, 0) == WAIT_OBJECT_0) return true;
     return false;
+#else
+    static std::atomic<u64> last_check_ms{0};
+    static std::atomic<bool> cached_owned{false};
+    const u64 now = platform::TickMs();
+    const u64 prev = last_check_ms.load(std::memory_order_relaxed);
+    if (now - prev < 8) {
+        return cached_owned.load(std::memory_order_relaxed);
+    }
+    last_check_ms.store(now, std::memory_order_relaxed);
+    bool owned = false;
+    std::ifstream in("/tmp/lego_toypad_input_active");
+    if (in) {
+        long pid = 0;
+        if (in >> pid && pid > 1) {
+            if (::kill(static_cast<pid_t>(pid), 0) == 0 || errno == EPERM) {
+                owned = true;
+            } else {
+                ::unlink("/tmp/lego_toypad_input_active");
+            }
+        }
+    }
+    cached_owned.store(owned, std::memory_order_relaxed);
+    return owned;
+#endif
 }
 
 void ConfigureToypadCatalog(const std::filesystem::path& root, int port) {
+#ifdef _WIN32
     if (port <= 0) return;
     wchar_t mode[16]{};
     const auto ini = root / L"launcher.ini";
@@ -6796,13 +8413,61 @@ void ConfigureToypadCatalog(const std::filesystem::path& root, int port) {
             break;
         }
     }
+#else
+    if (port <= 0) return;
+    std::error_code ec;
+    char self_buf[4096]{};
+    std::filesystem::path exe_dir;
+    if (const ssize_t n = ::readlink("/proc/self/exe", self_buf, sizeof(self_buf) - 1); n > 0) {
+        exe_dir = std::filesystem::path(std::string(self_buf, static_cast<size_t>(n))).parent_path();
+    }
+    const std::filesystem::path repo_dir = exe_dir.parent_path();
+    const std::filesystem::path candidates[] = {
+        root / "tools" / "LegoToypad",
+        repo_dir / "tools" / "LegoToypad",
+        repo_dir.parent_path() / "LegoToypad" / "build" / "LegoToypad",
+        exe_dir / "LegoToypad",
+        root / "build-linux" / "LegoToypad",
+        root / "LegoToypad",
+    };
+    for (const auto& candidate : candidates) {
+        if (!candidate.empty() && std::filesystem::is_regular_file(candidate, ec) &&
+            ::access(candidate.string().c_str(), X_OK) == 0) {
+            g_toypad_classic_mode = true;
+            g_toypad_catalog_path = candidate;
+            g_toypad_catalog_port = port;
+            const auto ini = root / "launcher.ini";
+            const bool auto_start = GetPrivateProfileIntW(L"launcher", L"toypad_auto", 1, ini.wstring().c_str()) != 0;
+            if (auto_start && !toypad_proc::IsRunning()) {
+                const pid_t parent_pid = ::getpid();
+                const pid_t pid = ::fork();
+                if (pid == 0) {
+                    ::setsid();
+                    const std::string exe_s = candidate.string();
+                    const std::string port_s = std::to_string(port);
+                    const std::string root_s = root.string();
+                    const std::string ppid_s = std::to_string(parent_pid);
+                    ::execl(exe_s.c_str(), exe_s.c_str(), "--port", port_s.c_str(), "--root", root_s.c_str(),
+                            "--parent-pid", ppid_s.c_str(), "--hidden", nullptr);
+                    _exit(127);
+                }
+            }
+            break;
+        }
+    }
+#endif
 }
 
 bool HasToypadCatalog() {
+#ifdef _WIN32
     return !g_toypad_catalog_path.empty() || FindToypadPanelWindow() != nullptr;
+#else
+    return !g_toypad_catalog_path.empty() || toypad_proc::IsRunning();
+#endif
 }
 
 bool RequestToypadCatalog(bool quick_swap) {
+#ifdef _WIN32
     const HWND game = g_hwnd.load();
     if (!game) return false;
     const HWND foreground = GetForegroundWindow();
@@ -6820,6 +8485,157 @@ bool RequestToypadCatalog(bool quick_swap) {
     if (PostMessageW(game, toypad_catalog::kControllerOpen, 0, 0)) return true;
     g_toypad_open_queued = false;
     return false;
+#else
+    // Ping running LegoToypad via local UNIX socket; if not running, spawn it visibly.
+    auto ping_ipc = [&](const char* msg) -> bool {
+        const int fd = ::socket(AF_UNIX, SOCK_STREAM, 0);
+        if (fd < 0) return false;
+        sockaddr_un addr{};
+        addr.sun_family = AF_UNIX;
+        std::strncpy(addr.sun_path, "/tmp/lego_toypad_ui.sock", sizeof(addr.sun_path) - 1);
+        const bool ok = ::connect(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0 &&
+                        ::send(fd, msg, std::strlen(msg), MSG_NOSIGNAL) > 0;
+        ::close(fd);
+        return ok;
+    };
+    if (ping_ipc(quick_swap ? "QUICK\n" : "SHOW\n")) {
+        return true;
+    }
+    if (g_toypad_catalog_path.empty()) return false;
+    const pid_t parent_pid = ::getpid();
+    const pid_t pid = ::fork();
+    if (pid == 0) {
+        ::setsid();
+        const std::string exe_s = g_toypad_catalog_path.string();
+        const std::string port_s = std::to_string(g_toypad_catalog_port);
+        const std::string ppid_s = std::to_string(parent_pid);
+        ::execl(exe_s.c_str(), exe_s.c_str(), "--port", port_s.c_str(), "--parent-pid", ppid_s.c_str(),
+                quick_swap ? "--quick" : "--show", nullptr);
+        _exit(127);
+    }
+    return pid > 0;
+#endif
 }
+
+#ifndef _WIN32
+int RunLinuxSaveDialogModal(const SaveDialogRequest& req) {
+    if (WindowHandle() != nullptr) {
+        std::unique_lock lock(g_save_modal.mutex);
+        g_save_modal.req = req;
+        g_save_modal.selected = req.rows.empty() ? 0 : std::clamp(req.selected, 0, static_cast<int>(req.rows.size()) - 1);
+        g_save_modal.result = -1;
+        g_save_modal.finished = false;
+        g_save_modal.last_buttons = ~0u;
+        g_save_modal.confirm_armed = 0;
+        g_save_modal.last_pad_ms = 0;
+        ++g_save_modal.version;
+        g_save_modal_open.store(true, std::memory_order_release);
+        g_save_modal.cv.wait(lock, [] { return g_save_modal.finished; });
+        return g_save_modal.result;
+    }
+
+    // Standalone window path (used by --test-save-ui when no game window is active).
+    SDL_SetHint(SDL_HINT_NO_SIGNAL_HANDLERS, "1");
+    if (!SDL_Init(SDL_INIT_VIDEO | SDL_INIT_GAMEPAD)) {
+        return req.rows.empty() ? -1 : std::clamp(req.selected, 0, static_cast<int>(req.rows.size()) - 1);
+    }
+    int selected = req.rows.empty() ? 0 : std::clamp(req.selected, 0, static_cast<int>(req.rows.size()) - 1);
+    int w = 0, h = 0;
+    std::vector<u32> rgba;
+    if (!RenderSaveDialogRgba(req, selected, &w, &h, &rgba)) {
+        SDL_Quit();
+        return req.rows.empty() ? -1 : selected;
+    }
+    SDL_Window* win = SDL_CreateWindow(lang::T("Salvamentos", "Saves"), w, h, 0);
+    SDL_Renderer* ren = win ? SDL_CreateRenderer(win, nullptr) : nullptr;
+    SDL_Texture* tex = ren ? SDL_CreateTexture(ren, SDL_PIXELFORMAT_ABGR8888, SDL_TEXTUREACCESS_STREAMING, w, h) : nullptr;
+    if (!win || !ren || !tex) {
+        if (tex) SDL_DestroyTexture(tex);
+        if (ren) SDL_DestroyRenderer(ren);
+        if (win) SDL_DestroyWindow(win);
+        SDL_Quit();
+        return req.rows.empty() ? -1 : selected;
+    }
+
+    bool dirty = true;
+    bool done = false;
+    bool canceled = false;
+    u32 last_buttons = ~0u;
+    int confirm_armed = 0;
+    const int count = static_cast<int>(req.rows.size());
+
+    while (!done) {
+        if (dirty) {
+            RenderSaveDialogRgba(req, selected, &w, &h, &rgba);
+            SDL_UpdateTexture(tex, nullptr, rgba.data(), w * 4);
+            SDL_RenderClear(ren);
+            SDL_RenderTexture(ren, tex, nullptr, nullptr);
+            SDL_RenderPresent(ren);
+            dirty = false;
+        }
+        SDL_Event ev;
+        while (SDL_PollEvent(&ev)) {
+            if (ev.type == SDL_EVENT_QUIT || ev.type == SDL_EVENT_WINDOW_CLOSE_REQUESTED) {
+                canceled = true;
+                done = true;
+            } else if (ev.type == SDL_EVENT_KEY_DOWN) {
+                const SDL_Scancode sc = ev.key.scancode;
+                if (sc == SDL_SCANCODE_UP && count > 0) {
+                    selected = (selected - 1 + count) % count;
+                    dirty = true;
+                } else if (sc == SDL_SCANCODE_DOWN && count > 0) {
+                    selected = (selected + 1) % count;
+                    dirty = true;
+                } else if ((sc == SDL_SCANCODE_RETURN || sc == SDL_SCANCODE_KP_ENTER || sc == SDL_SCANCODE_SPACE) && count > 0) {
+                    done = true;
+                } else if (sc == SDL_SCANCODE_ESCAPE) {
+                    canceled = true;
+                    done = true;
+                }
+            } else if (ev.type == SDL_EVENT_MOUSE_BUTTON_DOWN && ev.button.button == SDL_BUTTON_LEFT) {
+                if (ev.button.y >= kSaveHeaderH) {
+                    const int row = static_cast<int>((ev.button.y - kSaveHeaderH) / kSaveRowH);
+                    if (row >= 0 && row < count) {
+                        selected = row;
+                        dirty = true;
+                        if (ev.button.clicks >= 2) done = true;
+                    }
+                }
+            } else if (ev.type == SDL_EVENT_GAMEPAD_ADDED || ev.type == SDL_EVENT_GAMEPAD_REMOVED ||
+                       ev.type == SDL_EVENT_GAMEPAD_BUTTON_DOWN || ev.type == SDL_EVENT_GAMEPAD_BUTTON_UP) {
+                padsdl::ProcessSdlEvent(&ev);
+            }
+        }
+        padsdl::PollAll();
+        padsdl::State pad;
+        if (padsdl::Read(&pad)) {
+            const u32 pressed = last_buttons == ~0u ? 0 : (pad.buttons & ~last_buttons);
+            last_buttons = pad.buttons;
+            if (confirm_armed) {
+                if (!(pad.buttons & (confirm_armed == 1 ? 0x4000u : 0x2000u))) {
+                    canceled = (confirm_armed == 2);
+                    done = true;
+                }
+            } else if ((pressed & 0x10u) && count > 0) {
+                selected = (selected - 1 + count) % count;
+                dirty = true;
+            } else if ((pressed & 0x40u) && count > 0) {
+                selected = (selected + 1) % count;
+                dirty = true;
+            } else if ((pressed & 0x4000u) && count > 0) {
+                confirm_armed = 1;
+            } else if (pressed & 0x2000u) {
+                confirm_armed = 2;
+            }
+        }
+        platform::SleepMs(16);
+    }
+    SDL_DestroyTexture(tex);
+    SDL_DestroyRenderer(ren);
+    SDL_DestroyWindow(win);
+    SDL_Quit();
+    return (canceled || count == 0) ? -1 : selected;
+}
+#endif
 
 } // namespace hle::videoout

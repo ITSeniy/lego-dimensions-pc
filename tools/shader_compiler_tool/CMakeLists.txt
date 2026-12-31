@@ -41,6 +41,7 @@ target_include_directories(shader_compiler_tool PRIVATE
 )
 target_include_directories(shader_compiler_tool SYSTEM PRIVATE
     ${SHADPS4_DIR}/externals/spdlog/include
+    ${SHADPS4_DIR}/externals/fmt/include
     ${SHADPS4_BUILD}/_deps/fmt-src/include
     ${SHADPS4_DIR}/externals/magic_enum/include
     ${SHADPS4_DIR}/externals/toml11/include
@@ -62,23 +63,44 @@ target_include_directories(shader_compiler_tool SYSTEM PRIVATE
     ${SHADPS4_DIR}/externals/tracy/public
 )
 
-target_compile_definitions(shader_compiler_tool PRIVATE
-    NOMINMAX WIN32_LEAN_AND_MEAN _CRT_SECURE_NO_WARNINGS _CRT_NONSTDC_NO_DEPRECATE _SCL_SECURE_NO_WARNINGS
-    NTDDI_VERSION=0x0A000006 WINVER=0x0A00 _WIN32_WINNT=0x0A00 _TIMESPEC_DEFINED
-    SPDLOG_FUNCTION=__func__
-    ZYCORE_STATIC_BUILD ZYDIS_STATIC_BUILD BOOST_ASIO_STANDALONE
-)
-target_compile_options(shader_compiler_tool PRIVATE /EHsc /utf-8 /wd4201 -march=x86-64-v3 -w)
-# __FILE__ dos fontes do shadPS4 (asserts) sem o caminho do checkout local no .exe distribuido
-file(TO_NATIVE_PATH "${SHADPS4_DIR}" SHADPS4_DIR_NATIVE)
-target_compile_options(shader_compiler_tool PRIVATE
-    "/clang:-ffile-prefix-map=${SHADPS4_DIR}=shadPS4"
-    "/clang:-ffile-prefix-map=${SHADPS4_DIR_NATIVE}=shadPS4")
+if(WIN32)
+    target_compile_definitions(shader_compiler_tool PRIVATE
+        NOMINMAX WIN32_LEAN_AND_MEAN _CRT_SECURE_NO_WARNINGS _CRT_NONSTDC_NO_DEPRECATE _SCL_SECURE_NO_WARNINGS
+        NTDDI_VERSION=0x0A000006 WINVER=0x0A00 _WIN32_WINNT=0x0A00 _TIMESPEC_DEFINED
+        SPDLOG_FUNCTION=__func__
+        ZYCORE_STATIC_BUILD ZYDIS_STATIC_BUILD BOOST_ASIO_STANDALONE
+    )
+    target_compile_options(shader_compiler_tool PRIVATE /EHsc /utf-8 /wd4201 -march=x86-64-v3 -w)
+    # __FILE__ dos fontes do shadPS4 (asserts) sem o caminho do checkout local no .exe distribuido
+    file(TO_NATIVE_PATH "${SHADPS4_DIR}" SHADPS4_DIR_NATIVE)
+    target_compile_options(shader_compiler_tool PRIVATE
+        "/clang:-ffile-prefix-map=${SHADPS4_DIR}=shadPS4"
+        "/clang:-ffile-prefix-map=${SHADPS4_DIR_NATIVE}=shadPS4")
 
-target_link_libraries(shader_compiler_tool PRIVATE
-    ${SHADPS4_BUILD}/externals/sirit/src/sirit.lib
-    ${SHADPS4_BUILD}/_deps/fmt-build/fmt.lib
-    ${SHADPS4_BUILD}/externals/spdlog/spdlog.lib
-    ${SHADPS4_BUILD}/externals/zydis/Zydis.lib
-    ${SHADPS4_BUILD}/externals/zydis/zycore/Zycore.lib
-)
+    target_link_libraries(shader_compiler_tool PRIVATE
+        ${SHADPS4_BUILD}/externals/sirit/src/sirit.lib
+        ${SHADPS4_BUILD}/_deps/fmt-build/fmt.lib
+        ${SHADPS4_BUILD}/externals/spdlog/spdlog.lib
+        ${SHADPS4_BUILD}/externals/zydis/Zydis.lib
+        ${SHADPS4_BUILD}/externals/zydis/zycore/Zycore.lib
+    )
+else()
+    target_compile_definitions(shader_compiler_tool PRIVATE
+        SPDLOG_FUNCTION=__func__
+        ZYCORE_STATIC_BUILD ZYDIS_STATIC_BUILD BOOST_ASIO_STANDALONE
+    )
+    target_compile_options(shader_compiler_tool PRIVATE -march=x86-64-v3 -w "-ffile-prefix-map=${SHADPS4_DIR}=shadPS4")
+    find_library(SIRIT_LIB NAMES sirit libsirit.a PATHS ${SHADPS4_BUILD}/externals/sirit/src ${SHADPS4_BUILD}/externals/sirit REQUIRED)
+    find_library(FMT_LIB NAMES fmt libfmt.a PATHS ${SHADPS4_BUILD}/_deps/fmt-build ${SHADPS4_BUILD}/externals/fmt /usr/lib /usr/local/lib REQUIRED)
+    find_library(SPDLOG_LIB NAMES spdlog libspdlog.a PATHS ${SHADPS4_BUILD}/externals/spdlog /usr/lib /usr/local/lib REQUIRED)
+    find_library(ZYDIS_LIB NAMES Zydis libZydis.a PATHS ${SHADPS4_BUILD}/externals/zydis REQUIRED)
+    find_library(ZYCORE_LIB NAMES Zycore libZycore.a PATHS ${SHADPS4_BUILD}/externals/zydis/zycore REQUIRED)
+    target_link_libraries(shader_compiler_tool PRIVATE
+        ${SIRIT_LIB}
+        ${FMT_LIB}
+        ${SPDLOG_LIB}
+        ${ZYDIS_LIB}
+        ${ZYCORE_LIB}
+        pthread
+    )
+endif()

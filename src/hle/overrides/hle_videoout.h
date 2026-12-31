@@ -113,6 +113,7 @@ bool IsChatTyping(); // 4.5: o teclado esta escrevendo no chat (painel F4 ou cha
 void HandleMpRoomMenuController(u32 pressed_buttons);
 void OpenMpRoomDialog(bool new_network = false); // Fase 83: true = "criar rede nova" (codigo novo)
 bool IsMpDialogOpen();
+bool IsSaveDialogOpen();
 
 // Painel de logs e diagnostico dentro do jogo (F9)
 void ToggleLogsMenu();

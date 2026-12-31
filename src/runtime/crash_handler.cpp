@@ -366,11 +366,17 @@ void PrintHostStack(const char* why) {
 void InstallCrashHandler() {
     AddVectoredExceptionHandler(1, VectoredHandler);
     std::signal(SIGABRT, [](int) {
+        if (g_in_handler.test_and_set()) {
+            TerminateProcess(GetCurrentProcess(), 3);
+        }
         PrintHostStack("ABORT");
         hle::log::StopCapture();
         LaunchCrashPopup("SIGABRT (abort called)");
     });
     std::set_terminate([] {
+        if (g_in_handler.test_and_set()) {
+            TerminateProcess(GetCurrentProcess(), 3);
+        }
         std::string msg = "std::terminate";
         try {
             if (auto e = std::current_exception()) std::rethrow_exception(e);
@@ -1359,11 +1365,17 @@ void InstallCrashHandler() {
     sigaction(SIGFPE, &sa, nullptr);
     std::signal(SIGPIPE, SIG_IGN);
     std::signal(SIGABRT, [](int) {
+        if (g_in_handler.test_and_set()) {
+            _exit(3);
+        }
         PrintHostStack("ABORT");
         hle::log::StopCapture();
         LaunchCrashPopup("SIGABRT (abort called)");
     });
     std::set_terminate([] {
+        if (g_in_handler.test_and_set()) {
+            _exit(3);
+        }
         std::string msg = "std::terminate";
         try {
             if (auto e = std::current_exception()) std::rethrow_exception(e);

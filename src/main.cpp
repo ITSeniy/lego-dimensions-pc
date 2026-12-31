@@ -1888,10 +1888,7 @@ int main(int argc, char** argv) {
 #endif
     }
     if (!selftest && !prewarm_only) {
-        runtime::discord_rpc::Start(root);
-        if (no_discord_rpc) {
-            runtime::discord_rpc::SetEnabled(false);
-        }
+        runtime::discord_rpc::Start(root, no_discord_rpc);
     }
 
     if (lang::Pt()) {

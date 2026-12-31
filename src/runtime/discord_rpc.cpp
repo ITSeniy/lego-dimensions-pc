@@ -87,24 +87,52 @@ std::string ToLower(std::string_view s) {
     return out;
 }
 
+std::string TruncateUtf8(std::string_view s, size_t max_bytes) {
+    if (s.size() <= max_bytes) return std::string(s);
+    size_t n = max_bytes;
+    while (n > 0 && (static_cast<unsigned char>(s[n]) & 0xC0) == 0x80) --n;
+    return std::string(s.substr(0, n));
+}
+
 std::string JsonEscape(std::string_view in) {
     std::string out;
     out.reserve(in.size() + 8);
-    for (unsigned char c : in) {
-        switch (c) {
-        case '"': out += "\\\""; break;
-        case '\\': out += "\\\\"; break;
-        case '\n': out += "\\n"; break;
-        case '\r': out += "\\r"; break;
-        case '\t': out += "\\t"; break;
-        default:
-            if (c < 0x20) {
-                char buf[8];
-                std::snprintf(buf, sizeof(buf), "\\u%04x", c);
-                out += buf;
-            } else {
-                out += static_cast<char>(c);
+    for (size_t i = 0; i < in.size();) {
+        const unsigned char c = static_cast<unsigned char>(in[i]);
+        if (c < 0x80) {
+            ++i;
+            switch (c) {
+            case '"': out += "\\\""; break;
+            case '\\': out += "\\\\"; break;
+            case '\n': out += "\\n"; break;
+            case '\r': out += "\\r"; break;
+            case '\t': out += "\\t"; break;
+            default:
+                if (c < 0x20) {
+                    char buf[8];
+                    std::snprintf(buf, sizeof(buf), "\\u%04x", c);
+                    out += buf;
+                } else {
+                    out += static_cast<char>(c);
+                }
             }
+            continue;
+        }
+        // Validate multi-byte UTF-8 sequences; replace stray/non-UTF-8 bytes (e.g. CP1252 INI) with '?'.
+        size_t seq = 0;
+        if ((c & 0xE0) == 0xC0 && c >= 0xC2) seq = 2;
+        else if ((c & 0xF0) == 0xE0) seq = 3;
+        else if ((c & 0xF8) == 0xF0 && c <= 0xF4) seq = 4;
+        bool valid = seq > 0 && i + seq <= in.size();
+        for (size_t k = 1; valid && k < seq; ++k) {
+            if ((static_cast<unsigned char>(in[i + k]) & 0xC0) != 0x80) valid = false;
+        }
+        if (valid) {
+            out.append(in.data() + i, seq);
+            i += seq;
+        } else {
+            out += '?';
+            ++i;
         }
     }
     return out;
@@ -121,14 +149,24 @@ std::string NarrowUtf8(const std::wstring& w) {
 }
 
 std::string ReadIniUtf8(const std::filesystem::path& ini, const wchar_t* key, const char* fallback) {
+    // Use an explicit sentinel so an intentionally blank value (`key=`) clears the field instead of
+    // reverting to `fallback`, and resolve relative paths so GetPrivateProfileStringW never looks in C:\Windows.
+    std::error_code ec;
+    const std::filesystem::path abs = std::filesystem::absolute(ini, ec);
+    const std::filesystem::path& path = ec ? ini : abs;
+    static constexpr wchar_t kMissing[] = L"\x01__MISSING__\x01";
     wchar_t buf[512]{};
-    const DWORD n = GetPrivateProfileStringW(L"launcher", key, L"", buf, static_cast<DWORD>(std::size(buf)), ini.c_str());
-    if (n == 0) return fallback ? std::string(fallback) : std::string();
-    return NarrowUtf8(std::wstring(buf, n));
+    const DWORD n = GetPrivateProfileStringW(L"launcher", key, kMissing, buf, static_cast<DWORD>(std::size(buf)), path.c_str());
+    const std::wstring w(buf, n);
+    if (w == kMissing) return fallback ? std::string(fallback) : std::string();
+    return NarrowUtf8(w);
 }
 
 int ReadIniInt(const std::filesystem::path& ini, const wchar_t* key, int fallback) {
-    return static_cast<int>(GetPrivateProfileIntW(L"launcher", key, fallback, ini.c_str()));
+    std::error_code ec;
+    const std::filesystem::path abs = std::filesystem::absolute(ini, ec);
+    const std::filesystem::path& path = ec ? ini : abs;
+    return static_cast<int>(GetPrivateProfileIntW(L"launcher", key, fallback, path.c_str()));
 }
 #else
 std::string ReadIniUtf8(const std::filesystem::path& ini, const char* key, const char* fallback) {
@@ -137,7 +175,13 @@ std::string ReadIniUtf8(const std::filesystem::path& ini, const char* key, const
     bool in_launcher = false;
     const std::string want = ToLower(key);
     std::string line;
+    bool first = true;
     while (std::getline(in, line)) {
+        if (first && line.size() >= 3 && static_cast<unsigned char>(line[0]) == 0xEF &&
+            static_cast<unsigned char>(line[1]) == 0xBB && static_cast<unsigned char>(line[2]) == 0xBF) {
+            line.erase(0, 3);
+        }
+        first = false;
         while (!line.empty() && (line.back() == '\r' || line.back() == ' ' || line.back() == '\t')) line.pop_back();
         size_t s = 0;
         while (s < line.size() && (line[s] == ' ' || line[s] == '\t')) ++s;
@@ -155,8 +199,7 @@ std::string ReadIniUtf8(const std::filesystem::path& ini, const char* key, const
         if (ToLower(k) == want) {
             size_t v = eq + 1;
             while (v < line.size() && (line[v] == ' ' || line[v] == '\t')) ++v;
-            const std::string val = line.substr(v);
-            return val.empty() ? (fallback ? std::string(fallback) : std::string()) : val;
+            return line.substr(v); // Empty value intentionally clears the field.
         }
     }
     return fallback ? std::string(fallback) : std::string();
@@ -330,19 +373,30 @@ ActivitySnapshot CaptureSnapshot() {
 }
 
 std::string BuildSetActivityJson(const ActivitySnapshot& snap, uint32_t pid, uint64_t nonce) {
-    std::string act = "{\"type\":0,\"details\":\"" + JsonEscape(snap.details) + "\",\"state\":\"" +
-                      JsonEscape(snap.state) + "\",\"timestamps\":{\"start\":" +
+    std::string details = TruncateUtf8(snap.details, 128);
+    if (details.size() < 2) details = "LEGO Dimensions";
+    std::string state = TruncateUtf8(snap.state, 128);
+    if (state.size() < 2) state = "Playing";
+    std::string large_text = TruncateUtf8(snap.large_text, 128);
+    if (large_text.size() < 2) large_text = "LEGO Dimensions PC Enhanced";
+    const std::string large_image = TruncateUtf8(snap.large_image, 256);
+    const std::string btn_label = TruncateUtf8(snap.button_label, 32);
+    const bool valid_url = snap.button_url.size() <= 512 &&
+                           (snap.button_url.rfind("https://", 0) == 0 || snap.button_url.rfind("http://", 0) == 0);
+
+    std::string act = "{\"type\":0,\"details\":\"" + JsonEscape(details) + "\",\"state\":\"" +
+                      JsonEscape(state) + "\",\"timestamps\":{\"start\":" +
                       std::to_string(g_start_timestamp) + "}";
-    if (!snap.large_image.empty()) {
-        act += ",\"assets\":{\"large_image\":\"" + JsonEscape(snap.large_image) + "\",\"large_text\":\"" +
-               JsonEscape(snap.large_text) + "\"}";
+    if (!large_image.empty()) {
+        act += ",\"assets\":{\"large_image\":\"" + JsonEscape(large_image) + "\",\"large_text\":\"" +
+               JsonEscape(large_text) + "\"}";
     }
     if (snap.party_cur > 0 && snap.party_max > 0) {
         act += ",\"party\":{\"id\":\"ldpc-online\",\"size\":[" + std::to_string(snap.party_cur) + "," +
                std::to_string(snap.party_max) + "]}";
     }
-    if (!snap.button_label.empty() && !snap.button_url.empty()) {
-        act += ",\"buttons\":[{\"label\":\"" + JsonEscape(snap.button_label) + "\",\"url\":\"" +
+    if (!btn_label.empty() && valid_url) {
+        act += ",\"buttons\":[{\"label\":\"" + JsonEscape(btn_label) + "\",\"url\":\"" +
                JsonEscape(snap.button_url) + "\"}]";
     }
     act += "}";
@@ -353,6 +407,7 @@ std::string BuildSetActivityJson(const ActivitySnapshot& snap, uint32_t pid, uin
 #ifdef _WIN32
 using IpcHandle = HANDLE;
 const IpcHandle kInvalidIpc = INVALID_HANDLE_VALUE;
+HANDLE g_stop_event = nullptr;
 
 void CloseIpc(IpcHandle h) {
     if (h != kInvalidIpc) CloseHandle(h);
@@ -362,18 +417,73 @@ uint32_t CurrentPid() {
     return static_cast<uint32_t>(GetCurrentProcessId());
 }
 
+bool WaitOverlappedIo(IpcHandle pipe, OVERLAPPED* ov, DWORD* transferred, DWORD timeout_ms) {
+    HANDLE waits[2] = {ov->hEvent, g_stop_event};
+    const DWORD count = g_stop_event ? 2u : 1u;
+    const DWORD wr = WaitForMultipleObjects(count, waits, FALSE, timeout_ms);
+    if (wr == WAIT_OBJECT_0) {
+        return GetOverlappedResult(pipe, ov, transferred, FALSE) != FALSE;
+    }
+    CancelIoEx(pipe, ov);
+    DWORD dummy = 0;
+    GetOverlappedResult(pipe, ov, &dummy, TRUE);
+    return false;
+}
+
 bool WriteAll(IpcHandle pipe, const void* data, size_t bytes) {
     const auto* p = static_cast<const uint8_t*>(data);
     size_t left = bytes;
+    HANDLE ev = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    if (!ev) return false;
+    bool ok = true;
     while (left > 0) {
+        ResetEvent(ev);
+        OVERLAPPED ov{};
+        ov.hEvent = ev;
         DWORD written = 0;
-        if (!WriteFile(pipe, p, static_cast<DWORD>(left), &written, nullptr) || written == 0) {
-            return false;
+        if (!WriteFile(pipe, p, static_cast<DWORD>(left), &written, &ov)) {
+            if (GetLastError() != ERROR_IO_PENDING || !WaitOverlappedIo(pipe, &ov, &written, 400)) {
+                ok = false;
+                break;
+            }
+        }
+        if (written == 0) {
+            ok = false;
+            break;
         }
         p += written;
         left -= written;
     }
-    return true;
+    CloseHandle(ev);
+    return ok;
+}
+
+bool ReadExactPipe(IpcHandle pipe, void* dst, size_t bytes, DWORD timeout_ms) {
+    auto* p = static_cast<uint8_t*>(dst);
+    size_t left = bytes;
+    HANDLE ev = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    if (!ev) return false;
+    bool ok = true;
+    while (left > 0) {
+        ResetEvent(ev);
+        OVERLAPPED ov{};
+        ov.hEvent = ev;
+        DWORD got = 0;
+        if (!ReadFile(pipe, p, static_cast<DWORD>(left), &got, &ov)) {
+            if (GetLastError() != ERROR_IO_PENDING || !WaitOverlappedIo(pipe, &ov, &got, timeout_ms)) {
+                ok = false;
+                break;
+            }
+        }
+        if (got == 0) {
+            ok = false;
+            break;
+        }
+        p += got;
+        left -= got;
+    }
+    CloseHandle(ev);
+    return ok;
 }
 
 bool SendFrame(IpcHandle pipe, Opcode op, const std::string& json) {
@@ -382,7 +492,7 @@ bool SendFrame(IpcHandle pipe, Opcode op, const std::string& json) {
            (json.empty() || WriteAll(pipe, json.data(), json.size()));
 }
 
-// Non-blocking poll + read of one complete IPC frame if available.
+// Non-blocking poll + bounded-timeout read of one complete IPC frame if available.
 // Returns: 1 = frame read, 0 = no data yet, -1 = pipe broken/error.
 int TryReadFrame(IpcHandle pipe, uint32_t* out_op, std::string* out_payload) {
     DWORD avail = 0;
@@ -393,8 +503,7 @@ int TryReadFrame(IpcHandle pipe, uint32_t* out_op, std::string* out_payload) {
         return 0;
     }
     uint32_t header[2] = {};
-    DWORD got = 0;
-    if (!ReadFile(pipe, header, 8, &got, nullptr) || got != 8) {
+    if (!ReadExactPipe(pipe, header, 8, 400)) {
         return -1;
     }
     const uint32_t len = header[1];
@@ -402,13 +511,8 @@ int TryReadFrame(IpcHandle pipe, uint32_t* out_op, std::string* out_payload) {
         return -1;
     }
     std::string payload(len, '\0');
-    DWORD offset = 0;
-    while (offset < len) {
-        DWORD chunk = 0;
-        if (!ReadFile(pipe, payload.data() + offset, len - offset, &chunk, nullptr) || chunk == 0) {
-            return -1;
-        }
-        offset += chunk;
+    if (len > 0 && !ReadExactPipe(pipe, payload.data(), len, 500)) {
+        return -1;
     }
     if (out_op) *out_op = header[0];
     if (out_payload) *out_payload = std::move(payload);
@@ -417,7 +521,7 @@ int TryReadFrame(IpcHandle pipe, uint32_t* out_op, std::string* out_payload) {
 
 IpcHandle OpenDiscordIpcSlot(int slot) {
     const std::wstring name = L"\\\\.\\pipe\\discord-ipc-" + std::to_wstring(slot);
-    return CreateFileW(name.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, 0, nullptr);
+    return CreateFileW(name.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, FILE_FLAG_OVERLAPPED, nullptr);
 }
 #else
 using IpcHandle = int;
@@ -434,10 +538,24 @@ uint32_t CurrentPid() {
 bool WriteAll(IpcHandle fd, const void* data, size_t bytes) {
     const auto* p = static_cast<const uint8_t*>(data);
     size_t left = bytes;
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(400);
     while (left > 0) {
-        const ssize_t n = ::send(fd, p, left, MSG_NOSIGNAL);
-        if (n < 0) {
+        {
+            std::lock_guard lock(g_mutex);
+            if (g_stop) return false;
+        }
+        const auto rem = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - std::chrono::steady_clock::now()).count();
+        if (rem <= 0) return false;
+        pollfd pfd{fd, POLLOUT, 0};
+        const int pr = ::poll(&pfd, 1, static_cast<int>(std::min<long long>(rem, 100)));
+        if (pr < 0) {
             if (errno == EINTR) continue;
+            return false;
+        }
+        if (pr == 0) continue;
+        const ssize_t n = ::send(fd, p, left, MSG_NOSIGNAL | MSG_DONTWAIT);
+        if (n < 0) {
+            if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) continue;
             return false;
         }
         if (n == 0) return false;
@@ -456,17 +574,24 @@ bool SendFrame(IpcHandle fd, Opcode op, const std::string& json) {
 bool ReadExactSocket(IpcHandle fd, void* dst, size_t bytes) {
     auto* p = static_cast<uint8_t*>(dst);
     size_t left = bytes;
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(1000);
     while (left > 0) {
+        {
+            std::lock_guard lock(g_mutex);
+            if (g_stop) return false;
+        }
+        const auto rem = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - std::chrono::steady_clock::now()).count();
+        if (rem <= 0) return false;
         pollfd pfd{fd, POLLIN, 0};
-        const int pr = ::poll(&pfd, 1, 2000);
+        const int pr = ::poll(&pfd, 1, static_cast<int>(std::min<long long>(rem, 100)));
         if (pr < 0) {
             if (errno == EINTR) continue;
             return false;
         }
-        if (pr == 0) return false;
-        const ssize_t n = ::recv(fd, p, left, 0);
+        if (pr == 0) continue;
+        const ssize_t n = ::recv(fd, p, left, MSG_DONTWAIT);
         if (n < 0) {
-            if (errno == EINTR) continue;
+            if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) continue;
             return false;
         }
         if (n == 0) return false;
@@ -563,7 +688,14 @@ IpcHandle ConnectDiscordPipe(const std::string& app_id) {
             }
             if (r > 0) {
                 if (op == kFrame) {
-                    return pipe;
+                    if (reply.find("\"READY\"") != std::string::npos &&
+                        reply.find("\"ERROR\"") == std::string::npos) {
+                        return pipe;
+                    }
+                    std::printf("[DISCORD] handshake rejected: %.160s\n", reply.c_str());
+                    CloseIpc(pipe);
+                    pipe = kInvalidIpc;
+                    break;
                 }
                 if (op == kClose) {
                     CloseIpc(pipe);
@@ -591,9 +723,11 @@ void WorkerMain() {
     const uint32_t pid = CurrentPid();
     bool logged_connected = false;
 
-    auto close_pipe = [&]() {
+    auto close_pipe = [&](bool send_close) {
         if (pipe != kInvalidIpc) {
-            SendFrame(pipe, kClose, "{}");
+            if (send_close) {
+                SendFrame(pipe, kClose, "{}");
+            }
             CloseIpc(pipe);
             pipe = kInvalidIpc;
         }
@@ -615,7 +749,7 @@ void WorkerMain() {
 
         if (!g_enabled.load(std::memory_order_relaxed)) {
             if (pipe != kInvalidIpc) {
-                close_pipe();
+                close_pipe(true);
                 std::printf("[DISCORD] Rich Presence disabled (disconnected)\n");
             }
             continue;
@@ -637,7 +771,7 @@ void WorkerMain() {
             }
         }
 
-        // Drain incoming frames (handle PING / CLOSE).
+        // Drain incoming frames (handle PING / CLOSE / ERROR).
         bool broken = false;
         for (int drain = 0; drain < 8; ++drain) {
             uint32_t op = 0;
@@ -656,10 +790,15 @@ void WorkerMain() {
             } else if (op == kClose) {
                 broken = true;
                 break;
+            } else if (op == kFrame && payload.find("\"ERROR\"") != std::string::npos) {
+                static int err_logged = 0;
+                if (err_logged++ < 5) {
+                    std::printf("[DISCORD] SET_ACTIVITY error: %.180s\n", payload.c_str());
+                }
             }
         }
         if (broken) {
-            close_pipe();
+            close_pipe(false);
             continue;
         }
 
@@ -668,7 +807,7 @@ void WorkerMain() {
         if ((!have_sent || !(snap == last_sent)) && elapsed_ok) {
             const std::string json = BuildSetActivityJson(snap, pid, ++nonce);
             if (!SendFrame(pipe, kFrame, json)) {
-                close_pipe();
+                close_pipe(false);
                 continue;
             }
             last_sent = snap;
@@ -677,7 +816,9 @@ void WorkerMain() {
         }
     }
 
-    close_pipe();
+    // On process shutdown, close the pipe/socket directly without a blocking kClose write;
+    // Discord clears Rich Presence immediately on disconnect.
+    close_pipe(false);
 }
 
 } // namespace
@@ -873,10 +1014,10 @@ std::string ResolveAreaDisplayName(const std::string& area, const std::string& l
     return {};
 }
 
-void Start(const std::filesystem::path& root) {
+void Start(const std::filesystem::path& root, bool force_disabled) {
     const std::filesystem::path ini = root / "launcher.ini";
 #ifdef _WIN32
-    const bool enabled = ReadIniInt(ini, L"discord_rpc", 1) != 0;
+    const bool enabled = !force_disabled && (ReadIniInt(ini, L"discord_rpc", 1) != 0);
     Config cfg;
     cfg.app_id = ReadIniUtf8(ini, L"discord_app_id", kDefaultAppId);
     cfg.large_image = ReadIniUtf8(ini, L"discord_large_image", kDefaultCoverUrl);
@@ -886,7 +1027,7 @@ void Start(const std::filesystem::path& root) {
     cfg.show_figures = ReadIniInt(ini, L"discord_show_figures", 1) != 0;
     cfg.show_trophies = ReadIniInt(ini, L"discord_show_trophies", 1) != 0;
 #else
-    const bool enabled = ReadIniInt(ini, "discord_rpc", 1) != 0;
+    const bool enabled = !force_disabled && (ReadIniInt(ini, "discord_rpc", 1) != 0);
     Config cfg;
     cfg.app_id = ReadIniUtf8(ini, "discord_app_id", kDefaultAppId);
     cfg.large_image = ReadIniUtf8(ini, "discord_large_image", kDefaultCoverUrl);
@@ -907,22 +1048,33 @@ void Start(const std::filesystem::path& root) {
     g_stop = false;
     g_dirty = true;
     g_running = true;
+#ifdef _WIN32
+    if (!g_stop_event) {
+        g_stop_event = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    } else {
+        ResetEvent(g_stop_event);
+    }
+#endif
     g_thread = std::thread(WorkerMain);
 }
 
 void Stop() {
+    std::thread worker;
     {
         std::lock_guard lock(g_mutex);
         if (!g_running) return;
+        g_running = false;
         g_stop = true;
         g_dirty = true;
+        worker = std::move(g_thread);
     }
+#ifdef _WIN32
+    if (g_stop_event) SetEvent(g_stop_event);
+#endif
     g_cv.notify_all();
-    if (g_thread.joinable()) {
-        g_thread.join();
+    if (worker.joinable()) {
+        worker.join();
     }
-    std::lock_guard lock(g_mutex);
-    g_running = false;
 }
 
 void SetEnabled(bool enabled) {

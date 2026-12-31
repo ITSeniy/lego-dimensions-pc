@@ -276,8 +276,11 @@ void SetMouseLookMode(int mode);
 int GetMouseLookMode();
 void SetMouseLookSensitivity(int pct);
 int GetMouseLookSensitivity();
-void AccumulateMouseLookDelta(int dx, int dy);
+void AccumulateMouseLookDelta(float dx, float dy);
 void SetMouseRightHeld(bool down);
+bool IsMouseRightHeld();
+bool IsKeyboardOnPlayer1();
+int GetToypadKeyCode();
 } // namespace hle
 
 namespace hle::gnm {
@@ -1273,6 +1276,10 @@ void SetWindowResolution(u32 width, u32 height) {
 namespace {
 
 static void PerformCleanShutdown(const char* reason) {
+    static std::atomic<bool> shutting_down{false};
+    if (shutting_down.exchange(true)) {
+        return;
+    }
     std::printf("\n%s\n", reason);
     FlushImageSettingsIni();
     hle::toypad::SavePortalState();
@@ -1280,6 +1287,8 @@ static void PerformCleanShutdown(const char* reason) {
     hle::log::StopCapture();
     runtime::discord_rpc::Stop();
     runtime::mp_net::Stop(); // 4.0: avisa o servidor que saiu (o TerminateProcess/_exit pula o atexit)
+    std::fflush(stdout);
+    std::fflush(stderr);
 #ifdef _WIN32
     if (!toypad_proc::IsExeRunning(L"LegoDimensionsLauncher.exe")) {
         toypad_proc::CloseAll();
@@ -1304,6 +1313,7 @@ static void ApplyAndSaveVideoSettings() {
     if (g_menu_selected == kMenuQuitGame) {
         g_video_menu_open = false;
         PerformCleanShutdown("Game exited via F1 menu (Quit to Desktop).");
+        return;
     }
     void* hwnd = WindowHandle();
 
@@ -2556,6 +2566,9 @@ void OpenMpRoomDialog(bool new_network) {
 bool IsMpDialogOpen() {
     return s_mp_dialog != nullptr && IsWindow(s_mp_dialog);
 }
+bool IsSaveDialogOpen() {
+    return false;
+}
 #else
 // ---- Linux F3 Multiplayer Room modal (Cairo+Vulkan overlay with SDL3 text input & clipboard) ----
 struct SavedNetworkLinux {
@@ -3743,7 +3756,8 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) {
         }
         return DefWindowProcA(hwnd, msg, wparam, lparam);
     case WM_KEYDOWN:
-        if (wparam == VK_TAB && !(lparam & (1LL << 30)) && !ToypadOwnsInput() &&
+        if (const int tp_key = hle::GetToypadKeyCode();
+            tp_key > 0 && static_cast<int>(wparam) == tp_key && !(lparam & (1LL << 30)) && !ToypadOwnsInput() &&
             RequestToypadCatalog((GetKeyState(VK_SHIFT) & 0x8000) == 0)) return 0;
         if (ToypadOwnsInput()) {
             // O Toy Pad fica sobre o jogo sem tomar o foco do Windows.
@@ -4051,13 +4065,16 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) {
         }
         return DefWindowProcA(hwnd, msg, wparam, lparam);
     }
+    case WM_KILLFOCUS:
+        ClipCursor(nullptr);
+        return DefWindowProcA(hwnd, msg, wparam, lparam);
     case WM_INPUT: {
         const int ml = hle::GetMouseLookMode();
         const bool any_overlay = g_video_menu_open.load() || g_image_menu_open.load() ||
                                  g_mp_panel_open.load() || IsChatTyping() || IsMpDialogOpen() ||
                                  g_achievements_overlay_open.load() || g_logs_overlay_open.load() ||
                                  ToypadOwnsInput();
-        if (ml > 0 && !any_overlay && WindowHasFocus()) {
+        if (ml > 0 && hle::IsKeyboardOnPlayer1() && !any_overlay && WindowHasFocus()) {
             UINT size = 0;
             GetRawInputData(reinterpret_cast<HRAWINPUT>(lparam), RID_INPUT, nullptr, &size, sizeof(RAWINPUTHEADER));
             if (size > 0 && size <= 128) {
@@ -4066,7 +4083,8 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) {
                     const auto* raw = reinterpret_cast<const RAWINPUT*>(buf);
                     if (raw->header.dwType == RIM_TYPEMOUSE && !(raw->data.mouse.usFlags & MOUSE_MOVE_ABSOLUTE)) {
                         if (ml == 2 || (ml == 1 && (GetAsyncKeyState(VK_RBUTTON) & 0x8000))) {
-                            hle::AccumulateMouseLookDelta(raw->data.mouse.lLastX, raw->data.mouse.lLastY);
+                            hle::AccumulateMouseLookDelta(static_cast<float>(raw->data.mouse.lLastX),
+                                                          static_cast<float>(raw->data.mouse.lLastY));
                         }
                     }
                 }
@@ -4212,6 +4230,9 @@ struct SaveModalState {
 
 SaveModalState g_save_modal;
 std::atomic<bool> g_save_modal_open{false};
+bool IsSaveDialogOpen() {
+    return g_save_modal_open.load(std::memory_order_acquire);
+}
 
 void SaveModalFinishLocked(bool canceled) {
     g_save_modal.result = (canceled || g_save_modal.req.rows.empty()) ? -1 : g_save_modal.selected;
@@ -4420,7 +4441,8 @@ void HandleSdlKeyDown(SDL_Window* win, const SDL_KeyboardEvent& kev) {
         g_mp_chat_typing = false;
         g_mp_chat_buf.clear();
     }
-    if (sc == SDL_SCANCODE_TAB && fresh && !ToypadOwnsInput()) {
+    const int tp_key = hle::GetToypadKeyCode();
+    if (tp_key > 0 && static_cast<int>(sc) == tp_key && fresh && !ToypadOwnsInput()) {
         if (RequestToypadCatalog((SDL_GetModState() & SDL_KMOD_SHIFT) == 0)) return;
     }
     if (ToypadOwnsInput()) return;
@@ -4644,7 +4666,9 @@ void WindowThread() {
         const bool focused = g_window_focused.load(std::memory_order_relaxed);
         const bool modal_open = g_save_modal_open.load(std::memory_order_acquire) ||
                                 g_mp_modal_open.load(std::memory_order_acquire);
-        const bool want_rel = focused && !is_any_overlay() && hle::GetMouseLookMode() == 2;
+        const int ml = hle::GetMouseLookMode();
+        const bool want_rel = focused && !is_any_overlay() && hle::IsKeyboardOnPlayer1() &&
+                              (ml == 2 || (ml == 1 && hle::IsMouseRightHeld()));
         if (force || want_rel != rel_mouse_active) {
             rel_mouse_active = want_rel;
             SDL_SetWindowRelativeMouseMode(win, rel_mouse_active);
@@ -4704,9 +4728,10 @@ void WindowThread() {
                 sync_cursor(true);
                 break;
             case SDL_EVENT_MOUSE_MOTION:
-                if (const int ml = hle::GetMouseLookMode(); ml > 0 && !is_any_overlay() && g_window_focused.load(std::memory_order_relaxed)) {
-                    if (ml == 2 || (ml == 1 && (ev.motion.state & SDL_BUTTON_RMASK))) {
-                        hle::AccumulateMouseLookDelta(static_cast<int>(ev.motion.xrel), static_cast<int>(ev.motion.yrel));
+                if (const int ml = hle::GetMouseLookMode();
+                    ml > 0 && hle::IsKeyboardOnPlayer1() && !is_any_overlay() && g_window_focused.load(std::memory_order_relaxed)) {
+                    if (ml == 2 || (ml == 1 && ((ev.motion.state & SDL_BUTTON_RMASK) || hle::IsMouseRightHeld()))) {
+                        hle::AccumulateMouseLookDelta(ev.motion.xrel, ev.motion.yrel);
                     }
                 }
                 if (!g_fullscreen) {
@@ -4734,9 +4759,14 @@ void WindowThread() {
                 }
                 break;
             case SDL_EVENT_MOUSE_BUTTON_DOWN:
-                if (ev.button.button == SDL_BUTTON_RIGHT) {
+                if (ev.button.button == SDL_BUTTON_LEFT) padsdl::SetKeyDown(500, true);
+                else if (ev.button.button == SDL_BUTTON_RIGHT) {
+                    padsdl::SetKeyDown(501, true);
                     hle::SetMouseRightHeld(true);
-                }
+                    sync_cursor(false);
+                } else if (ev.button.button == SDL_BUTTON_MIDDLE) padsdl::SetKeyDown(502, true);
+                else if (ev.button.button == SDL_BUTTON_X1) padsdl::SetKeyDown(503, true);
+                else if (ev.button.button == SDL_BUTTON_X2) padsdl::SetKeyDown(504, true);
                 if (ev.button.button == SDL_BUTTON_LEFT) {
                     if (g_save_modal_open.load(std::memory_order_acquire)) {
                         SaveModalHandleMouse(ev.button.x, ev.button.y, ev.button.clicks);
@@ -4746,9 +4776,14 @@ void WindowThread() {
                 }
                 break;
             case SDL_EVENT_MOUSE_BUTTON_UP:
-                if (ev.button.button == SDL_BUTTON_RIGHT) {
+                if (ev.button.button == SDL_BUTTON_LEFT) padsdl::SetKeyDown(500, false);
+                else if (ev.button.button == SDL_BUTTON_RIGHT) {
+                    padsdl::SetKeyDown(501, false);
                     hle::SetMouseRightHeld(false);
-                }
+                    sync_cursor(false);
+                } else if (ev.button.button == SDL_BUTTON_MIDDLE) padsdl::SetKeyDown(502, false);
+                else if (ev.button.button == SDL_BUTTON_X1) padsdl::SetKeyDown(503, false);
+                else if (ev.button.button == SDL_BUTTON_X2) padsdl::SetKeyDown(504, false);
                 break;
             case SDL_EVENT_MOUSE_WHEEL: {
                 const int steps = ev.wheel.y > 0 ? -3 : (ev.wheel.y < 0 ? 3 : 0);

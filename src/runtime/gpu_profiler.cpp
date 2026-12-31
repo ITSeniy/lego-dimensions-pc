@@ -311,14 +311,15 @@ Snapshot BuildSnapshotLocked(const State& s) {
             frame_pass_ms[key] += p.gpu_ms;
 
             // Attribute pass GPU time to shader pairs.
-            if (p.pair_share_count > 0 && p.gpu_ms > 0.0) {
-                const bool exact = (p.unique_pairs <= 1 && p.pair_share_count == 1);
+            const u32 share_count = std::min<u32>(p.pair_share_count, static_cast<u32>(std::size(p.pair_shares)));
+            if (share_count > 0 && p.gpu_ms > 0.0) {
+                const bool exact = (p.unique_pairs <= 1 && share_count == 1);
                 double total_weight = 0.0;
-                for (u32 j = 0; j < p.pair_share_count; ++j) {
+                for (u32 j = 0; j < share_count; ++j) {
                     total_weight += static_cast<double>(p.pair_shares[j].vertices) + 64.0 * p.pair_shares[j].draws;
                 }
                 if (total_weight <= 0.0) total_weight = 1.0;
-                for (u32 j = 0; j < p.pair_share_count; ++j) {
+                for (u32 j = 0; j < share_count; ++j) {
                     const auto& sh = p.pair_shares[j];
                     if (sh.pair_key == 0) continue;
                     const double w = (static_cast<double>(sh.vertices) + 64.0 * sh.draws) / total_weight;
@@ -419,10 +420,10 @@ Snapshot BuildSnapshotLocked(const State& s) {
         pa.avg_fs_invocations = a.sum_fs * inv;
         pa.avg_vs_invocations = a.sum_vs * inv;
         pa.occurrences_per_frame = static_cast<u32>(static_cast<double>(a.total_occ) * inv + 0.5);
-        if (pa.has_pstats && pa.width > 0 && pa.height > 0) {
+        if (pa.has_pstats && pa.width > 0 && pa.height > 0 && a.total_occ > 0) {
             const double px = static_cast<double>(pa.width) * static_cast<double>(pa.height) *
-                              std::max(1.0, static_cast<double>(a.total_occ) * inv);
-            pa.avg_overdraw = pa.avg_fs_invocations / px;
+                              static_cast<double>(a.total_occ);
+            pa.avg_overdraw = a.sum_fs / px;
         }
         passes_vec.push_back(pa);
     }
@@ -771,7 +772,11 @@ bool SaveReport(std::string* out_display_path) {
     }
 
     std::fclose(f);
-    std::printf("[GPU-PROFILER] saved report -> %s\n", path.string().c_str());
+#ifdef _WIN32
+    std::printf("[GPU-PROFILER] saved report -> %ls\n", path.c_str());
+#else
+    std::printf("[GPU-PROFILER] saved report -> %s\n", path.c_str());
+#endif
     std::fflush(stdout);
     if (out_display_path) {
         *out_display_path = std::string("logs/") + fname;

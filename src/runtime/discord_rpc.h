@@ -7,7 +7,8 @@ namespace runtime::discord_rpc {
 
 // Starts the background Discord Rich Presence IPC thread (non-blocking).
 // Reads config from <root>/launcher.ini and character names from <root>/tools/setup/toypad_portraits.tsv.
-void Start(const std::filesystem::path& root);
+// If `force_disabled` is true (e.g. --no-discord-rpc), starts disabled without opening any pipe.
+void Start(const std::filesystem::path& root, bool force_disabled = false);
 
 // Stops the background thread and closes the Discord IPC pipe (clears presence immediately).
 void Stop();

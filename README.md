@@ -21,6 +21,7 @@ It is **not** a PS4 emulator: the game binary runs natively on x64, PS4 system l
   - To enable DLSS 4 / DLAA, place your own `nvngx_dlss.dll` into `build\` next to `lego_dimensions.exe`.
 - **Ultrawide (21:9+) & Visual Fixes:** fixed ultrawide dialog portrait rings, loading screen, minimap, build manuals, 1440p SSAO horizontal banding, and Adventure Time / Teen Titans Go cel-outline rendering above 1080p.
 - **Native LegoToypad Integration:** bundled updated [`LegoToypad`](https://github.com/ITSeniy/LegoToypad) with zero focus-loss IPC, non-blocking TCP listener, and unified gamepad controls (**short tap `SELECT/BACK`** → Quick-Swap HUD; **hold ≥ 350 ms** → Full Catalog).
+- **Discord Rich Presence:** built-in, zero-dependency IPC showing your current world/level/arena (100% base + Year 1/2 DLC), active Toy Pad figures, online multiplayer room count, and trophy progress, with live toggle in `F1` / Launcher.
 - **Built-in Profilers:** **F6** GPU pass/bandwidth profiler and **F7** CPU/frame-pipeline profiler.
 - **Stability & Quality-of-Life:** fixes for `Ngs2WatchThread` crash, boot `MEM1_out_of_memory` crash, black streaming textures, accurate 30/60 FPS pacing, Latin American Spanish (`es-mx`), save sorting, trophy merging, and GitHub updater rate-limit resilience.
 

@@ -188,7 +188,7 @@ std::wstring g_game_dir, g_patch_dir, g_dlc_dir;
 // HDR nativo: as mesmas chaves que o menu Graficos do jogo le e grava (hdr, hdr_brilho_maximo, hdr_branco_papel)
 bool g_opt_hdr = false;
 int g_hdr_peak = 1000, g_hdr_paper_white = 200;
-bool g_opt_fps = true, g_opt_console = false, g_opt_fullscreen = false, g_opt_skip = false, g_opt_overlay = false, g_opt_toypad = false;
+bool g_opt_fps = true, g_opt_console = false, g_opt_fullscreen = false, g_opt_skip = false, g_opt_overlay = false, g_opt_toypad = false, g_opt_discord_rpc = true;
 bool g_toypad_catalog = false;
 // 4.0 (Fase 79): multiplayer online. Desligado por padrao: sem isso o jogo nao recebe nenhuma opcao --mp-*.
 bool g_opt_mp = false;
@@ -484,6 +484,7 @@ void SaveSettings() {
     WriteIni(L"trophy_sound", g_trophy_sound_value);
     WriteIni(L"popup_style", g_popup_style_value);
     WriteIni(L"blank_frequency", g_blank_frequency_value);
+    WriteIni(L"discord_rpc", g_opt_discord_rpc ? L"1" : L"0");
 }
 
 const Language& CurrentLanguage() {
@@ -1743,6 +1744,9 @@ void RunGame() {
     }
     if (g_opt_overlay) {
         command += L" --stats-overlay"; // Fase 65: contador de FPS / info
+    }
+    if (!g_opt_discord_rpc) {
+        command += L" --no-discord-rpc";
     }
     if (g_opt_mp) { // 4.0: multiplayer online (so com a caixa ligada)
         if (g_mp_server.empty() || g_mp_room.empty()) {
@@ -3070,6 +3074,10 @@ std::vector<Row> Rows() {
                     ui::T(L"Reiniciar...", L"Reset..."),
                     [](int) { ResetTrophiesAction(); }});
     // Avancado
+    rows.push_back({kTabAdvanced, RowKind::kChoice, ui::T(L"Discord Rich Presence", L"Discord Rich Presence"),
+                    ui::T(L"Mostra no Discord o mundo atual, figuras do Toy Pad, sala online e conquistas.",
+                          L"Shows current world, Toy Pad figures, online room and trophy progress in Discord."),
+                    OnOff(g_opt_discord_rpc), toggle(g_opt_discord_rpc)});
     rows.push_back({kTabAdvanced, RowKind::kChoice, ui::T(L"Contador de desempenho (F10)", L"Performance overlay (F10)"),
                     ui::T(L"FPS, tempo de quadro, CPU / GPU e memória no jogo.", L"FPS, frame time, CPU / GPU and memory in game."), OnOff(g_opt_overlay),
                     toggle(g_opt_overlay)});
@@ -3818,6 +3826,7 @@ void LoadGraphicsSettings() {
     }
     g_opt_fullscreen = ReadIni(L"telacheia", L"0") == L"1";
     g_opt_overlay = ReadIni(L"contador", L"0") == L"1"; // Fase 65
+    g_opt_discord_rpc = ReadIni(L"discord_rpc", L"1") != L"0";
     g_opt_hdr = ReadIni(L"hdr", L"0") == L"1"; // HDR nativo (limites iguais aos do jogo)
     g_hdr_peak = std::clamp(_wtoi(ReadIni(L"hdr_brilho_maximo", L"1000").c_str()), 400, 10000);
     g_hdr_paper_white = std::clamp(_wtoi(ReadIni(L"hdr_branco_papel", L"200").c_str()), 80, 500);

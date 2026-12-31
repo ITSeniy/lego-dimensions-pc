@@ -1,4 +1,5 @@
 #include "hle/overrides/hle_radar.h"
+#include "runtime/discord_rpc.h"
 #include "runtime/multiplayer.h"
 
 #include <algorithm>
@@ -25,6 +26,7 @@ struct Entry {
     std::string name;
     bool seen = false;
     std::string area; // Fase 79: nome da area quando e o arquivo principal dela (levels/.../X/X.txt)
+    std::string lower_path; // lowercase internal path for Discord Rich Presence area mapping
 };
 
 struct Pack {
@@ -159,6 +161,7 @@ void OnRead(const std::string& guest_path, s64 offset, u64 size) {
     std::vector<std::string> screen_lines;
     std::vector<std::string> areas; // Fase 72
     std::vector<std::string> mp_areas; // Fase 79
+    std::vector<std::pair<std::string, std::string>> rpc_areas;
     {
         std::lock_guard lock(g_mutex);
         if (g_index_dir.empty()) {
@@ -187,7 +190,10 @@ void OnRead(const std::string& guest_path, s64 offset, u64 size) {
                 continue;
             }
             if (entry->seen) { // Fase 79: a mesma area lida de novo (voltou para ela) tambem conta
-                if (!entry->area.empty() && entry->offset >= begin) mp_areas.push_back(entry->area);
+                if (!entry->area.empty() && entry->offset >= begin) {
+                    mp_areas.push_back(entry->area);
+                    rpc_areas.emplace_back(entry->area, entry->lower_path);
+                }
                 continue;
             }
             entry->seen = true;
@@ -200,7 +206,9 @@ void OnRead(const std::string& guest_path, s64 offset, u64 size) {
             const bool screen = IsScreenFile(lower);
             if (std::string area = AreaName(lower); !area.empty()) {
                 entry->area = area;
+                entry->lower_path = lower;
                 mp_areas.push_back(area);
+                rpc_areas.emplace_back(area, lower);
                 areas.push_back(std::move(area)); // Fase 72
             }
             if (g_log) {
@@ -237,6 +245,9 @@ void OnRead(const std::string& guest_path, s64 offset, u64 size) {
     }
     for (const std::string& area : mp_areas) {
         runtime::multiplayer::OnArea(area); // Fase 79: multiplayer (nada se estiver desligado)
+    }
+    for (const auto& [area, lower_path] : rpc_areas) {
+        runtime::discord_rpc::OnArea(area, lower_path);
     }
 }
 

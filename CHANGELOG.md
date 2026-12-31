@@ -27,6 +27,12 @@ All notable changes to **LEGO Dimensions PC Enhanced** (community fork of `vasco
 - Bundled updated `LegoToypad.exe` with zero focus-loss native IPC and non-blocking concurrent TCP listener (up to 16 clients).
 - Unified gamepad workflow: short tap `SELECT/BACK` opens Quick-Swap HUD; hold (≥ 350 ms) opens Full Catalog.
 - Fixed SDL gamepad `BUTTON_DOWN` race and kept `MAILBOX` present mode at 30/60 FPS so fullscreen overlays remain visible on NVIDIA GPUs.
+- Fixed English character/vehicle display-name typos in `toypad_portraits.tsv` (e.g. `Unikitty`, `Beetlejuice`).
+
+### Discord Rich Presence & Hardware Hints
+- Added zero-dependency native Windows IPC **Discord Rich Presence** (`src/runtime/discord_rpc.cpp`): maps 100% of base + Year 1/2 DLC worlds, story/level/story-pack levels, and battle arenas, shows live Toy Pad figures, online multiplayer party size (without exposing room code/password), and trophy progress.
+- Added live `DISCORD RICH PRESENCE` toggle in the `F1` menu, Advanced tab toggle in `LegoDimensionsLauncher.exe`, `--no-discord-rpc` CLI flag, and optional `launcher.ini` customization keys.
+- Added `NvOptimusEnablement` and `AmdPowerXpressRequestHighPerformance` exports to prefer the discrete GPU on hybrid laptops.
 
 ### Stability, Saves, Trophies, Localization & Packaging
 - Fixed `Ngs2WatchThread` dangling-handle crash (#19), boot `MEM1_out_of_memory` crash with corrupt/modded DLC archives (#45), black/stale streaming textures (#30), and HLE thread-safety races.

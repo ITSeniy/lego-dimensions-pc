@@ -236,6 +236,10 @@ struct GameDraw {
     u32 clear_stencil_value = 0;
     u32 cull = 0;           // bit 0 = descarta frente, bit 1 = descarta verso, bit 2 = frente em sentido horario
     bool depth_clamp = true;
+    bool depth_bias_enable = false; // PA_SU_SC_MODE_CNTL.POLY_OFFSET_{FRONT,BACK}_ENABLE
+    float depth_bias_constant = 0.0f;
+    float depth_bias_clamp = 0.0f;
+    float depth_bias_slope = 0.0f;
     bool world_camera = false; // 3D scene perspective camera (excludes 2D UI & HUD overlay cameras)
     float blend_constants[4] = {};
     float viewport[6] = {0, 0, 1920, 1080, 0, 1}; // x, y, largura, altura (com sinal), minZ, maxZ - em pixels do alvo

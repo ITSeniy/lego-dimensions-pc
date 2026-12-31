@@ -10,10 +10,12 @@
 layout(set = 0, binding = 0) uniform sampler2D window_image;  // SDR, tamanho da janela
 layout(set = 0, binding = 1) uniform sampler2D overlay_image; // sobreposicoes do port (alfa pre-multiplicado)
 layout(set = 0, binding = 2) uniform sampler2D delta_image;   // acrescimo HDR, resolucao de render
+layout(set = 0, binding = 3) uniform sampler2D ui_pre_image;  // UI-SEP: cena upscaled antes da interface (resolucao nativa)
+layout(set = 0, binding = 4) uniform sampler2D ui_post_image; // UI-SEP: cena upscaled com a interface (resolucao nativa)
 layout(push_constant) uniform Constants {
     vec4 rect;    // area da imagem do jogo na janela: x, y, largura, altura
     vec4 levels;  // paper white (nits), brilho maximo (nits), joelho da curva (nits), 0 = HDR10 / 1 = scRGB
-    vec4 flags;   // acrescimo ligado, modo de diagnostico, -, -
+    vec4 flags;   // x = acrescimo ligado, y = modo de diagnostico, z = mascara de UI em resolucao nativa (UI-SEP), -
     vec4 unused;
 } pc;
 
@@ -36,6 +38,16 @@ void main() {
     vec2 uv = (gl_FragCoord.xy - pc.rect.xy) / pc.rect.zw;
     if (pc.flags.x > 0.5 && all(greaterThanEqual(uv, vec2(0.0))) && all(lessThanEqual(uv, vec2(1.0)))) {
         vec4 delta = texture(delta_image, uv);
+        if (pc.flags.z > 0.5) {
+            // Native-res UI mask (UI-SEP): compare pre-UI vs post-UI on the exact same upscaled canvas so
+            // 3D upscaler edges have zero diff while every native-res HUD/subtitle pixel stays at paper white.
+            vec3 pre_ui = texture(ui_pre_image, uv).rgb;
+            vec3 post_ui = texture(ui_post_image, uv).rgb;
+            float ui_diff = Max3(abs(post_ui - pre_ui));
+            float ui_vis = 1.0 - smoothstep(0.012, 0.050, ui_diff);
+            delta.rgb *= ui_vis;
+            delta.a *= ui_vis;
+        }
         linear = max(linear + delta.rgb, vec3(0.0));
         if (pc.flags.y > 0.5 && pc.flags.y < 1.5) { // LD_HDR_DEBUG=1: verde = cena (ganha HDR), vermelho = interface
             linear = mix(linear * 0.25, vec3(1.0 - delta.a, delta.a, 0.0), 0.6);

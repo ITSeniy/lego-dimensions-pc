@@ -5619,9 +5619,34 @@ void SubmitDrawToVulkan(u32 opcode, const u32* body, u32 body_dwords, s32 captur
         draw.blend[i] = g_ctx_track[0x1E0 + i];
     }
     draw.color_mask = target_mask;
-    const u32 polygon = g_ctx_track[0x205]; // PA_SU_SC_MODE_CNTL: cull_front, cull_back, face
+    const u32 polygon = g_ctx_track[0x205]; // PA_SU_SC_MODE_CNTL: cull_front, cull_back, face, poly_offset
     draw.cull = polygon & 7;
-    draw.depth_clamp = !draw.has_depth; // interface: o Z pode sair de 0..1 e nao deve ser cortado
+    // Honor PA_CL_CLIP_CNTL (CLIP_DISABLE bit 16, ZCLIP_NEAR_DISABLE bit 26, ZCLIP_FAR_DISABLE bit 27)
+    // in addition to keeping depth clamp enabled for depthless 2D/UI draws.
+    const u32 clip_cntl = g_ctx_track[0x204];
+    draw.depth_clamp = !draw.has_depth || ((clip_cntl & ((1u << 16) | (1u << 26) | (1u << 27))) != 0);
+    // Honor PA_SU_POLY_OFFSET_* (shadow map / decal depth bias). GCN hardware divides *_SCALE by 16.
+    draw.depth_bias_enable = false;
+    draw.depth_bias_constant = 0.0f;
+    draw.depth_bias_clamp = 0.0f;
+    draw.depth_bias_slope = 0.0f;
+    const bool poly_offset_front = (polygon & (1u << 11)) != 0;
+    const bool poly_offset_back = (polygon & (1u << 12)) != 0;
+    if (draw.has_depth && (poly_offset_front || poly_offset_back)) {
+        float po[5] = {}; // [0]=CLAMP, [1]=FRONT_SCALE, [2]=FRONT_OFFSET, [3]=BACK_SCALE, [4]=BACK_OFFSET
+        std::memcpy(po, &g_ctx_track[0x2DF], sizeof(po));
+        const float raw_scale = poly_offset_front ? po[1] : po[3];
+        const float raw_offset = poly_offset_front ? po[2] : po[4];
+        const float raw_clamp = std::isfinite(po[0]) ? po[0] : 0.0f;
+        const float slope = std::isfinite(raw_scale) ? (raw_scale / 16.0f) : 0.0f;
+        const float constant = std::isfinite(raw_offset) ? raw_offset : 0.0f;
+        if (slope != 0.0f || constant != 0.0f) {
+            draw.depth_bias_enable = true;
+            draw.depth_bias_constant = constant;
+            draw.depth_bias_clamp = raw_clamp;
+            draw.depth_bias_slope = slope;
+        }
+    }
     std::memcpy(draw.blend_constants, &g_ctx_track[0x105], 16); // CB_BLEND_RED..ALPHA
 
     // ---- par de shaders ----
@@ -6563,7 +6588,9 @@ void SubmitDrawToVulkan(u32 opcode, const u32* body, u32 body_dwords, s32 captur
                                                    ((words[2] >> 20) & 3) == 0, (words[0] >> 12) & 7,
                                                    words[1], words[2], words[0]};
         } else {
-            draw.samplers[draw.sampler_count++] = {r.binding, 2u, 2u, 0u, false, 0u, 0u, 0u, 0u};
+            // Fallback sampler: CLAMP_TO_EDGE on U/V/W (word0) and bilinear mag/min (filter).
+            draw.samplers[draw.sampler_count++] = {r.binding, 2u, 2u, 0u, false, 0u, 0u,
+                                                   (1u << 20) | (1u << 22), 2u | (2u << 3) | (2u << 6)};
         }
     }
     g_sub_ns[4] += Ticks() - sub_img_t0;

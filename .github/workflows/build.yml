@@ -46,6 +46,10 @@ jobs:
         run: |
           ctest --test-dir build --output-on-failure
           python -m py_compile tools/setup/atualizar.py tools/setup/ld_transfer.py tools/setup/mods.py tools/setup/preparar.py tools/setup/toypad_catalog.py tools/dist/montar.py
+          python tools/test_english_output.py
+          python tools/test_game_regions.py
+          python tools/test_shader_metadata.py
+          python tools/test_pkg_extractor_jobs.py --exe build/pkg_extractor.exe
 
       - name: Build Tools (Launcher, Transfer, Installer)
         run: |
@@ -61,3 +65,74 @@ jobs:
             tools/dist/build/LegoToypadCatalog.exe
             tools/dist/build/LD_PC_Transfer.exe
             tools/dist/build/installer_stub.exe
+
+  build-linux:
+    runs-on: ubuntu-24.04
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Linux Dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            cmake ninja-build pkg-config clang lld python3 \
+            libhidapi-dev libavformat-dev libavcodec-dev libavutil-dev libswscale-dev \
+            libcairo2-dev libpango1.0-dev libssl-dev libcurl4-openssl-dev \
+            qt6-base-dev \
+            libx11-dev libxext-dev libxrandr-dev libxcursor-dev libxi-dev libxfixes-dev libxss-dev \
+            libwayland-dev libxkbcommon-dev libdbus-1-dev libudev-dev \
+            libasound2-dev libpulse-dev libpipewire-0.3-dev
+
+      - name: Cache SDL3
+        id: cache-sdl3
+        uses: actions/cache@v4
+        with:
+          path: /opt/sdl3
+          key: sdl3-ubuntu2404-release-3.2.10
+
+      - name: Build & Install SDL3 (if not cached)
+        if: steps.cache-sdl3.outputs.cache-hit != 'true'
+        run: |
+          git clone --depth 1 --branch release-3.2.10 https://github.com/libsdl-org/SDL.git /tmp/sdl3-src
+          cmake -S /tmp/sdl3-src -B /tmp/sdl3-build -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_INSTALL_PREFIX=/opt/sdl3 \
+            -DSDL_TESTS=OFF -DSDL_EXAMPLES=OFF -DSDL_STATIC=OFF
+          cmake --build /tmp/sdl3-build -j
+          sudo cmake --install /tmp/sdl3-build
+          rm -rf /tmp/sdl3-src /tmp/sdl3-build
+
+      - name: Build Native Linux Port, Tools & Tests
+        env:
+          PKG_CONFIG_PATH: /opt/sdl3/lib/pkgconfig
+          CMAKE_PREFIX_PATH: /opt/sdl3
+        run: |
+          cmake -S . -B build-linux -G Ninja \
+            -DCMAKE_C_COMPILER=clang \
+            -DCMAKE_CXX_COMPILER=clang++ \
+            -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+            -DBUILD_TESTING=ON
+          cmake --build build-linux -j
+
+      - name: Run Linux Unit Tests & Python Checks
+        env:
+          LD_LIBRARY_PATH: /opt/sdl3/lib
+        run: |
+          ctest --test-dir build-linux --output-on-failure
+          python3 -m py_compile tools/setup/atualizar.py tools/setup/ld_transfer.py tools/setup/mods.py tools/setup/preparar.py tools/setup/toypad_catalog.py tools/dist/montar.py
+          python3 tools/test_english_output.py
+          python3 tools/test_game_regions.py
+          python3 tools/test_shader_metadata.py
+          python3 tools/test_pkg_extractor_jobs.py --exe build-linux/pkg_extractor
+
+      - name: Upload Linux Binaries
+        uses: actions/upload-artifact@v4
+        with:
+          name: compiled-binaries-linux
+          path: |
+            build-linux/lego_dimensions
+            build-linux/pkg_extractor
+            build-linux/LegoDimensionsLauncher
+            build-linux/LegoToypad

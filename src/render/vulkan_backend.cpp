@@ -124,6 +124,7 @@ PFN_vkSetHdrMetadataEXT g_set_hdr_metadata = nullptr; // VK_EXT_hdr_metadata (op
     X(vkUpdateDescriptorSets) X(vkCmdBindDescriptorSets) X(vkCmdPipelineBarrier)                   \
     X(vkCmdCopyBuffer) X(vkCmdCopyBufferToImage) X(vkQueueWaitIdle) X(vkResetDescriptorPool) X(vkCmdCopyImageToBuffer) X(vkCmdClearAttachments) X(vkCmdCopyImage) X(vkCmdBlitImage) \
     X(vkCmdSetCullMode) X(vkCmdSetFrontFace) X(vkCmdSetDepthTestEnable) X(vkCmdSetDepthWriteEnable) X(vkCmdSetDepthCompareOp)    \
+    X(vkCmdSetDepthBias) X(vkCmdSetDepthBiasEnable) \
     X(vkCmdSetStencilTestEnable) X(vkCmdSetStencilOp) \
     X(vkCreateQueryPool) X(vkDestroyQueryPool) X(vkCmdResetQueryPool) X(vkCmdWriteTimestamp) X(vkGetQueryPoolResults) \
     X(vkCmdBeginQuery) X(vkCmdEndQuery)
@@ -441,6 +442,9 @@ struct State {
     VkDeviceMemory fallback_memory[2]{};
     VkImageView fallback_views[4]{};                // por tipo de view: 2D (nao usado), cubo, array 2D, 3D
     bool independent_blend = false;
+    bool dual_src_blend = false;
+    bool depth_bias_clamp = false;
+    u32 boot_scene_frames = 0;
     bool gpl = false; // Fase 41: bibliotecas de pipeline ligadas (extensao + recurso presentes e nao desligado)
     PFN_vkCmdSetDepthClampEnableEXT set_depth_clamp = nullptr;
     // Fase 54: detector de GPU travada. A GPU grava o indice do draw que comecou (offset 0) e do que
@@ -503,6 +507,10 @@ struct State {
         u32 color_count;
         RenderTarget* depth;
         bool clear_depth;
+        bool depth_bias_enable;
+        float depth_bias_constant;
+        float depth_bias_clamp;
+        float depth_bias_slope;
         bool world_camera;
         bool depth_write; // o pipeline grava profundidade (z_enable e z_write do jogo)
         bool stencil_write;       // o teste de estencil esta ligado e alguma operacao altera o valor
@@ -1351,8 +1359,12 @@ bool CreateDevice() {
         return Fail("GPU does not support dynamic rendering (Vulkan 1.3)");
     }
     g.independent_blend = have.features.independentBlend;
+    g.dual_src_blend = have.features.dualSrcBlend != VK_FALSE;
+    g.depth_bias_clamp = have.features.depthBiasClamp != VK_FALSE;
     want13.dynamicRendering = VK_TRUE; // nucleo do 1.3; e o VK_KHR_dynamic_rendering promovido
     want.features.independentBlend = have.features.independentBlend;
+    want.features.dualSrcBlend = have.features.dualSrcBlend;
+    want.features.depthBiasClamp = have.features.depthBiasClamp;
     // Filtro anisotropico: sem ele as texturas vistas de lado ou de longe (chao, paredes, cenario distante) caem nos mipmaps
     // pequenos e ficam borradas, com ou sem a profundidade de campo do jogo.
     want.features.samplerAnisotropy = have.features.samplerAnisotropy;
@@ -4226,14 +4238,18 @@ VkBlendFactor BlendFactor(u32 factor) {
     case 12: return VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA; // BOTH_INV_SRC_ALPHA (alias legado)
     case 13: return VK_BLEND_FACTOR_CONSTANT_COLOR;
     case 14: return VK_BLEND_FACTOR_ONE_MINUS_CONSTANT_COLOR;
+    case 15: return g.dual_src_blend ? VK_BLEND_FACTOR_SRC1_COLOR : VK_BLEND_FACTOR_ONE;
+    case 16: return g.dual_src_blend ? VK_BLEND_FACTOR_ONE_MINUS_SRC1_COLOR : VK_BLEND_FACTOR_ONE;
+    case 17: return g.dual_src_blend ? VK_BLEND_FACTOR_SRC1_ALPHA : VK_BLEND_FACTOR_ONE;
+    case 18: return g.dual_src_blend ? VK_BLEND_FACTOR_ONE_MINUS_SRC1_ALPHA : VK_BLEND_FACTOR_ONE;
     case 19: return VK_BLEND_FACTOR_CONSTANT_ALPHA;
     case 20: return VK_BLEND_FACTOR_ONE_MINUS_CONSTANT_ALPHA;
     default: {
         static std::atomic<u32> logged{0};
         if (logged.fetch_add(1) < 12) {
-            std::printf("[BLEND] unsupported blend factor: %u (15..18 = second source); using ONE\n", factor);
+            std::printf("[BLEND] unsupported blend factor: %u; using ONE\n", factor);
         }
-        return VK_BLEND_FACTOR_ONE; // fatores de segunda fonte (15..18): nao tratados
+        return VK_BLEND_FACTOR_ONE;
     }
     }
 }
@@ -4337,7 +4353,8 @@ VkPipeline CreateShaderLibrary(VkShaderModule module, bool vertex, VkPipelineLay
     VkPipelineMultisampleStateCreateInfo multisample{VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO};
     multisample.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
     static const VkDynamicState kVertexDynamic[] = {VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR, VK_DYNAMIC_STATE_CULL_MODE,
-                                                    VK_DYNAMIC_STATE_FRONT_FACE, VK_DYNAMIC_STATE_DEPTH_CLAMP_ENABLE_EXT};
+                                                    VK_DYNAMIC_STATE_FRONT_FACE, VK_DYNAMIC_STATE_DEPTH_CLAMP_ENABLE_EXT,
+                                                    VK_DYNAMIC_STATE_DEPTH_BIAS, VK_DYNAMIC_STATE_DEPTH_BIAS_ENABLE};
     static const VkDynamicState kFragmentDynamic[] = {VK_DYNAMIC_STATE_DEPTH_TEST_ENABLE, VK_DYNAMIC_STATE_DEPTH_WRITE_ENABLE,
                                                       VK_DYNAMIC_STATE_DEPTH_COMPARE_OP, VK_DYNAMIC_STATE_STENCIL_TEST_ENABLE,
                                                       VK_DYNAMIC_STATE_STENCIL_OP, VK_DYNAMIC_STATE_STENCIL_COMPARE_MASK,
@@ -4346,7 +4363,7 @@ VkPipeline CreateShaderLibrary(VkShaderModule module, bool vertex, VkPipelineLay
     if (vertex) {
         info.pViewportState = &viewport;
         info.pRasterizationState = &raster;
-        dynamic.dynamicStateCount = 5;
+        dynamic.dynamicStateCount = 7;
         dynamic.pDynamicStates = kVertexDynamic;
     } else {
         info.pDepthStencilState = &depth_stencil;
@@ -4506,9 +4523,10 @@ VkPipeline BuildGamePipeline(const GameDraw& draw, VkShaderModule vs, VkShaderMo
     blend.pAttachments = attachments;
     const VkDynamicState dynamic_states[] = {VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR, VK_DYNAMIC_STATE_BLEND_CONSTANTS,
                                              VK_DYNAMIC_STATE_STENCIL_COMPARE_MASK, VK_DYNAMIC_STATE_STENCIL_WRITE_MASK,
-                                             VK_DYNAMIC_STATE_STENCIL_REFERENCE};
+                                             VK_DYNAMIC_STATE_STENCIL_REFERENCE, VK_DYNAMIC_STATE_DEPTH_BIAS,
+                                             VK_DYNAMIC_STATE_DEPTH_BIAS_ENABLE};
     VkPipelineDynamicStateCreateInfo dynamic{VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO};
-    dynamic.dynamicStateCount = 6;
+    dynamic.dynamicStateCount = 8;
     dynamic.pDynamicStates = dynamic_states;
     VkPipelineRenderingCreateInfo rendering{VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO};
     rendering.colorAttachmentCount = draw.color_count;
@@ -5326,10 +5344,17 @@ u32 SamplerAnisotropy(bool point, u32 compare, u32 filter, u32 word0, int forced
 VkSampler GetGameSampler(u32 wrap_u, u32 wrap_v, bool point, u32 compare, u32 border, u32 lod, u32 filter, u32 word0,
                          int forced_aniso, float mip_bias) {
     const u32 mip_filter = (filter >> 26) & 3; // 0 = sem mip, 1 = ponto, 2 = linear
-    const u32 anisotropy = SamplerAnisotropy(point, compare, filter, word0, forced_aniso, mip_bias);
-    const u64 key = (wrap_u & 3) | ((wrap_v & 3) << 2) | (point ? 16u : 0u) | ((compare & 7) << 5) | ((border & 3) << 8) |
-                    (static_cast<u64>(lod & 0xFFFFFF) << 12) | (static_cast<u64>(mip_filter) << 36) | (static_cast<u64>(filter & 0x3FFF) << 38) |
-                    (static_cast<u64>(anisotropy & 31) << 52);
+    const u32 mag_f = (filter >> 20) & 3;      // 0 = point, 1 = bilinear, 2 = aniso_point, 3 = aniso_bilinear
+    const u32 min_f = (filter >> 22) & 3;
+    const bool mag_point = point || mag_f == 2;
+    const bool min_point = (min_f == 0 || min_f == 2) && (filter != 0 || point);
+    const u32 cz = (word0 >> 6) & 7;
+    const u32 wrap_w = cz == 0 ? 0u : cz == 1 ? 1u : cz <= 3 ? 2u : 3u;
+    const u32 anisotropy = SamplerAnisotropy(mag_point && min_point, compare, filter, word0, forced_aniso, mip_bias);
+    const u64 key = (wrap_u & 3) | ((wrap_v & 3) << 2) | (mag_point ? 16u : 0u) | ((compare & 7) << 5) | ((border & 3) << 8) |
+                    ((wrap_w & 3) << 10) | (static_cast<u64>(lod & 0xFFFFFF) << 12) | (static_cast<u64>(mip_filter) << 36) |
+                    (static_cast<u64>(filter & 0x3FFF) << 38) | (static_cast<u64>(anisotropy & 31) << 52) |
+                    (min_point ? (1ull << 57) : 0ull);
     auto& scache = g.sampler_cache[(key ^ (key >> 17) ^ (key >> 34)) & 511];
     if (scache.gen == g.sampler_cache_gen && scache.key == key) {
         return scache.sampler;
@@ -5346,7 +5371,8 @@ VkSampler GetGameSampler(u32 wrap_u, u32 wrap_v, bool point, u32 compare, u32 bo
     static const VkBorderColor kBorders[] = {VK_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK, VK_BORDER_COLOR_FLOAT_OPAQUE_BLACK,
                                              VK_BORDER_COLOR_FLOAT_OPAQUE_WHITE, VK_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK};
     VkSamplerCreateInfo info{VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
-    info.magFilter = info.minFilter = point ? VK_FILTER_NEAREST : VK_FILTER_LINEAR;
+    info.magFilter = mag_point ? VK_FILTER_NEAREST : VK_FILTER_LINEAR;
+    info.minFilter = min_point ? VK_FILTER_NEAREST : VK_FILTER_LINEAR;
     // Fase 25: mipmaps. Sem filtro de mip o S# pede so o nivel base (no Vulkan: maxLod 0.25).
     info.mipmapMode = mip_filter == 2 ? VK_SAMPLER_MIPMAP_MODE_LINEAR : VK_SAMPLER_MIPMAP_MODE_NEAREST;
     info.minLod = static_cast<float>(lod & 0xFFF) / 256.0f;
@@ -5355,7 +5381,7 @@ VkSampler GetGameSampler(u32 wrap_u, u32 wrap_v, bool point, u32 compare, u32 bo
         info.maxLod = std::min(info.maxLod, info.minLod + 0.25f);
     }
     info.mipLodBias = static_cast<float>(static_cast<s32>((filter & 0x3FFF) << 18) >> 18) / 256.0f; // 14 bits com sinal, 6.8
-    if (!point && mip_filter != 0 && !(compare & 7)) {
+    if (!(mag_point && min_point) && mip_filter != 0 && !(compare & 7)) {
         if (mip_bias < 0.0f) {
             const float max_bias = std::max(0.0f, g.properties.limits.maxSamplerLodBias);
             info.mipLodBias = std::clamp(info.mipLodBias + mip_bias, -max_bias, max_bias);
@@ -5367,7 +5393,7 @@ VkSampler GetGameSampler(u32 wrap_u, u32 wrap_v, bool point, u32 compare, u32 bo
     }
     info.addressModeU = kModes[wrap_u & 3];
     info.addressModeV = kModes[wrap_v & 3];
-    info.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+    info.addressModeW = kModes[wrap_w & 3];
     info.borderColor = kBorders[border & 3];
     info.compareEnable = (compare & 7) ? VK_TRUE : VK_FALSE; // sombras: comparacao de profundidade
     info.compareOp = static_cast<VkCompareOp>(compare & 7);
@@ -5564,6 +5590,7 @@ void DestroyAll() {
         g.queued_depth_dumps.clear();
         g.depth_sample_counter = 0;
         g.native_boot_raster = true;
+        g.boot_scene_frames = 0;
         for (u32 i = 0; i < kMaxFramesInFlight; ++i) {
             if (g.in_flight[i]) vk.vkDestroyFence(g.device, g.in_flight[i], nullptr);
             if (g.image_available[i]) vk.vkDestroySemaphore(g.device, g.image_available[i], nullptr);
@@ -6468,6 +6495,7 @@ void UpdateFrameTemporal() {
     g_frame_temporal = FrameTemporal{};
     if (!have) {
         g_have_previous_camera = false;
+        g.boot_scene_frames = 0;
         return;
     }
     const bool adjacent_camera = g_have_previous_camera && g_previous_camera_frame + 1 == g.frame_serial;
@@ -6522,9 +6550,16 @@ void UpdateFrameTemporal() {
         TransitionTarget(found->second, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
     }
     g_depth_snap.valid = false;
-    if (g.native_boot_raster.load(std::memory_order_relaxed) && g_frame_temporal.depth && camera.draws >= 24) {
-        // As logos tambem usam uma camera, mas tem poucos desenhos. A cena 3D tem profundidade e varios objetos.
-        g.native_boot_raster = false;
+    if (g.native_boot_raster.load(std::memory_order_relaxed)) {
+        // Require 30 consecutive 3D scene frames with depth and >=24 draws so brief 3D boot logos
+        // cannot turn off native_boot_raster before the 2D copyright/license screens finish (#21).
+        if (g_frame_temporal.depth && camera.draws >= 24) {
+            if (++g.boot_scene_frames >= 30) {
+                g.native_boot_raster = false;
+            }
+        } else {
+            g.boot_scene_frames = 0;
+        }
     }
     const float p11 = std::sqrt(camera.m[1] * camera.m[1] + camera.m[5] * camera.m[5] + camera.m[9] * camera.m[9]);
     g_frame_temporal.fov_y = p11 > 0.0f ? 2.0f * std::atan(1.0f / p11) : 0.0f;
@@ -8329,6 +8364,7 @@ void ColorGradeDraw(VkImageView view, u32 src_w, u32 src_h, float x, float y, fl
 }
 
 void ResetDynamicPipelineState() {
+    vk.vkCmdSetDepthBiasEnable(g.command, VK_FALSE);
     if (!g.gpl) {
         return;
     }
@@ -8367,10 +8403,12 @@ struct HdrPassState {
     VkDescriptorSet sets[kMaxFramesInFlight][4]{}; // grade, reducao, acrescimo, saida (por slot em voo)
     VkPipeline exposure = VK_NULL_HANDLE, reduce = VK_NULL_HANDLE, delta = VK_NULL_HANDLE, output = VK_NULL_HANDLE;
     VkFormat output_format = VK_FORMAT_UNDEFINED;
-    OwnImage sdr;      // o alvo SDR do jogo logo antes da interface (copia, RGBA8)
-    OwnImage ui;       // a imagem com a interface logo antes da distorcao final da tela (copia, RGBA8)
-    OwnImage prewarp;  // a imagem que entrou na malha de distorcao, quando ela vem antes da interface (copia, RGBA8)
-    OwnImage stats;    // grade kHdrGridW x kHdrGridH (RGBA16F)
+    OwnImage sdr;         // o alvo SDR do jogo logo antes da interface (copia, RGBA8)
+    OwnImage ui;          // a imagem com a interface logo antes da distorcao final da tela (copia, RGBA8)
+    OwnImage prewarp;     // a imagem que entrou na malha de distorcao, quando ela vem antes da interface (copia, RGBA8)
+    OwnImage ui_sep_pre;  // UI-SEP + HDR: cena upscaled em resolucao nativa antes da interface (RGBA8)
+    OwnImage ui_sep_post; // UI-SEP + HDR: copia antes da distorcao pos-interface em resolucao nativa (RGBA8)
+    OwnImage stats;       // grade kHdrGridW x kHdrGridH (RGBA16F)
     OwnImage scale[2]; // 1x1 (RGBA16F): a do quadro anterior e a deste
     u32 scale_index = 0;
     OwnImage gain;     // acrescimo HDR, resolucao de render (RGBA16F)
@@ -8388,6 +8426,8 @@ struct HdrFrame {
     bool ui_started = false;                   // houve interface depois do tonemap (sem ela, a imagem final ja e a sem interface)
     bool ui_copy = false;                      // g_hdrp.ui tem a imagem com interface antes da distorcao da tela
     bool prewarp_copy = false;                 // g_hdrp.prewarp tem a imagem antes da distorcao (sem interface)
+    bool ui_sep_pre_valid = false;             // g_hdrp.ui_sep_pre tem a cena upscaled antes da interface (UI-SEP)
+    bool ui_sep_post_warp_valid = false;       // g_hdrp.ui_sep_post tem o canvas UI-SEP antes da distorcao pos-UI
 } g_hdr_frame;
 
 // Depois da interface, o jogo ainda passa a tela inteira por uma malha de 16x16 quads (distorcao de tela: portais,
@@ -8524,7 +8564,7 @@ bool HdrSnapshotSdr(State::RenderTarget* target, OwnImage& copy) {
 
 // Na apresentacao (fora de passes, `shown` ja em SHADER_READ_ONLY): grade, escala e acrescimo. false = quadro sem cena
 // HDR reconhecida (telas de carregamento, pausa, videos): a saida fica so com a imagem SDR no paper white.
-bool HdrPrepare(State::RenderTarget* shown) {
+bool HdrPrepare(State::RenderTarget* shown, bool ui_sep_active = false) {
     HdrFrame& frame = g_hdr_frame;
     if (!shown || !frame.scene || (frame.ui_started && !frame.snapshot) || frame.scene_overwritten ||
         frame.scene->layout == VK_IMAGE_LAYOUT_UNDEFINED) {
@@ -8554,8 +8594,10 @@ bool HdrPrepare(State::RenderTarget* shown) {
     }
     TransitionTarget(frame.scene, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
     const VkImageView shown_view = shown->raw_view ? shown->raw_view : shown->view;
-    const VkImageView final_view = frame.ui_copy ? g_hdrp.ui.view : shown_view;
-    const VkImageView sdr_view = frame.snapshot ? g_hdrp.sdr.view : final_view;
+    const VkImageView sdr_view = frame.snapshot ? g_hdrp.sdr.view : (frame.ui_copy ? g_hdrp.ui.view : shown_view);
+    // When UI-SEP is active, UI was drawn on the native-res UI-SEP canvas (masked accurately in hdr_output.frag),
+    // so hdr_delta computes pure 3D scene HDR boost using sdr_view without sub-res UI diffing.
+    const VkImageView final_view = ui_sep_active ? sdr_view : (frame.ui_copy ? g_hdrp.ui.view : shown_view);
     // a malha de distorcao do jogo: antes da interface, a imagem que entrou nela x a SDR; depois, a com interface que
     // entrou x a final. Sem ela, a SDR x ela mesma (parada).
     const bool warp_after_ui = frame.ui_copy;
@@ -8624,10 +8666,12 @@ bool HdrPrepare(State::RenderTarget* shown) {
 }
 
 // Saida no swapchain (imagem `image_index`, deixada em COLOR_ATTACHMENT_OPTIMAL). window e overlay em SHADER_READ_ONLY.
-void HdrOutput(u32 image_index, bool delta, float x, float y, float w, float h) {
+void HdrOutput(u32 image_index, bool delta, float x, float y, float w, float h,
+               VkImageView ui_sep_pre_view = VK_NULL_HANDLE, VkImageView ui_sep_post_view = VK_NULL_HANDLE) {
     static const int debug = std::getenv("LD_HDR_DEBUG") ? std::atoi(std::getenv("LD_HDR_DEBUG")) : 0;
     const float paper_white = std::clamp(g_hdr_paper_white.load(std::memory_order_relaxed), 80.0f, 500.0f);
     const float peak = std::clamp(g_hdr_peak.load(std::memory_order_relaxed), 400.0f, 10000.0f);
+    const bool ui_sep_mask = delta && ui_sep_pre_view && ui_sep_post_view;
     UpdateHdrMetadata(false);
     Transition(g.command, g.images[image_index], VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_UNDEFINED,
                VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
@@ -8643,13 +8687,18 @@ void HdrOutput(u32 image_index, bool delta, float x, float y, float w, float h) 
     push.v[7] = g.format.colorSpace == VK_COLOR_SPACE_EXTENDED_SRGB_LINEAR_EXT ? 1.0f : 0.0f;
     push.v[8] = delta ? 1.0f : 0.0f;
     push.v[9] = static_cast<float>(debug);
+    push.v[10] = ui_sep_mask ? 1.0f : 0.0f;
     const u32 slot = g.frame_slot;
-    HdrBind(g_hdrp.sets[slot][3], {g_hdrp.window.view, g_hdrp.overlay.view, delta ? g_hdrp.gain.view : g_hdrp.window.view});
+    HdrBind(g_hdrp.sets[slot][3],
+            {g_hdrp.window.view, g_hdrp.overlay.view, delta ? g_hdrp.gain.view : g_hdrp.window.view,
+             ui_sep_mask ? ui_sep_pre_view : g_hdrp.window.view,
+             ui_sep_mask ? ui_sep_post_view : g_hdrp.window.view});
     HdrRun(g_hdrp.output, g_hdrp.sets[slot][3], g.views[image_index], g.extent.width, g.extent.height, push);
 }
 
 void DestroyHdrPasses() {
-    for (OwnImage* image : {&g_hdrp.sdr, &g_hdrp.ui, &g_hdrp.prewarp, &g_hdrp.stats, &g_hdrp.scale[0], &g_hdrp.scale[1], &g_hdrp.gain, &g_hdrp.window, &g_hdrp.overlay}) {
+    for (OwnImage* image : {&g_hdrp.sdr, &g_hdrp.ui, &g_hdrp.prewarp, &g_hdrp.ui_sep_pre, &g_hdrp.ui_sep_post,
+                            &g_hdrp.stats, &g_hdrp.scale[0], &g_hdrp.scale[1], &g_hdrp.gain, &g_hdrp.window, &g_hdrp.overlay}) {
         DestroyOwnImage(*image);
     }
     for (VkPipeline pipeline : {g_hdrp.exposure, g_hdrp.reduce, g_hdrp.delta, g_hdrp.output}) {
@@ -9408,6 +9457,8 @@ bool VulkanRenderer::DrawFrame(u64 display_address, u64 pace_deadline_ns) {
     // draw para o outro; so o que muda e gravado (eram 9 chamadas ao driver por draw). Zera a cada passe.
     struct DynamicCache {
         bool valid = false, stencil = false, fixed_valid = false;
+        bool depth_bias_valid = false, depth_bias_values_valid = false, depth_bias_enable = false;
+        float depth_bias_constant = 0.0f, depth_bias_clamp = 0.0f, depth_bias_slope = 0.0f;
         VkViewport viewport{};
         VkRect2D scissor{};
         float blend[4]{};
@@ -9459,7 +9510,7 @@ bool VulkanRenderer::DrawFrame(u64 display_address, u64 pace_deadline_ns) {
                                      g_xess_wanted.load(std::memory_order_relaxed) ||
                                      g_upscaler.load(std::memory_order_relaxed) != 0 ||
                                      g_aa_mode.load(std::memory_order_relaxed) == 1;
-    const bool want_ui_sep = ui_sep_env && !GameMenuPaused() && !hdr_track && any_upscaler_or_taa;
+    const bool want_ui_sep = ui_sep_env && !GameMenuPaused() && any_upscaler_or_taa;
     // Lookahead pre-scan over g.draw_queue_game to find the exact 3D-scene -> UI boundary:
     // finds tonemap, scans past ALL post-tonemap 3D geometry (e.g. vortex car, starry vortex dome that write
     // or sample the 3D scene depth buffer before the HUD depth-only clear), and picks the first real screen-LDR
@@ -9584,6 +9635,12 @@ bool VulkanRenderer::DrawFrame(u64 display_address, u64 pace_deadline_ns) {
                     UpdateFrameTemporal();
                     temporal_updated = true;
                 }
+                // In Native HDR mode, capture the pre-UI render-res SDR snapshot before UI-SEP takes over.
+                if (hdr_track && g_hdr_frame.scene && !g_hdr_frame.scene_overwritten && !g_hdr_frame.snapshot) {
+                    hdr_ui_started = true;
+                    g_hdr_frame.ui_started = true;
+                    g_hdr_frame.snapshot = HdrSnapshotSdr(out, g_hdrp.sdr);
+                }
                 TransitionTarget(out, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
                 if (g.timestamps[slot]) {
                     vk.vkCmdWriteTimestamp(g.command, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, g.timestamps[slot], 2);
@@ -9666,6 +9723,11 @@ bool VulkanRenderer::DrawFrame(u64 display_address, u64 pace_deadline_ns) {
                     }
                     g_ui_sep.canvas[0].layout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
                     g_ui_sep.canvas[0].copy_fresh = false;
+                    // In Native HDR mode, save an exact copy of the upscaled pre-UI canvas so hdr_output.frag
+                    // can compute a pixel-perfect native-res UI mask without upscaler edge false positives.
+                    if (hdr_track && g_hdr_frame.scene && !g_hdr_frame.scene_overwritten) {
+                        g_hdr_frame.ui_sep_pre_valid = HdrSnapshotSdr(&g_ui_sep.canvas[0], g_hdrp.ui_sep_pre);
+                    }
                     g_ui_sep.canvas[1].layout = VK_IMAGE_LAYOUT_UNDEFINED;
                     g_ui_sep.canvas[1].copy_fresh = false;
                     g_ui_sep.depth.layout = VK_IMAGE_LAYOUT_UNDEFINED;
@@ -9845,12 +9907,20 @@ bool VulkanRenderer::DrawFrame(u64 display_address, u64 pace_deadline_ns) {
             for (u32 k = 0; k < draw.color_count; ++k) {
                 g_hdr_frame.scene_overwritten |= draw.colors[k] == g_hdr_frame.scene;
             }
-            State::RenderTarget* source = draw.image_count ? draw.images[0].target : nullptr;
-            if (draw.pair_key == kHdrScreenWarpPair && g_hdr_frame.snapshot && source && source != draw.colors[0] &&
-                source->format == VK_FORMAT_R8G8B8A8_UNORM && source->width == g_hdrp.sdr.width && source->height == g_hdrp.sdr.height &&
-                source->layout != VK_IMAGE_LAYOUT_UNDEFINED) {
-                end_pass();
-                g_hdr_frame.ui_copy = HdrSnapshotSdr(source, g_hdrp.ui);
+            if (ui_sep.active) {
+                if (draw.pair_key == kHdrScreenWarpPair && g_hdr_frame.ui_sep_pre_valid && !g_hdr_frame.ui_sep_post_warp_valid &&
+                    g_ui_sep.canvas[ui_sep.cur].layout != VK_IMAGE_LAYOUT_UNDEFINED) {
+                    end_pass();
+                    g_hdr_frame.ui_sep_post_warp_valid = HdrSnapshotSdr(&g_ui_sep.canvas[ui_sep.cur], g_hdrp.ui_sep_post);
+                }
+            } else {
+                State::RenderTarget* source = draw.image_count ? draw.images[0].target : nullptr;
+                if (draw.pair_key == kHdrScreenWarpPair && g_hdr_frame.snapshot && source && source != draw.colors[0] &&
+                    source->format == VK_FORMAT_R8G8B8A8_UNORM && source->width == g_hdrp.sdr.width && source->height == g_hdrp.sdr.height &&
+                    source->layout != VK_IMAGE_LAYOUT_UNDEFINED) {
+                    end_pass();
+                    g_hdr_frame.ui_copy = HdrSnapshotSdr(source, g_hdrp.ui);
+                }
             }
         }
         // Fase 32: tira a copia do alvo antes do draw que o amostra e grava nele ao mesmo tempo.
@@ -10088,6 +10158,21 @@ bool VulkanRenderer::DrawFrame(u64 display_address, u64 pace_deadline_ns) {
             vk.vkCmdSetBlendConstants(g.command, draw.blend_constants);
             std::memcpy(dynamic.blend, draw.blend_constants, sizeof(dynamic.blend));
         }
+        const float eff_bias_clamp = g.depth_bias_clamp ? draw.depth_bias_clamp : 0.0f;
+        if (!dynamic.depth_bias_valid || dynamic.depth_bias_enable != draw.depth_bias_enable) {
+            vk.vkCmdSetDepthBiasEnable(g.command, draw.depth_bias_enable ? VK_TRUE : VK_FALSE);
+            dynamic.depth_bias_enable = draw.depth_bias_enable;
+        }
+        if (draw.depth_bias_enable &&
+            (!dynamic.depth_bias_values_valid || dynamic.depth_bias_constant != draw.depth_bias_constant ||
+             dynamic.depth_bias_clamp != eff_bias_clamp || dynamic.depth_bias_slope != draw.depth_bias_slope)) {
+            vk.vkCmdSetDepthBias(g.command, draw.depth_bias_constant, eff_bias_clamp, draw.depth_bias_slope);
+            dynamic.depth_bias_constant = draw.depth_bias_constant;
+            dynamic.depth_bias_clamp = eff_bias_clamp;
+            dynamic.depth_bias_slope = draw.depth_bias_slope;
+            dynamic.depth_bias_values_valid = true;
+        }
+        dynamic.depth_bias_valid = true;
         dynamic.valid = true;
         if (g.gpl) { // Fase 41: o que os pipelines ligados deixam dinamico (os monoliticos ignoram)
             const FixedState& f = draw.fixed;
@@ -10721,7 +10806,7 @@ bool VulkanRenderer::DrawFrame(u64 display_address, u64 pace_deadline_ns) {
                                   ? prof_start_span(runtime::gpu_profiler::kCatPresentHdr, g.extent.width, g.extent.height,
                                                     VK_FORMAT_B8G8R8A8_UNORM, 1, false, false)
                                   : -1;
-    const bool hdr_delta = hdr_out && present_pipeline && HdrPrepare(shown);
+    const bool hdr_delta = hdr_out && present_pipeline && HdrPrepare(shown, ui_sep_present);
     if (hdr_prep_span >= 0) {
         prof_finish_span(hdr_prep_span);
     }
@@ -10825,7 +10910,12 @@ bool VulkanRenderer::DrawFrame(u64 display_address, u64 pace_deadline_ns) {
     vk.vkCmdEndRendering(g.command);
     if (hdr_out) {
         MoveOwnImage(g_hdrp.overlay, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
-        HdrOutput(image_index, hdr_delta, out_x, out_y, out_w, out_h);
+        const bool use_ui_sep_hdr_mask = ui_sep_present && g_hdr_frame.ui_sep_pre_valid;
+        const VkImageView ui_sep_pre_v = use_ui_sep_hdr_mask ? g_hdrp.ui_sep_pre.view : VK_NULL_HANDLE;
+        const VkImageView ui_sep_post_v =
+            use_ui_sep_hdr_mask ? (g_hdr_frame.ui_sep_post_warp_valid ? g_hdrp.ui_sep_post.view : g_ui_sep.canvas[ui_sep.cur].view)
+                                : VK_NULL_HANDLE;
+        HdrOutput(image_index, hdr_delta, out_x, out_y, out_w, out_h, ui_sep_pre_v, ui_sep_post_v);
     }
     if (present_span >= 0) {
         prof_finish_span(present_span);
@@ -11829,6 +11919,10 @@ bool VulkanRenderer::QueueGameDraw(const GameDraw& draw, u64* out_storage_offset
                       {static_cast<u32>(std::max(0, draw.scissor[2] - std::max(0, draw.scissor[0]))),
                        static_cast<u32>(std::max(0, draw.scissor[3] - std::max(0, draw.scissor[1])))}};
     std::memcpy(queued.blend_constants, draw.blend_constants, sizeof(queued.blend_constants));
+    queued.depth_bias_enable = draw.depth_bias_enable;
+    queued.depth_bias_constant = draw.depth_bias_constant;
+    queued.depth_bias_clamp = draw.depth_bias_clamp;
+    queued.depth_bias_slope = draw.depth_bias_slope;
     rollback.keep = true;
     ++g.pending_draws_queued;
     ++g.pending_game_draws;

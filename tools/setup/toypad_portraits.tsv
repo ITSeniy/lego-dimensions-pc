@@ -38,7 +38,7 @@
 38	Salsicha	Shaggy	All Bin Files/Scooby-Doo!/Characters/Shaggy.png	F5E35D
 39	Stay Puft	Stay Puft	All Bin Files/Ghostbusters/Characters/Stay Puft.png	F5CA5D
 40	Superman	Superman	All Bin Files/DC Comics/Characters/Superman.png	F5B65D
-41	Unigata	Unkitty	All Bin Files/The LEGO Movie/Characters/Unkitty.png	F5925D
+41	Unigata	Unikitty	All Bin Files/The LEGO Movie/Characters/Unkitty.png	F5925D
 42	Bruxa má	Wicked Witch of the West	All Bin Files/The Wizard of Oz/Characters/Wicked Witch of the West.png	F5DE5D
 43	Mulher Maravilha	Wonder Woman	All Bin Files/DC Comics/Characters/Wonder Woman.png	F5D45D
 44	Zane	Zane	All Bin Files/Ninjago/Characters/Zane.png	5DDEF5
@@ -68,7 +68,7 @@
 69	Excalibur Batman	Excalibur Batman	All Bin Files/The LEGO Batman Movie/Characters/Excalibur Batman.png	BBF55D
 70	Ravena	Raven	All Bin Files/Teen Titans Go!/Characters/Raven.png	60F55D
 71	Mutano	Beast Boy	All Bin Files/Teen Titans Go!/Characters/Beast Boy.png	9FF55D
-72	Betelgeuse	Beetle Juice	All Bin Files/Beetlejuice/Characters/Beetle Juice.png	95F55D
+72	Betelgeuse	Beetlejuice	All Bin Files/Beetlejuice/Characters/Beetle Juice.png	95F55D
 74	Florzinha	Blossom	All Bin Files/The Powerpuff Girls/Characters/Blossom.png	5DB3F5
 75	Lindinha	Bubbles	All Bin Files/The Powerpuff Girls/Characters/Bubbles.png	5DBDF5
 76	Docinho	Buttercup	All Bin Files/The Powerpuff Girls/Characters/Buttercup.png	F5E85D
@@ -82,7 +82,7 @@
 1006	Batmóvel	Batmobile	All Bin Files/DC Comics/Vehicules/Batman - 1. Batmobile.png	F5ED5D
 1007	O Batblaster	The Batblaster	All Bin Files/DC Comics/Vehicules/Batman - 2. The Batblaster.png	F5805D
 1008	Sonic Batray	Sonic Batray	All Bin Files/DC Comics/Vehicules/Batman - 3. Sonic Batray.png	F5EB5D
-1009	Benny's Spaceship	Benny Spaceship	All Bin Files/The LEGO Movie/Vehicules/Benny - 1. Benny Spaceship.png	F5C55D
+1009	Benny's Spaceship	Benny's Spaceship	All Bin Files/The LEGO Movie/Vehicules/Benny - 1. Benny Spaceship.png	F5C55D
 1010	Lasercraft	Lasercraft	All Bin Files/The LEGO Movie/Vehicules/Benny - 2. Lasercraft.png	5DF5F0
 1011	O Aniquilador	The Annihilator	All Bin Files/The LEGO Movie/Vehicules/Benny - 3. The Annihilator.png	67F55D
 1012	DeLorean Time Machine	DeLorean Time Machine	All Bin Files/Back to the Future/Vehicules/Marty McFly - 1. DeLorean Time Machine.png	F5EB5D
@@ -106,7 +106,7 @@
 1030	TARDIS	TARDIS	All Bin Files/Doctor Who/Vehicules/Twelfth Doctor - 1. TARDIS.png	D9F55D
 1031	Laser-Pulse TARDIS	Laser-Pulse TARDIS	All Bin Files/Doctor Who/Vehicules/Twelfth Doctor - 2. Laser-Pulse TARDIS.png	F5795D
 1032	Energy-Burst TARDIS	Energy-Burst TARDIS	All Bin Files/Doctor Who/Vehicules/Twelfth Doctor - 3. Energy-Burst TARDIS.png	E3F55D
-1033	Emmet's Excavator	Emmet Excavator	All Bin Files/The LEGO Movie/Vehicules/Emmet - 1. Emmet Excavator.png	C7F55D
+1033	Emmet's Excavator	Emmet's Excavator	All Bin Files/The LEGO Movie/Vehicules/Emmet - 1. Emmet Excavator.png	C7F55D
 1034	O Destroetrator	The Destroydozer	All Bin Files/The LEGO Movie/Vehicules/Emmet - 2. The Destroydozer.png	5DD9F5
 1035	Destruct-o-Mech	Destruct-O-Mech	All Bin Files/The LEGO Movie/Vehicules/Emmet - 3. Destruct-O-Mech.png	5DF576
 1036	Winged Monkey	Winged Monkey	All Bin Files/The Wizard of Oz/Vehicules/Wicked Witch of the West - 1. Winged Monkey.png	5DF571
@@ -131,7 +131,7 @@
 1055	Sonic Beam Gyrosphere	Sonic Beam Gyrosphere	All Bin Files/Jurassic World/Vehicules/ACU Trooper - 2. Sonic Beam Gyrosphere.png	8BF55D
 1056	Speed Boost Gyrosphere	Speed Boost Gyrosphere	All Bin Files/Jurassic World/Vehicules/ACU Trooper - 3. Speed Boost Gyrosphere.png	67F55D
 1057	Clown Bike	Clown Bike	All Bin Files/The Simpsons/Vehicules/Krusty the Clown - 1. Clown Bike.png	5DE1F5
-1058	Cannon Bike	Canon Bike	All Bin Files/The Simpsons/Vehicules/Krusty the Clown - 2. Canon Bike.png	F5905D
+1058	Cannon Bike	Cannon Bike	All Bin Files/The Simpsons/Vehicules/Krusty the Clown - 2. Canon Bike.png	F5905D
 1059	Anti-Gravity Rocket Bike	Anti-Gravity Rocket Bike	All Bin Files/The Simpsons/Vehicules/Krusty the Clown - 3. Anti-Gravity Rocket Bike.png	BBF55D
 1060	Mighty Lion Rider	Mighty Lion Rider	All Bin Files/Legends of Chima/Vehicules/Laval - 1. Mighty Lion Rider.png	7EF55D
 1061	Lion Blazer	Lion Blazer	All Bin Files/Legends of Chima/Vehicules/Laval - 2. Lion Blazer.png	F2F55D
@@ -165,20 +165,20 @@
 1089	Scooby Ghost Snack	Scooby Ghost Snack	All Bin Files/Scooby-Doo!/Vehicules/Scooby-Doo - 3. Scooby Ghost Snack.png	5D9AF5
 1090	Cloud Cuckoo Car	Cloud Cuckoo Car	All Bin Files/The LEGO Movie/Vehicules/Unkitty - 1. Cloud Cuckoo Car.png	ABF55D
 1091	X-Stream Soaker	X-Stream Soaker	All Bin Files/The LEGO Movie/Vehicules/Unkitty - 2. X-Stream Soaker.png	F5655D
-1092	Rainbow Cannon	Rainbow Canon	All Bin Files/The LEGO Movie/Vehicules/Unkitty - 3. Rainbow Canon.png	5DC7F5
-1093	Invisible Jet	Wonderwoman's Invisible Jet	All Bin Files/DC Comics/Vehicules/Wonder Woman - 1. Wonderwoman's Invisible Jet.png	5DF5F0
+1092	Rainbow Cannon	Rainbow Cannon	All Bin Files/The LEGO Movie/Vehicules/Unkitty - 3. Rainbow Canon.png	5DC7F5
+1093	Invisible Jet	Invisible Jet	All Bin Files/DC Comics/Vehicules/Wonder Woman - 1. Wonderwoman's Invisible Jet.png	5DF5F0
 1094	Stealth Laser Shooter	Stealth Laser Shooter	All Bin Files/DC Comics/Vehicules/Wonder Woman - 2. Stealth Laser Shooter.png	F5F05D
 1095	Torpedo Bomber	Torpedo Bomber	All Bin Files/DC Comics/Vehicules/Wonder Woman - 3. Torpedo Bomber.png	92F55D
 1096	NinjaCopter	NinjaCopter	All Bin Files/Ninjago/Vehicules/Zane - 1. NinjaCopter.png	C7F55D
 1097	Glaciator	Glaciator	All Bin Files/Ninjago/Vehicules/Zane - 2. Glaciator.png	5DF576
 1098	Freeze Fighter	Freeze Fighter	All Bin Files/Ninjago/Vehicules/Zane - 3. Freeze Fighter.png	5DA6F5
-1099	Traveling Time Train	Travelling Time Train	All Bin Files/Back to the Future/Vehicules/Doc Brown - 1. Travelling Time Train.png	5DF571
-1100	Flying Time Train	Flyin Time Train	All Bin Files/Back to the Future/Vehicules/Doc Brown - 2. Flyin Time Train.png	F5C25D
+1099	Traveling Time Train	Traveling Time Train	All Bin Files/Back to the Future/Vehicules/Doc Brown - 1. Travelling Time Train.png	5DF571
+1100	Flying Time Train	Flying Time Train	All Bin Files/Back to the Future/Vehicules/Doc Brown - 2. Flyin Time Train.png	F5C25D
 1101	Missile Blast Time Train	Missile Blast Time Train	All Bin Files/Back to the Future/Vehicules/Doc Brown - 3. Missile Blast Time Train.png	F5805D
 1102	Aqua Watercraft	Aqua Watercraft	All Bin Files/DC Comics/Vehicules/Aquaman - 1. Aqua Watercraft.png	F5F55D
 1103	Seven Seas Speeder	Seven Seas Speeder	All Bin Files/DC Comics/Vehicules/Aquaman - 2. Seven Seas Speeder.png	5DF58B
 1104	Tridente de Fogo	Trident of Fire	All Bin Files/DC Comics/Vehicules/Aquaman - 3. Trident of Fire.png	90F55D
-1105	Drill Driver	Bane's Drill Diver	All Bin Files/DC Comics/Vehicules/Bane - 1. Bane's Drill Diver.png	F5D15D
+1105	Drill Driver	Bane's Drill Driver	All Bin Files/DC Comics/Vehicules/Bane - 1. Bane's Drill Diver.png	F5D15D
 1106	Bane Dig 'n Drill	Bane Dig 'n' Drill	All Bin Files/DC Comics/Vehicules/Bane - 2. Bane Dig 'n' Drill.png	5DCFF5
 1107	Bane Drill 'n Blast	Bane Drill 'n' Blast	All Bin Files/DC Comics/Vehicules/Bane - 3. Bane Drill 'n' Blast.png	F59F5D
 1108	Quinn-mobile	Quinn Mobile	All Bin Files/DC Comics/Vehicules/Harley Quinn - 1. Quinn Mobile.png	9CF55D
@@ -188,7 +188,7 @@
 1112	Mischievous Missile Blaster	Mischievous Missile Blaster	All Bin Files/DC Comics/Vehicules/The Joker - 2. Mischievous Missile Blaster.png	F5F25D
 1113	O Jato Trava¬'¬Lasers do Coringa	The Joker's Lock 'n' Laser Jet	All Bin Files/DC Comics/Vehicules/The Joker - 3. The Joker's Lock 'n' Laser Jet.png	D1F55D
 1114	Hover Pod	Superman's Hover Pod	All Bin Files/DC Comics/Vehicules/Superman - 1. Superman's Hover Pod.png	5DF5E8
-1115	Krypton Striker	Ktypton Striker	All Bin Files/DC Comics/Vehicules/Superman - 2. Ktypton Striker.png	F59A5D
+1115	Krypton Striker	Krypton Striker	All Bin Files/DC Comics/Vehicules/Superman - 2. Ktypton Striker.png	F59A5D
 1116	Super Stealth Pod	Super Stealth Pod	All Bin Files/DC Comics/Vehicules/Superman - 3. Super Stealth Pod.png	5DF560
 1117	Dalek	Dalek	All Bin Files/Doctor Who/Vehicules/Cyberman - 1. Dalek.png	F57E5D
 1118	Fire 'n' Ride Dalek	Fire 'n' Ride Dalek	All Bin Files/Doctor Who/Vehicules/Cyberman - 2. Fire 'n' Ride Dalek.png	5DF5CC
@@ -197,7 +197,7 @@
 1121	Ecto-1 Blaster	Ecto-1 Blaster	All Bin Files/Ghostbusters/Vehicules/Peter Venkman - 2. Ecto-1 Blaster.png	F55D5D
 1122	Ecto-1 Water Diver	Ecto-1 Water Diver	All Bin Files/Ghostbusters/Vehicules/Peter Venkman - 3. Ecto-1 Water Diver.png	F55D5D
 1123	Ghost Trap	Ghost Trap	All Bin Files/Ghostbusters/Vehicules/Peter Venkman - 1. Ghost Trap.png	5DF5DC
-1124	Ghost Stun 'n' Trap	Ghost Stun 'm' Trap	All Bin Files/Ghostbusters/Vehicules/Peter Venkman - 2. Ghost Stun 'm' Trap.png	F2F55D
+1124	Ghost Stun 'n' Trap	Ghost Stun 'n' Trap	All Bin Files/Ghostbusters/Vehicules/Peter Venkman - 2. Ghost Stun 'm' Trap.png	F2F55D
 1125	Proton Zapper	Proton Zapper	All Bin Files/Ghostbusters/Vehicules/Peter Venkman - 3. Proton Zapper.png	5DB6F5
 1132	Lloyd's Golden Dragon	Lloyd's Golden Dragon	All Bin Files/Ninjago/Vehicules/Lloyd - 1. Lloyd's Golden Dragon.png	EDF55D
 1133	Sword Projector Dragon	Sword Projector Dragon	All Bin Files/Ninjago/Vehicules/Lloyd - 2. Sword Projector Dragon.png	5DF5CC
@@ -219,7 +219,7 @@
 1169	Soaring Terror Dog	Soaring Terror Dog	All Bin Files/Ghostbusters/Vehicules/Stay Puft - 3. Soaring Terror Dog.png	F5D65D
 1170	Ancient Psychic Tandem War Elephant	Ancient Psychic Tandem War Elephant	All Bin Files/Adventure Time/Vehicules/Finn the Human - 1. Ancient Psychic Tandem War Elephant.png	5DA1F5
 1171	Cosmic Squid	Cosmic Squid	All Bin Files/Adventure Time/Vehicules/Finn the Human - 2. Cosmic Squid.png	83F55D
-1172	Psychic Submarine	Phychic Submarine	All Bin Files/Adventure Time/Vehicules/Finn the Human - 3. Phychic Submarine.png	5DD9F5
+1172	Psychic Submarine	Psychic Submarine	All Bin Files/Adventure Time/Vehicules/Finn the Human - 3. Phychic Submarine.png	5DD9F5
 1173	BMO	BMO	All Bin Files/Adventure Time/Vehicules/Jake the Dog - 1. BMO.png	5DF56A
 1174	DOGMO	Dogmo	All Bin Files/Adventure Time/Vehicules/Jake the Dog - 2. Dogmo.png	5DF5A4
 1175	SNAKEMO	Snakemo	All Bin Files/Adventure Time/Vehicules/Jake the Dog - 3. Snakemo.png	5DE1F5
@@ -232,12 +232,12 @@
 1182	Lunatic Amp	Lunatic Amp	All Bin Files/Adventure Time/Vehicules/Marceline the Vampire Queen - 1. Lunatic Amp.png	F5BD5D
 1183	Shadow Scorpion	Shadow Scorpion	All Bin Files/Adventure Time/Vehicules/Marceline the Vampire Queen - 2. Shadow Scorpion.png	5DF597
 1184	Heavy Metal Monster	Heavy Metal Monster	All Bin Files/Adventure Time/Vehicules/Marceline the Vampire Queen - 3. Heavy Metal Monster.png	5DF56A
-1185	B. A.'s Van	Baracus - 1. B. A. 's Van	All Bin Files/The A-Team/Vehicules/B.A. Baracus - 1. B. A. 's Van.png	5DEDF5
-1186	Fool Smasher	Baracus - 2. Fool Smasher	All Bin Files/The A-Team/Vehicules/B.A. Baracus - 2. Fool Smasher.png	5DA1F5
-1187	O Avião da Dor	Baracus - 3. The Pain Plane	All Bin Files/The A-Team/Vehicules/B.A. Baracus - 3. The Pain Plane.png	5DF5A1
-1188	Phone Home	- 1. Phone Home	All Bin Files/E.T. the Extra-Terrestrial/Vehicules/E.T. - 1. Phone Home.png	5DF5BB
-1189	Mobile Uplink	- 2. Mobile Uplink	All Bin Files/E.T. the Extra-Terrestrial/Vehicules/E.T. - 2. Mobile Uplink.png	BBF55D
-1190	Super-Charged Satellite	- 3. Super-Charged Satellite	All Bin Files/E.T. the Extra-Terrestrial/Vehicules/E.T. - 3. Super-Charged Satellite.png	F5CA5D
+1185	B. A.'s Van	B.A.'s Van	All Bin Files/The A-Team/Vehicules/B.A. Baracus - 1. B. A. 's Van.png	5DEDF5
+1186	Fool Smasher	Fool Smasher	All Bin Files/The A-Team/Vehicules/B.A. Baracus - 2. Fool Smasher.png	5DA1F5
+1187	O Avião da Dor	The Pain Plane	All Bin Files/The A-Team/Vehicules/B.A. Baracus - 3. The Pain Plane.png	5DF5A1
+1188	Phone Home	Phone Home	All Bin Files/E.T. the Extra-Terrestrial/Vehicules/E.T. - 1. Phone Home.png	5DF5BB
+1189	Mobile Uplink	Mobile Uplink	All Bin Files/E.T. the Extra-Terrestrial/Vehicules/E.T. - 2. Mobile Uplink.png	BBF55D
+1190	Super-Charged Satellite	Super-Charged Satellite	All Bin Files/E.T. the Extra-Terrestrial/Vehicules/E.T. - 3. Super-Charged Satellite.png	F5CA5D
 1191	Niffler	Niffler	All Bin Files/Fantastic Beasts and Where to Find Them/Vehicules/Newt Scamander - 1. Niffler.png	9AF55D
 1192	Sinister Scorpion	Sinister Scorpion	All Bin Files/Fantastic Beasts and Where to Find Them/Vehicules/Newt Scamander - 2. Sinister Scorpion.png	5DA4F5
 1193	Vicious Vulture	Vicious Vulture	All Bin Files/Fantastic Beasts and Where to Find Them/Vehicules/Newt Scamander - 3. Vicious Vulture.png	F5C25D
@@ -266,7 +266,7 @@
 1216	IMF Tank	IMF Tank	All Bin Files/Mission Impossible/Vehicules/Ethan Hunt - 2. IMF Tank.png	F5CC5D
 1217	O IMF-Splorer	The IMF-Splorer	All Bin Files/Mission Impossible/Vehicules/Ethan Hunt - 3. The IMF-Splorer.png	B3F55D
 1218	Sonic Speedster	Sonic Speedster	All Bin Files/Sonic the Hedgehog/Vehicules/Sonic the Hedgehog - 1. Sonic Speedster.png	F5835D
-1219	Blue Typhoon	Blue Typhon	All Bin Files/Sonic the Hedgehog/Vehicules/Sonic the Hedgehog - 2. Blue Typhon.png	97F55D
+1219	Blue Typhoon	Blue Typhoon	All Bin Files/Sonic the Hedgehog/Vehicules/Sonic the Hedgehog - 2. Blue Typhon.png	97F55D
 1220	Moto Bug	Moto Bug	All Bin Files/Sonic the Hedgehog/Vehicules/Sonic the Hedgehog - 3. Moto Bug.png	B1F55D
 1221	O Tornado	The Tornado	All Bin Files/Sonic the Hedgehog/Vehicules/Sonic the Hedgehog - 1. The Tornado.png	5DF5B1
 1222	Crabmeat	Crabmeat	All Bin Files/Sonic the Hedgehog/Vehicules/Sonic the Hedgehog - 2. Crabmeat.png	D9F55D
@@ -286,7 +286,7 @@
 1236	Skeleton Organ	Skeleton Organ	All Bin Files/The Goonies/Vehicules/Sloth - 1. Skeleton Organ.png	C5F55D
 1237	Skeleton Jukebox	Skeleton Jukebox	All Bin Files/The Goonies/Vehicules/Sloth - 2. Skeleton Jukebox.png	5DC7F5
 1238	Skele-Turkey	Skele-Turkey	All Bin Files/The Goonies/Vehicules/Sloth - 3. Skele-Turkey.png	5DF576
-1239	Navio Pirata do Willy Olho-Torto	One Eyed Willy Pirate Ship	All Bin Files/The Goonies/Vehicules/Sloth - 1. One Eyed Willy Pirate Ship.png	F5DE5D
+1239	Navio Pirata do Willy Olho-Torto	One-Eyed Willy's Pirate Ship	All Bin Files/The Goonies/Vehicules/Sloth - 1. One Eyed Willy Pirate Ship.png	F5DE5D
 1240	Fanged Fortune	Fanged Fortune	All Bin Files/The Goonies/Vehicules/Sloth - 2. Fanged Fortune.png	E3F55D
 1241	O Canhão Inferno	The Inferno Cannon	All Bin Files/The Goonies/Vehicules/Sloth - 3. The Inferno Cannon.png	5DAEF5
 1242	Buckbeak	Buckbeak	All Bin Files/Harry Potter/Vehicules/Hermione Granger - 1. Buckbeak.png	D1F55D

@@ -121,15 +121,21 @@ def stage():
     for f in ('7z.exe', '7z.dll', 'License.txt', 'readme.txt'):
         copy(R('tools', '7zip', f), S('tools', '7zip', f))
     keep(S('mods'))
-    # 4.5.1: ship the completed Castilian Spanish and Italian loose-file mod.
-    localization = R('mods', 'idiomas_ps3_es_it')
-    required_localization_files = ('audio/localisation.txt', 'textos/text.csv')
-    missing_localization_files = [f for f in required_localization_files
-                                  if not os.path.isfile(os.path.join(localization, *f.split('/')))]
-    if missing_localization_files:
-        raise FileNotFoundError('localization assets are missing from %s: %s' %
-                                (localization, ', '.join(missing_localization_files)))
-    copy_tree(localization, S('mods', 'idiomas_ps3_es_it'))
+    # Optional Castilian Spanish / Italian loose-file mod (~1.08 GB).
+    # Omitted by default to keep release packages lean (~180 MB); pass --include-es-it or LD_INCLUDE_ES_IT=1 to bundle it.
+    include_es_it = '--include-es-it' in sys.argv[1:] or os.environ.get('LD_INCLUDE_ES_IT') == '1'
+    if include_es_it:
+        localization = os.environ.get('LD_LOCALIZATION_DIR') or R('mods', 'idiomas_ps3_es_it')
+        required_localization_files = ('audio/localisation.txt', 'textos/text.csv')
+        missing_localization_files = [f for f in required_localization_files
+                                      if not os.path.isfile(os.path.join(localization, *f.split('/')))]
+        if missing_localization_files:
+            raise FileNotFoundError('localization assets are missing from %s: %s' %
+                                    (localization, ', '.join(missing_localization_files)))
+        copy_tree(localization, S('mods', 'idiomas_ps3_es_it'))
+        print('localizacao ES/IT incluida de: ' + localization)
+    else:
+        print('localizacao ES/IT omitida (passe --include-es-it para incluir)')
     keep(S('assets', 'buttons'))
     copy(R('tools', 'dist', 'VERSION'), S('version.txt'))  # Fase 61: versao instalada (comparada com a release do GitHub)
     copy_tree(R('tools', 'data', 'dat_index'), S('tools', 'data', 'dat_index'), suffixes=('.tsv',))
@@ -151,14 +157,18 @@ def stage():
     states = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(states)
     base = R('assets', 'shaders_spv', 'pipeline_states_base.txt')
-    keys, _ = states.merge([p for p in (base, R('assets', 'shaders_spv', 'pipeline_states.txt')) if os.path.isfile(p)])
-    states.write_file(base, keys)
-    print('receitas de pipeline: %d chaves na base' % len(keys))
+    local_states = R('assets', 'shaders_spv', 'pipeline_states.txt')
+    if os.path.isfile(local_states):
+        keys, _ = states.merge([p for p in (base, local_states) if os.path.isfile(p)])
+        states.write_file(base, keys)
+        print('receitas de pipeline: %d chaves na base (mesclado)' % len(keys))
     copy(base, S('assets', 'shaders_spv', 'pipeline_states_base.txt'))
     levels = R('assets', 'shaders_spv', 'pipeline_levels_base.txt')  # Fase 72: area de cada pipeline
-    entries = states.merge_levels([p for p in (levels, R('assets', 'shaders_spv', 'pipeline_levels.txt')) if os.path.isfile(p)])
-    states.write_levels(levels, entries)
-    print('areas dos pipelines: %d' % len(entries))
+    local_levels = R('assets', 'shaders_spv', 'pipeline_levels.txt')
+    if os.path.isfile(local_levels):
+        entries = states.merge_levels([p for p in (levels, local_levels) if os.path.isfile(p)])
+        states.write_levels(levels, entries)
+        print('areas dos pipelines: %d (mesclado)' % len(entries))
     copy(levels, S('assets', 'shaders_spv', 'pipeline_levels_base.txt'))
     copy(R('assets', 'shaders_spv', 'pair_warm.tsv'), S('assets', 'shaders_spv', 'pair_warm.tsv'))
     if os.path.isdir(R('assets', 'trophy')):

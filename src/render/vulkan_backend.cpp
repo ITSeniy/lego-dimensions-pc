@@ -11955,6 +11955,7 @@ bool VulkanRenderer::UpdateTexture(u64 key, const TextureData& data) {
             return true;
         }
         g.textures[key] = old_tex;
+        ++g.tex_cache_gen;
         return false;
     }
     if (data.bytes > kStagingBytes) {
@@ -13059,6 +13060,16 @@ void CameraAspectScale(float* x, float* y) {
     }
     *x = g_camera_scale_x.load(std::memory_order_relaxed);
     *y = g_camera_scale_y.load(std::memory_order_relaxed);
+}
+
+void TargetScale(float* x, float* y) {
+    if (g.native_boot_raster.load(std::memory_order_relaxed)) {
+        *x = 1.0f;
+        *y = 1.0f;
+        return;
+    }
+    *x = g_target_scale_x;
+    *y = g_target_scale_y;
 }
 
 void VulkanRenderer::PredictedStats(u32* built, u32* failed) const {

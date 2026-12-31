@@ -1,6 +1,8 @@
 # LEGO Dimensions PC
 
-[English](README.md) | **Português**
+[English (Enhanced)](README.md) | [Русский (Enhanced)](README.ru.md) | **Português (arquivo do upstream)**
+
+> **Nota:** Esta tradução em português é o README arquivado do upstream (`vascon-es/lego-dimensions-pc` v4.5.3). Para as novidades e instruções atualizadas do fork **LEGO Dimensions PC Enhanced** (DLSS 4, UI nativo, ultrawide, profiler F6/F7, LegoToypad nativo, etc.), consulte [README.md](README.md) ou [README.ru.md](README.ru.md).
 
 Port nativo **não oficial** do LEGO Dimensions do PS4 (CUSA01176 / CUSA00935, versão 01.24) para Windows x64.
 

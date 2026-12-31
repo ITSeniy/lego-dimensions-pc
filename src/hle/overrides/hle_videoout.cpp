@@ -12,6 +12,7 @@
 // Nada e desenhado: a janela mostra o estado e o titulo traz os contadores. Os flips sao
 // concluidos por uma thread de VSync, que e quem dita o ritmo do jogo.
 #include "hle/overrides/hle_videoout.h"
+#include "runtime/discord_rpc.h"
 #include "runtime/multiplayer.h"
 #include "runtime/mp_net.h"
 #include "runtime/perf_profiler.h"
@@ -577,6 +578,7 @@ enum MenuIdx {
     kMenuResetTrophies,
     kMenuPopupStyle,
     kMenuBlankFreq,
+    kMenuDiscordRpc,
     kMenuMpRoom,
     kMenuMpJoin,
     kMenuCount
@@ -635,6 +637,7 @@ static std::array<MenuItem, kMenuCount> g_menu_items{{
     {"RESET TROPHIES", {"< PRESS ENTER >", "TROPHIES RESET!"}, 0},
     {"POPUP STYLE", {"PS5", "PS4", "PS3", "XBOX ONE", "XBOX 360", "WII U", "STEAM", "SWITCH"}, 0}, // 3.0: trophy_popup::kStyleKeys
     {"BLANK FREQUENCY", {"900 HZ", "600 HZ", "300 HZ", "120 HZ", "60 HZ"}, 0},
+    {"DISCORD RICH PRESENCE", {"OFF", "ON"}, 1},
     {"MULTIPLAYER ROOM (F4)", {"< PRESS ENTER >"}, 0},
     {"JOIN/CONFIG ROOM (F3)", {"< PRESS ENTER >"}, 0}
 }};
@@ -1468,6 +1471,13 @@ static void ApplyAndSaveVideoSettings() {
         }
     }
 
+    // Discord Rich Presence (live toggle)
+    if (g_menu_items.size() > static_cast<size_t>(kMenuDiscordRpc)) {
+        const bool drpc = g_menu_items[kMenuDiscordRpc].selected == 1;
+        WriteLauncherIni(L"discord_rpc", drpc ? L"1" : L"0");
+        runtime::discord_rpc::SetEnabled(drpc);
+    }
+
 }
 
 static void InitMenuDefaults() {
@@ -1511,6 +1521,8 @@ static void InitMenuDefaults() {
         g_menu_items[kMenuPopupStyle].options = {"PS5", "PS4", "PS3", "XBOX ONE", "XBOX 360", "WII U", "STEAM", "SWITCH"};
         g_menu_items[kMenuBlankFreq].label = "FREQUENCIA BLANK";
         g_menu_items[kMenuBlankFreq].options = {"900 HZ (FLUIDO)", "600 HZ", "300 HZ", "120 HZ", "60 HZ"};
+        g_menu_items[kMenuDiscordRpc].label = "DISCORD RICH PRESENCE";
+        g_menu_items[kMenuDiscordRpc].options = {"DESLIGADO", "LIGADO"};
         g_menu_items[kMenuMpRoom].label = "SALA DO MULTIPLAYER (F4)";
         g_menu_items[kMenuMpRoom].options = {"< APERTE ENTER >"};
         g_menu_items[kMenuMpJoin].label = "ENTRAR NA SALA (F3)";
@@ -1579,6 +1591,7 @@ static void InitMenuDefaults() {
         else g_menu_items[kMenuBlankFreq].selected = 0;
         SetBlankFrequency(bf);
     }
+    g_menu_items[kMenuDiscordRpc].selected = runtime::discord_rpc::IsEnabled() ? 1 : 0;
     for (const MenuRes& r : g_res_list) {
         g_menu_items[kMenuRes].options.push_back(std::to_string(r.w) + "X" + std::to_string(r.h));
     }
@@ -3991,6 +4004,7 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) {
         hle::toypad::SavePortalState();
         render::VulkanRenderer::Instance().SavePipelineCache();
         hle::log::StopCapture();
+        runtime::discord_rpc::Stop();
         runtime::mp_net::Stop(); // 4.0: avisa o servidor que saiu (o TerminateProcess pula o atexit)
         if (!toypad_proc::IsExeRunning(L"LegoDimensionsLauncher.exe")) {
             toypad_proc::CloseAll();

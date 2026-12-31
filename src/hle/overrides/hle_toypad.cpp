@@ -17,6 +17,7 @@
 #endif
 
 #include "hle/hle_log.h"
+#include "runtime/discord_rpc.h"
 
 namespace hle::toypad {
 
@@ -460,23 +461,28 @@ u32 SessionNumber() {
 }
 
 std::optional<Packet> PlaceFigure(int pad, const Uid& uid, u32 character_id) {
-    std::lock_guard lock(g_mutex);
-    if (pad < 1 || pad > kPadCount) {
-        return std::nullopt;
+    std::optional<Packet> ev;
+    {
+        std::lock_guard lock(g_mutex);
+        if (pad < 1 || pad > kPadCount) {
+            return std::nullopt;
+        }
+        Figure& figure = g_figures[pad];
+        if (figure.present && figure.uid == uid && figure.id == character_id) {
+            return std::nullopt;
+        }
+        figure.present = true;
+        figure.pad = pad;
+        figure.uid = uid;
+        figure.id = character_id;
+        figure.data = BuildTag(uid, character_id);
+        figure.path.clear();
+        ++g_stats.figures_placed;
+        SavePortalStateLocked();
+        ev = FigureEvent(pad, pad, false, uid);
     }
-    Figure& figure = g_figures[pad];
-    if (figure.present && figure.uid == uid && figure.id == character_id) {
-        return std::nullopt;
-    }
-    figure.present = true;
-    figure.pad = pad;
-    figure.uid = uid;
-    figure.id = character_id;
-    figure.data = BuildTag(uid, character_id);
-    figure.path.clear();
-    ++g_stats.figures_placed;
-    SavePortalStateLocked();
-    return FigureEvent(pad, pad, false, uid);
+    runtime::discord_rpc::NotifyStateChanged();
+    return ev;
 }
 
 u32 TagCharacterId(const TagData& tag) {
@@ -539,46 +545,56 @@ std::optional<Packet> LoadTag(int pad, int index, const TagData& tag, const std:
     }
     ++g_stats.figures_placed;
     SavePortalStateLocked();
-    return FigureEvent(pad, index, false, figure.uid);
+    const Packet ev = FigureEvent(pad, index, false, figure.uid);
+    runtime::discord_rpc::NotifyStateChanged();
+    return ev;
 }
 
 std::optional<Packet> RemoveIndex(int index) {
-    std::lock_guard lock(g_mutex);
-    if (index < 0 || index >= kSlotCount || !g_figures[index].present) {
-        return std::nullopt;
+    std::optional<Packet> ev;
+    {
+        std::lock_guard lock(g_mutex);
+        if (index < 0 || index >= kSlotCount || !g_figures[index].present) {
+            return std::nullopt;
+        }
+        Figure& figure = g_figures[index];
+        figure.present = false;
+        ++g_stats.figures_removed;
+        SavePortalStateLocked();
+        ev = FigureEvent(figure.pad, index, true, figure.uid);
     }
-    Figure& figure = g_figures[index];
-    figure.present = false;
-    ++g_stats.figures_removed;
-    SavePortalStateLocked();
-    return FigureEvent(figure.pad, index, true, figure.uid);
+    runtime::discord_rpc::NotifyStateChanged();
+    return ev;
 }
 
 std::vector<Packet> MoveIndex(int new_pad, int new_index, int old_index, bool swap_occupied) {
-    std::lock_guard lock(g_mutex);
     std::vector<Packet> events;
-    if (new_pad < 1 || new_pad > kPadCount || new_index < 0 || new_index >= kSlotCount || old_index < 0 || old_index >= kSlotCount ||
-        !g_figures[old_index].present) {
-        return events;
+    {
+        std::lock_guard lock(g_mutex);
+        if (new_pad < 1 || new_pad > kPadCount || new_index < 0 || new_index >= kSlotCount || old_index < 0 || old_index >= kSlotCount ||
+            !g_figures[old_index].present) {
+            return events;
+        }
+        Figure moved = g_figures[old_index];
+        const int old_pad = moved.pad;
+        Figure displaced;
+        events.push_back(FigureEvent(moved.pad, old_index, true, moved.uid));
+        g_figures[old_index].present = false;
+        if (new_index != old_index && g_figures[new_index].present) { // destino ocupado: sai o que estava la
+            events.push_back(FigureEvent(g_figures[new_index].pad, new_index, true, g_figures[new_index].uid));
+            if (swap_occupied) displaced = std::move(g_figures[new_index]);
+        }
+        moved.pad = new_pad;
+        events.push_back(FigureEvent(new_pad, new_index, false, moved.uid));
+        g_figures[new_index] = std::move(moved);
+        if (displaced.present) {
+            displaced.pad = old_pad;
+            events.push_back(FigureEvent(old_pad, old_index, false, displaced.uid));
+            g_figures[old_index] = std::move(displaced);
+        }
+        SavePortalStateLocked();
     }
-    Figure moved = g_figures[old_index];
-    const int old_pad = moved.pad;
-    Figure displaced;
-    events.push_back(FigureEvent(moved.pad, old_index, true, moved.uid));
-    g_figures[old_index].present = false;
-    if (new_index != old_index && g_figures[new_index].present) { // destino ocupado: sai o que estava la
-        events.push_back(FigureEvent(g_figures[new_index].pad, new_index, true, g_figures[new_index].uid));
-        if (swap_occupied) displaced = std::move(g_figures[new_index]);
-    }
-    moved.pad = new_pad;
-    events.push_back(FigureEvent(new_pad, new_index, false, moved.uid));
-    g_figures[new_index] = std::move(moved);
-    if (displaced.present) {
-        displaced.pad = old_pad;
-        events.push_back(FigureEvent(old_pad, old_index, false, displaced.uid));
-        g_figures[old_index] = std::move(displaced);
-    }
-    SavePortalStateLocked();
+    runtime::discord_rpc::NotifyStateChanged();
     return events;
 }
 
@@ -628,15 +644,20 @@ void LedSnapshot(u8 out[kLedSnapshotBytes]) {
 }
 
 std::optional<Packet> RemoveFigure(int pad) {
-    std::lock_guard lock(g_mutex);
-    if (pad < 1 || pad > kPadCount || !g_figures[pad].present) {
-        return std::nullopt;
+    std::optional<Packet> ev;
+    {
+        std::lock_guard lock(g_mutex);
+        if (pad < 1 || pad > kPadCount || !g_figures[pad].present) {
+            return std::nullopt;
+        }
+        Figure& figure = g_figures[pad];
+        figure.present = false;
+        ++g_stats.figures_removed;
+        SavePortalStateLocked();
+        ev = FigureEvent(figure.pad, pad, true, figure.uid);
     }
-    Figure& figure = g_figures[pad];
-    figure.present = false;
-    ++g_stats.figures_removed;
-    SavePortalStateLocked();
-    return FigureEvent(figure.pad, pad, true, figure.uid);
+    runtime::discord_rpc::NotifyStateChanged();
+    return ev;
 }
 
 std::optional<Packet> HandleCommand(const u8* command, u32 length) {
@@ -901,6 +922,7 @@ void LoadPortalState(const std::filesystem::path& path) {
                 }
                 pos = obj_close + 1;
             }
+            runtime::discord_rpc::NotifyStateChanged();
             return;
         }
     }
@@ -945,6 +967,7 @@ void LoadPortalState(const std::filesystem::path& path) {
         f.path.clear();
         log::Tagged("PORTAL", "Restored legacy figure in pad %d (id %u)", pad, id);
     }
+    runtime::discord_rpc::NotifyStateChanged();
 }
 
 } // namespace hle::toypad

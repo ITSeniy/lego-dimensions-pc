@@ -44,9 +44,16 @@
 #include "hle/trophy_manager.h"
 #include "hle/trophy_popup.h"
 #include "runtime/crash_handler.h"
+#include "runtime/discord_rpc.h"
 #include "runtime/multiplayer.h"
 #include "runtime/mp_net.h"
 #include "runtime/orbis_tls.h"
+
+// Hint NVIDIA Optimus / AMD Switchable Graphics laptops to prefer the discrete GPU.
+extern "C" {
+__declspec(dllexport) unsigned long NvOptimusEnablement = 0x00000001;
+__declspec(dllexport) int AmdPowerXpressRequestHighPerformance = 1;
+}
 
 namespace hle {
 void ResetUserServiceEvents();
@@ -227,6 +234,7 @@ struct EntryParams {
 // Segundo argumento do entry point: o crt0 chama isto se main() retornar.
 HLE_SYSV_ABI void ProgramExit() {
     std::printf("\nProgram called the exit handler passed in RSI. Exiting.\n");
+    runtime::discord_rpc::Stop();
     hle::toypad::SavePortalState();
     if (!toypad_proc::IsExeRunning(L"LegoDimensionsLauncher.exe")) {
         toypad_proc::CloseAll();
@@ -1459,6 +1467,7 @@ int main(int argc, char** argv) {
     std::filesystem::path frame_dump_dir;
     bool window = true;
     bool prewarm_only = false;
+    bool no_discord_rpc = false;
     std::string saves_dir_name = "savedata0";
     std::string cli_upscaler;
     std::string cli_aa;
@@ -1476,6 +1485,8 @@ int main(int argc, char** argv) {
             mods_cache = WideArg(i + 1, argv[i + 1]), ++i; // Fase 64: saida do tools/setup/mods.py (padrao: assets\mods_cache)
         } else if (!std::strcmp(argv[i], "--no-mods")) {
             mods_cache = "-"; // Fase 64: nenhum mod
+        } else if (!std::strcmp(argv[i], "--no-discord-rpc")) {
+            no_discord_rpc = true;
         } else if (!std::strcmp(argv[i], "--root") && i + 1 < argc) {
             ++i; // Fase 49: lido antes, em FindRoot
         } else if (!std::strcmp(argv[i], "--verbose-hle")) {
@@ -1867,6 +1878,12 @@ int main(int argc, char** argv) {
 #else
         _exit(0);
 #endif
+    }
+    if (!selftest && !prewarm_only) {
+        runtime::discord_rpc::Start(root);
+        if (no_discord_rpc) {
+            runtime::discord_rpc::SetEnabled(false);
+        }
     }
 
     if (lang::Pt()) {

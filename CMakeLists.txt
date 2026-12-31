@@ -89,6 +89,7 @@ add_executable(lego_dimensions
     src/runtime/hwmon.cpp
     src/runtime/perf_profiler.cpp
     src/runtime/gpu_profiler.cpp
+    src/runtime/discord_rpc.cpp
     src/hle/hle_log.cpp
     src/hle/hle_perf.cpp
     src/hle/overrides/hle_override.cpp

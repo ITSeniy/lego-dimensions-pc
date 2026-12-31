@@ -203,10 +203,33 @@ std::vector<unsigned char> Chime(std::initializer_list<std::pair<float, float>> 
 // mp3 (ou wav) por MCI numa thread propria: abre, toca ate o fim e fecha
 #ifdef _WIN32
 void PlayMci(const std::filesystem::path& path) {
+    std::wstring raw = path.wstring();
+    if (raw.empty()) {
+        return;
+    }
+    // Prefer WinMM PlaySoundW directly for .wav files (avoids MCI command-string parsing altogether).
+    std::wstring ext = path.extension().wstring();
+    for (wchar_t& c : ext) {
+        if (c >= L'A' && c <= L'Z') c = static_cast<wchar_t>(c - L'A' + L'a');
+    }
+    if (ext == L".wav") {
+        PlaySoundW(raw.c_str(), nullptr, SND_FILENAME | SND_ASYNC | SND_NODEFAULT);
+        return;
+    }
+    // For non-WAV (e.g. MP3), resolve short 8.3 path when available and reject quotes/control chars to
+    // prevent MCI command-string injection or parsing failures.
+    wchar_t short_buf[MAX_PATH] = {};
+    const DWORD n = GetShortPathNameW(raw.c_str(), short_buf, MAX_PATH);
+    std::wstring safe = (n > 0 && n < MAX_PATH) ? std::wstring(short_buf, n) : raw;
+    for (wchar_t c : safe) {
+        if (c == L'"' || c == L'\r' || c == L'\n' || c == L'\0') {
+            return;
+        }
+    }
     static std::atomic<int> s_counter{0};
     const std::wstring alias = L"ld_trophy_" + std::to_wstring(++s_counter);
-    std::thread([path, alias] {
-        const std::wstring open = L"open \"" + path.wstring() + L"\" type mpegvideo alias " + alias;
+    std::thread([safe, alias] {
+        const std::wstring open = L"open \"" + safe + L"\" type mpegvideo alias " + alias;
         if (mciSendStringW(open.c_str(), nullptr, 0, nullptr) == 0) {
             mciSendStringW((L"play " + alias + L" wait").c_str(), nullptr, 0, nullptr);
             mciSendStringW((L"close " + alias).c_str(), nullptr, 0, nullptr);

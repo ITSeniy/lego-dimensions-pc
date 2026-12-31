@@ -388,6 +388,8 @@ void InstallCrashHandler() {
     });
 }
 
+std::mutex g_suspend_mutex;
+
 GuestThread* RegisterCurrentThread(const char* name) {
     auto* t = new GuestThread;
     std::snprintf(t->name, sizeof(t->name), "%s", name && *name ? name : "unnamed");
@@ -398,6 +400,22 @@ GuestThread* RegisterCurrentThread(const char* name) {
     std::lock_guard lock(g_threads_mutex);
     g_threads.push_back(t);
     return t;
+}
+
+void UnregisterThread(GuestThread* thread) {
+    if (!thread) {
+        return;
+    }
+    thread->finished.store(true);
+    HANDLE h = nullptr;
+    {
+        std::lock_guard suspend_lock(g_suspend_mutex);
+        h = thread->handle;
+        thread->handle = nullptr;
+    }
+    if (h) {
+        CloseHandle(h);
+    }
 }
 
 GuestThread* CurrentThread() {
@@ -455,11 +473,13 @@ GuardedReadScope::~GuardedReadScope() {
 namespace {
 
 std::once_flag g_symbols_once;
+std::mutex g_sym_mutex; // DbgHelp (SymInitialize / SymFromAddr) is not thread-safe.
 u64 g_host_base = 0, g_host_end = 0;
 
 // Nome da funcao de um endereco do proprio executavel ou de uma DLL do sistema (pelo PDB /
 // tabela de exportacao). Chamar so com as threads do jogo rodando.
 std::string HostSymbol(u64 address) {
+    std::lock_guard sym_lock(g_sym_mutex);
     std::call_once(g_symbols_once, [] {
         SymSetOptions(SYMOPT_UNDNAME | SYMOPT_DEFERRED_LOADS);
         SymInitialize(GetCurrentProcess(), nullptr, TRUE);
@@ -527,29 +547,44 @@ void SampleThreads(double seconds, const char* reason) {
     }
     const auto end = std::chrono::steady_clock::now() + std::chrono::duration<double>(seconds);
     u32 rounds = 0;
+    u64 stack_buf[512]; // 4 KiB pre-allocated stack copy (zero syscalls/heap while target is suspended)
     while (std::chrono::steady_clock::now() < end) {
         ++rounds;
         for (Track& track : tracks) {
             Sample sample{0, 0, 0, track.thread->waiting.load()};
-            if (!sample.waiting && SuspendThread(track.thread->handle) != static_cast<DWORD>(-1)) {
-                CONTEXT context;
-                context.ContextFlags = CONTEXT_CONTROL;
-                if (GetThreadContext(track.thread->handle, &context)) {
-                    sample.rip = context.Rip;
-                    for (u64 addr = context.Rsp; addr < context.Rsp + 0x1000 && (!sample.host_frame || !sample.guest_frame);
-                         addr += 8) {
-                        if (!IsReadable(addr, 8)) {
-                            break;
+            if (!sample.waiting) {
+                size_t copied = 0;
+                {
+                    std::lock_guard suspend_lock(g_suspend_mutex);
+                    HANDLE h = track.thread->handle;
+                    if (h && !track.thread->finished.load() && SuspendThread(h) != static_cast<DWORD>(-1)) {
+                        CONTEXT context;
+                        context.ContextFlags = CONTEXT_CONTROL;
+                        if (GetThreadContext(h, &context)) {
+                            sample.rip = context.Rip;
+                            if (platform::GuardedMemcpy(stack_buf, reinterpret_cast<const void*>(context.Rsp), sizeof(stack_buf))) {
+                                copied = 512;
+                            } else {
+                                // Partial page-safe copy up to the first unmapped boundary.
+                                for (size_t k = 0; k < 512; ++k) {
+                                    if (!platform::GuardedMemcpy(&stack_buf[k], reinterpret_cast<const void*>(context.Rsp + k * 8), 8)) {
+                                        break;
+                                    }
+                                    copied = k + 1;
+                                }
+                            }
                         }
-                        const u64 value = *reinterpret_cast<const u64*>(addr);
-                        if (!sample.guest_frame && InImage(value)) {
-                            sample.guest_frame = value;
-                        } else if (!sample.host_frame && !sample.guest_frame && value >= g_host_base && value < g_host_end) {
-                            sample.host_frame = value; // so vale se vier antes do primeiro endereco do eboot
-                        }
+                        ResumeThread(h);
                     }
                 }
-                ResumeThread(track.thread->handle);
+                for (size_t k = 0; k < copied && (!sample.host_frame || !sample.guest_frame); ++k) {
+                    const u64 value = stack_buf[k];
+                    if (!sample.guest_frame && InImage(value)) {
+                        sample.guest_frame = value;
+                    } else if (!sample.host_frame && !sample.guest_frame && value >= g_host_base && value < g_host_end) {
+                        sample.host_frame = value; // so vale se vier antes do primeiro endereco do eboot
+                    }
+                }
             }
             track.samples.push_back(sample);
         }
@@ -665,16 +700,26 @@ void ProfileThreadDeep(const char* thread_name, double seconds, const char* reas
         ++rounds;
         if (target->waiting.load()) {
             ++waiting;
-        } else if (SuspendThread(target->handle) != static_cast<DWORD>(-1)) {
-            CONTEXT context{};
-            context.ContextFlags = CONTEXT_FULL;
+        } else {
             u64 frames[64];
             u32 count = 0;
-            if (GetThreadContext(target->handle, &context)) {
-                count = UnwindHostStack(&context, frames, 64);
+            bool captured = false;
+            {
+                std::lock_guard suspend_lock(g_suspend_mutex);
+                HANDLE h = target->handle;
+                if (h && !target->finished.load() && SuspendThread(h) != static_cast<DWORD>(-1)) {
+                    CONTEXT context{};
+                    context.ContextFlags = CONTEXT_FULL;
+                    if (GetThreadContext(h, &context)) {
+                        count = UnwindHostStack(&context, frames, 64);
+                    }
+                    ResumeThread(h);
+                    captured = true;
+                }
             }
-            ResumeThread(target->handle);
-            stacks.emplace_back(frames, frames + count);
+            if (captured) {
+                stacks.emplace_back(frames, frames + count);
+            }
         }
         Sleep(1);
     }
@@ -755,12 +800,14 @@ void DumpStallStacks(const char* reason) {
     }
     for (Snapshot& shot : shots) {
         shot.waiting = shot.thread->waiting.load();
-        if (SuspendThread(shot.thread->handle) == static_cast<DWORD>(-1)) {
+        std::lock_guard suspend_lock(g_suspend_mutex);
+        HANDLE h = shot.thread->handle;
+        if (!h || shot.thread->finished.load() || SuspendThread(h) == static_cast<DWORD>(-1)) {
             continue;
         }
         CONTEXT context{};
         context.ContextFlags = CONTEXT_FULL;
-        if (GetThreadContext(shot.thread->handle, &context)) {
+        if (GetThreadContext(h, &context)) {
             if (InImage(context.Rip)) {
                 shot.guest_rip = context.Rip;
             } else {
@@ -770,7 +817,7 @@ void DumpStallStacks(const char* reason) {
                 }
             }
         }
-        ResumeThread(shot.thread->handle);
+        ResumeThread(h);
     }
     std::printf("[STALL-STACKS] %s\n", reason);
     for (const Snapshot& shot : shots) {
@@ -811,29 +858,42 @@ void DumpAllThreads(const char* reason) {
             }
         }
     }
-    // Cada thread fica suspensa so o tempo de copiar contexto e pilha: imprimir com uma thread
-    // suspensa travaria se ela estivesse segurando o lock do stdout.
+    // Copy up to 16 KiB of stack bytes while suspended (zero heap/VirtualQuery calls under SuspendThread),
+    // then immediately ResumeThread and scan the copied buffer safely.
+    std::vector<u64> stack_buf(2048);
     for (auto& s : snaps) {
         s.context.ContextFlags = CONTEXT_FULL;
-        // Nada de alocar com a thread suspensa: se ela estiver dentro do heap, o push_back abaixo
-        // esperaria para sempre pelo lock dela (o travamento na saida visto na Fase 21).
         s.returns.reserve(8);
-        if (SuspendThread(s.thread->handle) == static_cast<DWORD>(-1)) {
-            continue;
-        }
-        s.ok = GetThreadContext(s.thread->handle, &s.context) != 0;
-        if (s.ok) {
-            for (u64 addr = s.context.Rsp; s.returns.size() < 8 && addr < s.context.Rsp + 0x4000; addr += 8) {
-                if (!IsReadable(addr, 8)) {
-                    break;
+        size_t copied = 0;
+        {
+            std::lock_guard suspend_lock(g_suspend_mutex);
+            HANDLE h = s.thread->handle;
+            if (!h || s.thread->finished.load() || SuspendThread(h) == static_cast<DWORD>(-1)) {
+                continue;
+            }
+            s.ok = GetThreadContext(h, &s.context) != 0;
+            if (s.ok) {
+                if (platform::GuardedMemcpy(stack_buf.data(), reinterpret_cast<const void*>(s.context.Rsp), stack_buf.size() * sizeof(u64))) {
+                    copied = stack_buf.size();
+                } else {
+                    for (size_t k = 0; k < stack_buf.size(); ++k) {
+                        if (!platform::GuardedMemcpy(&stack_buf[k], reinterpret_cast<const void*>(s.context.Rsp + k * 8), 8)) {
+                            break;
+                        }
+                        copied = k + 1;
+                    }
                 }
-                const u64 value = *reinterpret_cast<const u64*>(addr);
+            }
+            ResumeThread(h);
+        }
+        if (s.ok) {
+            for (size_t k = 0; k < copied && s.returns.size() < 8; ++k) {
+                const u64 value = stack_buf[k];
                 if (InImage(value)) {
                     s.returns.push_back(value);
                 }
             }
         }
-        ResumeThread(s.thread->handle);
     }
 
     std::printf("\n======================== %s ========================\n", reason);
@@ -1330,6 +1390,12 @@ GuestThread* RegisterCurrentThread(const char* name) {
     std::lock_guard lock(g_threads_mutex);
     g_threads.push_back(t);
     return t;
+}
+
+void UnregisterThread(GuestThread* thread) {
+    if (thread) {
+        thread->finished.store(true);
+    }
 }
 
 GuestThread* CurrentThread() { return t_current; }

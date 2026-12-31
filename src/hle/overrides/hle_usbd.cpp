@@ -24,6 +24,7 @@
 #include <optional>
 #include <string>
 #include <thread>
+#include <vector>
 
 #include "hle/overrides/hle_override.h"
 #include "hle/overrides/hle_toypad.h"
@@ -138,6 +139,7 @@ std::deque<toypad::Packet> g_responses;  // respostas do portal ainda sem leitur
 // de comando pendente (como no portal emulado do Cemu): o jogo recebe a resposta do que acabou de pedir
 // antes de um aviso, e nenhum aviso fica no lugar de uma resposta.
 std::deque<toypad::Packet> g_events;
+std::vector<Transfer*> g_allocated_transfers;
 u64 g_reads_completed = 0;
 
 // Entrega uma resposta do portal a uma leitura. Chamar com g_mutex travado.
@@ -163,6 +165,10 @@ HLE_IMPL(void, sceUsbdExit) {
     g_pending_reads.clear();
     g_responses.clear();
     g_events.clear();
+    for (Transfer* t : g_allocated_transfers) {
+        delete t;
+    }
+    g_allocated_transfers.clear();
 }
 HLE_OVERRIDE(sceUsbdExit);
 
@@ -275,7 +281,10 @@ HLE_OVERRIDE(sceUsbdGetMaxPacketSize);
 
 HLE_IMPL(Transfer*, sceUsbdAllocTransfer, int iso_packets) {
     HLE_QUIET("%d", iso_packets);
-    return new Transfer{};
+    auto* t = new Transfer{};
+    std::lock_guard lock(g_mutex);
+    g_allocated_transfers.push_back(t);
+    return t;
 }
 HLE_OVERRIDE(sceUsbdAllocTransfer);
 

@@ -615,7 +615,7 @@ thread_local HostThread* t_self = nullptr;
 void FinishThread(HostThread* thread, void* result) {
     thread->result = result;
     if (thread->registry) {
-        thread->registry->finished.store(true);
+        runtime::UnregisterThread(thread->registry);
     }
     runtime::ReleaseTlsForCurrentThread();
 }

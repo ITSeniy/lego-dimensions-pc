@@ -85,6 +85,7 @@ std::thread g_run_thread;
 std::atomic<bool> g_run_active{false};
 std::mutex g_handle_mutex;
 #ifdef _WIN32
+std::mutex g_ws_send_mutex; // serializes WinHttpWebSocketSend against CloseTrackedWs (lock order: g_ws_send_mutex -> g_handle_mutex)
 HINTERNET g_live_request = nullptr; // g_handle_mutex
 HINTERNET g_live_ws = nullptr;      // g_handle_mutex
 
@@ -101,6 +102,11 @@ void CloseTracked(HINTERNET* slot) {
         *slot = nullptr;
     }
     if (handle) WinHttpCloseHandle(handle);
+}
+
+void CloseTrackedWs() {
+    std::lock_guard send_lock(g_ws_send_mutex);
+    CloseTracked(&g_live_ws);
 }
 #else
 int g_live_tcp_fd = -1; // g_handle_mutex
@@ -142,7 +148,8 @@ struct Link {
 };
 std::map<int, Link> g_links; // g_mutex
 std::atomic<bool> g_p2p_on{true};
-SocketFd g_udp = kInvalidSocket;
+std::mutex g_udp_mutex;
+std::atomic<SocketFd> g_udp{kInvalidSocket};
 std::thread g_udp_thread;
 std::atomic<bool> g_udp_run{false};
 unsigned long long g_token = 0;
@@ -153,13 +160,13 @@ unsigned char g_stun_tx[12] = {};
 std::atomic<bool> g_announce_now{false};
 double g_last_announce = -100, g_last_stun = -100, g_last_announce_reply = -100;
 int g_stun_tries = 0;
-unsigned g_udp_seq = 0;
+std::atomic<unsigned> g_udp_seq{0};
 
 // ---- Fase 83: painel da rede (estilo Radmin VPN): diagnostico da NAT, chat, teste de ping, quem saiu ----
 std::string g_stun_seen[2];               // endereco que cada servidor STUN viu (g_mutex)
 double g_p2p_open_time = 0;               // quando o socket abriu (para dar o veredito da NAT)
 std::deque<ChatLine> g_chat;              // g_mutex
-unsigned g_chat_seq = 0;
+std::atomic<unsigned> g_chat_seq{0};
 std::map<int, PingResult> g_pings;        // g_mutex
 std::map<int, std::pair<std::string, double>> g_left; // quem saiu: nome, quando (g_mutex)
 unsigned g_ping_seq = 0;
@@ -261,8 +268,10 @@ std::string Hex(unsigned long long v) {
 }
 
 void SendUdp(const sockaddr_in& to, const std::string& data) {
-    if (g_udp == kInvalidSocket) return;
-    sendto(g_udp, data.data(), static_cast<int>(data.size()), 0, reinterpret_cast<const sockaddr*>(&to), sizeof(to));
+    std::lock_guard lock(g_udp_mutex);
+    const SocketFd fd = g_udp.load(std::memory_order_relaxed);
+    if (fd == kInvalidSocket) return;
+    sendto(fd, data.data(), static_cast<int>(data.size()), 0, reinterpret_cast<const sockaddr*>(&to), sizeof(to));
 }
 
 std::string Packet(char kind, const std::string& tail) {
@@ -273,7 +282,11 @@ std::string Packet(char kind, const std::string& tail) {
 void RebuildCandidates() {
     sockaddr_in bound{};
     SockLen len = sizeof(bound);
-    if (g_udp == kInvalidSocket || getsockname(g_udp, reinterpret_cast<sockaddr*>(&bound), &len) != 0) return;
+    {
+        std::lock_guard udp_lock(g_udp_mutex);
+        const SocketFd fd = g_udp.load(std::memory_order_relaxed);
+        if (fd == kInvalidSocket || getsockname(fd, reinterpret_cast<sockaddr*>(&bound), &len) != 0) return;
+    }
     const uint16_t port = bound.sin_port;
     std::vector<std::string> list;
     if (!g_public_ep.empty()) list.push_back(g_public_ep);
@@ -322,12 +335,15 @@ void RebuildCandidates() {
 }
 
 void SendStun() {
-    if (g_stun_servers.empty() || g_udp == kInvalidSocket) return;
+    if (g_stun_servers.empty()) return;
+    std::lock_guard lock(g_udp_mutex);
+    const SocketFd fd = g_udp.load(std::memory_order_relaxed);
+    if (fd == kInvalidSocket) return;
     unsigned char req[20] = {0x00, 0x01, 0x00, 0x00, 0x21, 0x12, 0xA4, 0x42};
     std::memcpy(req + 8, g_stun_tx, 12);
     ++g_stun_tries;
     for (const sockaddr_in& to : g_stun_servers) {
-        sendto(g_udp, reinterpret_cast<const char*>(req), sizeof(req), 0, reinterpret_cast<const sockaddr*>(&to), sizeof(to));
+        sendto(fd, reinterpret_cast<const char*>(req), sizeof(req), 0, reinterpret_cast<const sockaddr*>(&to), sizeof(to));
     }
 }
 
@@ -438,14 +454,16 @@ void HandleUdp(const char* data, int n, const sockaddr_in& from) {
 void UdpReceiver() {
     char buffer[2048];
     while (g_udp_run) {
+        const SocketFd fd = g_udp.load(std::memory_order_relaxed);
+        if (fd == kInvalidSocket) break;
         fd_set set;
         FD_ZERO(&set);
-        FD_SET(g_udp, &set);
+        FD_SET(fd, &set);
         timeval tv{0, 100000};
-        if (select(static_cast<int>(g_udp) + 1, &set, nullptr, nullptr, &tv) <= 0) continue;
+        if (select(static_cast<int>(fd) + 1, &set, nullptr, nullptr, &tv) <= 0) continue;
         sockaddr_in from{};
         SockLen from_len = sizeof(from);
-        const int n = static_cast<int>(recvfrom(g_udp, buffer, sizeof(buffer), 0, reinterpret_cast<sockaddr*>(&from), &from_len));
+        const int n = static_cast<int>(recvfrom(fd, buffer, sizeof(buffer), 0, reinterpret_cast<sockaddr*>(&from), &from_len));
         if (n > 0 && from.sin_family == AF_INET) HandleUdp(buffer, n, from);
     }
 }
@@ -466,24 +484,28 @@ void P2POpen() {
         g_token = (static_cast<unsigned long long>(rd()) << 32) ^ rd() ^ ticks;
         if (!g_token) g_token = 1;
     }
-    g_udp = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
-    if (g_udp == kInvalidSocket) {
+    const SocketFd fd = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+    if (fd == kInvalidSocket) {
         std::printf("[MP] P2P indisponivel (socket UDP); tudo vai pelo servidor\n");
         return;
     }
 #ifdef _WIN32
     BOOL no_reset = FALSE;
     DWORD ignored = 0;
-    WSAIoctl(g_udp, _WSAIOW(IOC_VENDOR, 12), &no_reset, sizeof(no_reset), nullptr, 0, &ignored, nullptr, nullptr);
+    WSAIoctl(fd, _WSAIOW(IOC_VENDOR, 12), &no_reset, sizeof(no_reset), nullptr, 0, &ignored, nullptr, nullptr);
 #endif
     sockaddr_in any{};
     any.sin_family = AF_INET;
     any.sin_addr.s_addr = htonl(INADDR_ANY);
     const char* port_env = std::getenv("LD_MP_P2P_PORT");
     any.sin_port = htons(static_cast<uint16_t>(port_env ? std::atoi(port_env) : 0));
-    if (bind(g_udp, reinterpret_cast<sockaddr*>(&any), sizeof(any)) != 0) {
+    if (bind(fd, reinterpret_cast<sockaddr*>(&any), sizeof(any)) != 0) {
         any.sin_port = 0;
-        bind(g_udp, reinterpret_cast<sockaddr*>(&any), sizeof(any));
+        bind(fd, reinterpret_cast<sockaddr*>(&any), sizeof(any));
+    }
+    {
+        std::lock_guard udp_lock(g_udp_mutex);
+        g_udp.store(fd, std::memory_order_release);
     }
     std::random_device rd;
     for (unsigned char& c : g_stun_tx) c = static_cast<unsigned char>(rd());
@@ -515,12 +537,16 @@ void P2POpen() {
 void P2PClose() {
     g_udp_run = false;
     if (g_udp_thread.joinable()) g_udp_thread.join();
-    if (g_udp != kInvalidSocket) CloseSocket(g_udp);
-    g_udp = kInvalidSocket;
+    SocketFd fd = kInvalidSocket;
+    {
+        std::lock_guard lock(g_udp_mutex);
+        fd = g_udp.exchange(kInvalidSocket, std::memory_order_acq_rel);
+    }
+    if (fd != kInvalidSocket) CloseSocket(fd);
 }
 
 void P2PTick(double now) {
-    if (g_udp == kInvalidSocket) return;
+    if (g_udp.load(std::memory_order_relaxed) == kInvalidSocket) return;
     bool have_public = false;
     {
         std::lock_guard lock(g_mutex);
@@ -630,7 +656,12 @@ void Handle(const std::string& msg) {
     const std::string rest = a == std::string::npos ? std::string() : msg.substr(a + 1);
     if (kind == "w") {
         g_self = std::atoi(rest.c_str());
-        SetStatus("conectado na sala " + g_room + " (id " + std::to_string(g_self.load()) + ")");
+        std::string room;
+        {
+            std::lock_guard lock(g_mutex);
+            room = g_room;
+        }
+        SetStatus("conectado na sala " + room + " (id " + std::to_string(g_self.load()) + ")");
         g_announce_now = true;
         return;
     }
@@ -729,6 +760,11 @@ void Handle(const std::string& msg) {
 
 #ifdef _WIN32
 bool SendText(HINTERNET ws, const std::string& text) {
+    std::lock_guard send_lock(g_ws_send_mutex);
+    {
+        std::lock_guard handle_lock(g_handle_mutex);
+        if (g_live_ws != ws) return false;
+    }
     return WinHttpWebSocketSend(ws, WINHTTP_WEB_SOCKET_UTF8_MESSAGE_BUFFER_TYPE, const_cast<char*>(text.data()),
                                 static_cast<DWORD>(text.size())) == NO_ERROR;
 }
@@ -754,15 +790,24 @@ void Receiver(HINTERNET ws, std::atomic<bool>* alive) {
 }
 
 void Session(HINTERNET session) {
-    const std::wstring whost = Widen(g_url.host);
-    const std::wstring wpath = Widen(g_url.path);
-    HINTERNET connect = WinHttpConnect(session, whost.c_str(), g_url.port, 0);
+    Url url;
+    std::string room, name, password;
+    {
+        std::lock_guard lock(g_mutex);
+        url = g_url;
+        room = g_room;
+        name = g_name;
+        password = g_password;
+    }
+    const std::wstring whost = Widen(url.host);
+    const std::wstring wpath = Widen(url.path);
+    HINTERNET connect = WinHttpConnect(session, whost.c_str(), url.port, 0);
     if (!connect) {
         SetStatus("sem conexao com o servidor");
         return;
     }
     HINTERNET request = WinHttpOpenRequest(connect, L"GET", wpath.c_str(), nullptr, WINHTTP_NO_REFERER,
-                                           WINHTTP_DEFAULT_ACCEPT_TYPES, g_url.secure ? WINHTTP_FLAG_SECURE : 0);
+                                           WINHTTP_DEFAULT_ACCEPT_TYPES, url.secure ? WINHTTP_FLAG_SECURE : 0);
     HINTERNET ws = nullptr;
     TrackHandle(&g_live_request, request);
     if (g_stop) CloseTracked(&g_live_request);
@@ -783,17 +828,17 @@ void Session(HINTERNET session) {
     CloseTracked(&g_live_request);
     if (ws) {
         TrackHandle(&g_live_ws, ws);
-        if (g_stop) CloseTracked(&g_live_ws);
+        if (g_stop) CloseTrackedWs();
     }
     if (!ws || g_stop) {
-        CloseTracked(&g_live_ws);
+        CloseTrackedWs();
         WinHttpCloseHandle(connect);
         return;
     }
-    SetStatus("entrando na sala " + g_room + "...");
+    SetStatus("entrando na sala " + room + "...");
     g_end_session = false;
     g_in_session = true;
-    SendText(ws, "j|" + g_room + "|" + g_name + "|" + std::to_string(kProtocol) + "|" + g_password);
+    SendText(ws, "j|" + room + "|" + name + "|" + std::to_string(kProtocol) + "|" + password);
     std::atomic<bool> alive{true};
     std::thread receiver(Receiver, ws, &alive);
     auto last_keepalive = std::chrono::steady_clock::now();
@@ -839,14 +884,19 @@ void Session(HINTERNET session) {
         std::this_thread::sleep_for(std::chrono::milliseconds(33));
     }
     {
-        std::lock_guard lock(g_handle_mutex);
-        if (g_live_ws == ws) {
-            SendText(ws, "q");
+        std::lock_guard send_lock(g_ws_send_mutex);
+        bool live = false;
+        {
+            std::lock_guard lock(g_handle_mutex);
+            live = (g_live_ws == ws);
+        }
+        if (live) {
+            WinHttpWebSocketSend(ws, WINHTTP_WEB_SOCKET_UTF8_MESSAGE_BUFFER_TYPE, const_cast<char*>("q"), 1);
             WinHttpWebSocketClose(ws, WINHTTP_WEB_SOCKET_SUCCESS_CLOSE_STATUS, nullptr, 0);
         }
     }
     g_in_session = false;
-    CloseTracked(&g_live_ws);
+    CloseTrackedWs();
     receiver.join();
     WinHttpCloseHandle(connect);
     g_self = 0;
@@ -1245,16 +1295,25 @@ private:
 };
 
 void SessionLinux() {
+    Url url;
+    std::string room, name, password;
+    {
+        std::lock_guard lock(g_mutex);
+        url = g_url;
+        room = g_room;
+        name = g_name;
+        password = g_password;
+    }
     LinuxWs ws;
     std::string err;
-    if (!ws.Connect(g_url, &err)) {
+    if (!ws.Connect(url, &err)) {
         if (!err.empty()) SetStatus(err);
         return;
     }
-    SetStatus("entrando na sala " + g_room + "...");
+    SetStatus("entrando na sala " + room + "...");
     g_end_session = false;
     g_in_session = true;
-    ws.SendText("j|" + g_room + "|" + g_name + "|" + std::to_string(kProtocol) + "|" + g_password);
+    ws.SendText("j|" + room + "|" + name + "|" + std::to_string(kProtocol) + "|" + password);
 
     std::atomic<bool> alive{true};
     std::thread receiver([&] {
@@ -1367,19 +1426,16 @@ bool Start(const std::string& url, const std::string& room, const std::string& n
         SetStatus("a conexao anterior ainda esta fechando; tente de novo em alguns segundos");
         return false;
     }
-    if (!ParseUrl(url, &g_url) || room.empty()) {
+    Url parsed;
+    if (!ParseUrl(url, &parsed) || room.empty()) {
         return false;
     }
-    g_room = Clean(room, 32);
-    g_name = Clean(name.empty() ? std::string("Jogador") : name, 24);
-    g_password = Clean(password, 64);
-    g_stop = false;
-    g_started = true;
-    g_self = 0;
-    g_owner = 0;
-    g_rtt_ms = 0;
     {
         std::lock_guard lock(g_mutex);
+        g_url = parsed;
+        g_room = Clean(room, 32);
+        g_name = Clean(name.empty() ? std::string("Jogador") : name, 24);
+        g_password = Clean(password, 64);
         g_refused.clear();
         g_peers.clear();
         g_links.clear();
@@ -1387,6 +1443,11 @@ bool Start(const std::string& url, const std::string& room, const std::string& n
         g_left.clear();
         g_pings.clear();
     }
+    g_stop = false;
+    g_started = true;
+    g_self = 0;
+    g_owner = 0;
+    g_rtt_ms = 0;
     g_run_active = true;
     g_run_thread = std::thread(Run);
     static bool atexit_set = false;
@@ -1402,7 +1463,7 @@ void Stop() {
     for (int i = 0; i < 25 && g_in_session; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(20));
 #ifdef _WIN32
     CloseTracked(&g_live_request);
-    CloseTracked(&g_live_ws);
+    CloseTrackedWs();
 #else
     ShutdownTrackedTcpFd();
 #endif
@@ -1455,9 +1516,18 @@ std::string StatusText() {
     return g_status + (g_p2p_on ? " | P2P " + std::to_string(direct) + "/" + std::to_string(others) : " | P2P desligado");
 }
 
-std::string RoomCode() { return g_room; }
-std::string RoomPassword() { return g_password; }
-std::string SelfName() { return g_name; }
+std::string RoomCode() {
+    std::lock_guard lock(g_mutex);
+    return g_room;
+}
+std::string RoomPassword() {
+    std::lock_guard lock(g_mutex);
+    return g_password;
+}
+std::string SelfName() {
+    std::lock_guard lock(g_mutex);
+    return g_name;
+}
 int OwnerId() { return g_owner; }
 bool RoomLocked() { return g_locked; }
 
@@ -1510,13 +1580,17 @@ NetInfo GetNetInfo() {
     info.p2p_on = g_p2p_on;
     info.connected = g_self != 0;
     info.server_rtt_ms = g_rtt_ms;
-    if (g_udp == kInvalidSocket) {
-        info.nat = Nat::kUnavailable;
-        return info;
+    {
+        std::lock_guard udp_lock(g_udp_mutex);
+        const SocketFd fd = g_udp.load(std::memory_order_relaxed);
+        if (fd == kInvalidSocket) {
+            info.nat = Nat::kUnavailable;
+            return info;
+        }
+        sockaddr_in bound{};
+        SockLen len = sizeof(bound);
+        if (getsockname(fd, reinterpret_cast<sockaddr*>(&bound), &len) == 0) info.udp_port = ntohs(bound.sin_port);
     }
-    sockaddr_in bound{};
-    SockLen len = sizeof(bound);
-    if (getsockname(g_udp, reinterpret_cast<sockaddr*>(&bound), &len) == 0) info.udp_port = ntohs(bound.sin_port);
     const bool a = !g_stun_seen[0].empty(), b = !g_stun_seen[1].empty();
     const double waited = Now() - g_p2p_open_time;
     if (a && b) {
@@ -1548,7 +1622,7 @@ std::vector<ChatLine> Chat() {
     return {g_chat.begin(), g_chat.end()};
 }
 
-unsigned ChatSeq() { return g_chat_seq; }
+unsigned ChatSeq() { return g_chat_seq.load(std::memory_order_relaxed); }
 
 void PingPeer(int id) {
     std::lock_guard lock(g_mutex);

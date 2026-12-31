@@ -7,13 +7,14 @@
 #ifdef _WIN32
 #include <windows.h>
 #endif
-#include "common/platform.h"
 
 #include <Zydis/Zydis.h>
 
+#include <atomic>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <mutex>
 
 #include "hle/generated/hle_stub.h"
 
@@ -70,8 +71,11 @@ void* Hook(u64 offset, const void* replacement) {
     return trampoline;
 }
 
+std::mutex g_patch_mutex;
+
 // Remendo de bytes no codigo (o Anomaly faz alguns com o jogo ja rodando).
 void Patch(u64 offset, const char* bytes, size_t count) {
+    std::lock_guard lock(g_patch_mutex);
     u8* at = g_base + offset;
     const u64 page_start = AlignDown(reinterpret_cast<u64>(at), 0x1000);
     const u64 page_end = AlignUp(reinterpret_cast<u64>(at) + count, 0x1000);
@@ -212,18 +216,26 @@ HLE_SYSV_ABI void ImportCollection(s64* mech_collections, char* path, s64* p3, s
 
 // NuFileTree_GetFilename: so para o text.csv, desliga a remocao de nomes repetidos, para a tabela guardar um
 // indice por pacote.
-bool g_dedup_enabled = true;
+std::atomic<bool> g_dedup_enabled{true};
 
 void ToggleDedup(bool disable) {
-    if (g_dedup_enabled == !disable) {
+    const bool want_enabled = !disable;
+    if (g_dedup_enabled.load(std::memory_order_acquire) == want_enabled) {
         return;
     }
-    if (disable) {
-        PATCH(0x0004da4d5, "\x48\xE9\xC5\x00\x00\x00");
-    } else {
-        PATCH(0x0004da4d5, "\x0F\x87\xC5\x00\x00\x00");
+    std::lock_guard lock(g_patch_mutex);
+    if (g_dedup_enabled.load(std::memory_order_relaxed) == want_enabled) {
+        return;
     }
-    g_dedup_enabled = !disable;
+    const char* bytes = disable ? "\x48\xE9\xC5\x00\x00\x00" : "\x0F\x87\xC5\x00\x00\x00";
+    u8* at = g_base + 0x0004da4d5;
+    const u64 page_start = AlignDown(reinterpret_cast<u64>(at), 0x1000);
+    const u64 page_end = AlignUp(reinterpret_cast<u64>(at) + 6, 0x1000);
+    platform::ProtectPages(reinterpret_cast<void*>(page_start), page_end - page_start, true, true, true);
+    std::memcpy(at, bytes, 6);
+    platform::ProtectPages(reinterpret_cast<void*>(page_start), page_end - page_start, true, false, true);
+    platform::FlushICache(at, 6);
+    g_dedup_enabled.store(want_enabled, std::memory_order_release);
 }
 
 using GetFilenameFn = void(HLE_SYSV_ABI*)(s64, s64*, unsigned int, char);
@@ -231,7 +243,8 @@ GetFilenameFn g_get_filename = nullptr;
 
 HLE_SYSV_ABI void GetFilename(s64 file_tree, s64* built_path, unsigned int p3, char zero) {
     g_get_filename(file_tree, built_path, p3, zero);
-    ToggleDedup(std::strcmp(reinterpret_cast<char*>(*built_path), "stuff/text/text.csv") == 0);
+    const char* path = (built_path && *built_path) ? reinterpret_cast<const char*>(*built_path) : nullptr;
+    ToggleDedup(path && std::strcmp(path, "stuff/text/text.csv") == 0);
 }
 
 // ---- pacotes de mod ------------------------------------------------------------------------------------------

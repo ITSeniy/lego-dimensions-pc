@@ -15,10 +15,12 @@ extraidos, o pacote AOT, os saves - o launcher gera tudo a partir dos arquivos d
 uso (da raiz do projeto, depois de build.bat e tools/dist/build_dist.bat):
     python tools/dist/montar.py
 """
+import glob
 import importlib.util
 import os
 import shutil
 import struct
+import subprocess
 import sys
 import zipfile
 
@@ -27,9 +29,33 @@ DIST = os.path.join(ROOT, 'dist')
 NAME = 'LEGO Dimensions PC'
 STAGE = os.path.join(DIST, NAME)
 PYTHON = os.path.dirname(sys.executable)
-REDIST = r'C:\Program Files\Microsoft Visual Studio\18\Community\VC\Redist\MSVC\14.51.36231\x64\Microsoft.VC145.CRT'
-if not os.path.isdir(REDIST):
-    REDIST = r'C:\Windows\System32'
+
+
+def find_vc_redist():
+    candidates = []
+    env_dir = os.environ.get('VCToolsRedistDir')
+    if env_dir and os.path.isdir(env_dir):
+        candidates.extend(sorted(glob.glob(os.path.join(env_dir, 'x64', 'Microsoft.VC*.CRT')), reverse=True))
+    vswhere = os.path.join(os.environ.get('ProgramFiles(x86)', r'C:\Program Files (x86)'),
+                           'Microsoft Visual Studio', 'Installer', 'vswhere.exe')
+    if os.path.isfile(vswhere):
+        try:
+            vs_root = subprocess.check_output(
+                [vswhere, '-latest', '-products', '*', '-property', 'installationPath'],
+                text=True, stderr=subprocess.DEVNULL, timeout=5
+            ).strip()
+            if vs_root:
+                pattern = os.path.join(vs_root, 'VC', 'Redist', 'MSVC', '*', 'x64', 'Microsoft.VC*.CRT')
+                candidates.extend(sorted(glob.glob(pattern), reverse=True))
+        except Exception:
+            pass
+    for d in candidates:
+        if os.path.isdir(d) and os.path.isfile(os.path.join(d, 'msvcp140.dll')):
+            return d
+    return r'C:\Windows\System32'
+
+
+REDIST = find_vc_redist()
 VC_DLLS = ['msvcp140.dll', 'vcruntime140.dll', 'vcruntime140_1.dll']
 MAGIC = b'LDPCPAY1'
 HOME = os.path.expanduser('~').lower()  # pasta do usuario que monta: nao pode aparecer nos textos distribuidos

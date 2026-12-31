@@ -728,6 +728,16 @@ struct DialogUi {
     bool finished = false, canceled = false;
     u32 last_buttons = ~0u; // botoes do controle na leitura anterior (~0 = ainda nao leu)
     int confirm_armed = 0;  // 1 = X apertado, 2 = O apertado: fecha quando o botao soltar
+#ifdef _WIN32
+    HFONT font_big = nullptr;
+    HFONT font_normal = nullptr;
+    HFONT font_small = nullptr;
+    ~DialogUi() {
+        if (font_big) DeleteObject(font_big);
+        if (font_normal) DeleteObject(font_normal);
+        if (font_small) DeleteObject(font_small);
+    }
+#endif
 };
 bool g_save_ui_enabled = true; // --no-save-ui
 std::string g_dialog_choice;
@@ -873,9 +883,14 @@ LRESULT CALLBACK SaveDialogProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lpara
         FillRect(dc, &client, background);
         DeleteObject(background);
         SetBkMode(dc, TRANSPARENT);
-        HFONT big = CreateFontW(30, 0, 0, 0, FW_SEMIBOLD, 0, 0, 0, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, L"Segoe UI");
-        HFONT normal = CreateFontW(22, 0, 0, 0, FW_SEMIBOLD, 0, 0, 0, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, L"Segoe UI");
-        HFONT small = CreateFontW(17, 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, L"Segoe UI");
+        if (!ui->font_big) {
+            ui->font_big = CreateFontW(30, 0, 0, 0, FW_SEMIBOLD, 0, 0, 0, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, L"Segoe UI");
+            ui->font_normal = CreateFontW(22, 0, 0, 0, FW_SEMIBOLD, 0, 0, 0, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, L"Segoe UI");
+            ui->font_small = CreateFontW(17, 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, L"Segoe UI");
+        }
+        HFONT big = ui->font_big;
+        HFONT normal = ui->font_normal;
+        HFONT small = ui->font_small;
         HGDIOBJ old = SelectObject(dc, big);
         SetTextColor(dc, RGB(255, 255, 255));
         RECT header{24, 16, client.right - 24, kHeaderHeight};
@@ -907,9 +922,6 @@ LRESULT CALLBACK SaveDialogProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lpara
                           L"D-pad / arrows: choose      X / Enter: confirm      O / Esc: back"), -1, &footer,
                   DT_LEFT | DT_SINGLELINE | DT_VCENTER);
         SelectObject(dc, old);
-        DeleteObject(big);
-        DeleteObject(normal);
-        DeleteObject(small);
         EndPaint(hwnd, &ps);
         return 0;
     }

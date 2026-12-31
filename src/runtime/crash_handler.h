@@ -29,6 +29,7 @@ struct GuestThread {
 };
 
 GuestThread* RegisterCurrentThread(const char* name);
+void UnregisterThread(GuestThread* thread);
 GuestThread* CurrentThread();
 const char* CurrentThreadName();
 // Threads do jogo que ainda nao terminaram.

@@ -3175,13 +3175,18 @@ void BuildBackdrop(int width, int height) {
 void PlainText(Gdiplus::Graphics& g, const std::wstring& text, Gdiplus::RectF box, float size, COLORREF color, bool bold = false,
                Gdiplus::StringAlignment align = Gdiplus::StringAlignmentNear, bool wrap = false, BYTE alpha = 255, bool path = false) {
     Gdiplus::FontFamily family(L"Segoe UI");
-    Gdiplus::Font font(&family, S(size), bold ? Gdiplus::FontStyleBold : Gdiplus::FontStyleRegular, Gdiplus::UnitPixel);
+    Gdiplus::Font font(&family, float(S(size)), bold ? Gdiplus::FontStyleBold : Gdiplus::FontStyleRegular, Gdiplus::UnitPixel);
     Gdiplus::StringFormat format;
     format.SetAlignment(align);
     format.SetTrimming(path ? Gdiplus::StringTrimmingEllipsisPath : Gdiplus::StringTrimmingEllipsisCharacter); // caminho: corta no meio
     if (!wrap) format.SetFormatFlags(Gdiplus::StringFormatFlagsNoWrap);
     Gdiplus::SolidBrush brush(ui::C(color, alpha));
-    g.DrawString(text.c_str(), -1, &font, box, &format, &brush);
+    // Snap text boxes to integer pixel origins with default pixel offset so ClearType glyph stems stay razor sharp.
+    const Gdiplus::PixelOffsetMode prev_offset = g.GetPixelOffsetMode();
+    g.SetPixelOffsetMode(Gdiplus::PixelOffsetModeDefault);
+    Gdiplus::RectF snapped(std::floor(box.X + 0.5f), std::floor(box.Y + 0.5f), std::ceil(box.Width), std::ceil(box.Height));
+    g.DrawString(text.c_str(), -1, &font, snapped, &format, &brush);
+    g.SetPixelOffsetMode(prev_offset);
 }
 
 Gdiplus::RectF U(float x, float y, float w, float h) { return Gdiplus::RectF(float(S(x)), float(S(y)), float(S(w)), float(S(h))); }
@@ -3208,7 +3213,8 @@ void Paint(Gdiplus::Graphics& g, int width, int height) {
     }
     g.DrawImage(g_backdrop.get(), 0, 0, width, height);
     g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
-    g.SetTextRenderingHint(Gdiplus::TextRenderingHintAntiAliasGridFit);
+    g.SetTextRenderingHint(Gdiplus::TextRenderingHintClearTypeGridFit);
+    g.SetTextContrast(6);
     g.SetInterpolationMode(Gdiplus::InterpolationModeHighQualityBicubic);
     g.SetPixelOffsetMode(Gdiplus::PixelOffsetModeHalf);
     FixFocus();
@@ -4286,6 +4292,28 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             return 0;
         }
         break;
+    case WM_DPICHANGED: {
+        const UINT dpi = HIWORD(wp);
+        if (dpi >= 48) {
+            ui::g_scale = static_cast<float>(dpi) / 96.0f;
+            if (g_font) DeleteObject(g_font);
+            if (g_small) DeleteObject(g_small);
+            if (g_label) DeleteObject(g_label);
+            if (g_button) DeleteObject(g_button);
+            g_font = ui::Font(15);
+            g_small = ui::Font(13);
+            g_label = ui::Font(11.5f, FW_SEMIBOLD);
+            g_button = ui::Font(15, FW_SEMIBOLD);
+            ResetBackdrop();
+            if (const RECT* suggested = reinterpret_cast<const RECT*>(lp)) {
+                SetWindowPos(hwnd, nullptr, suggested->left, suggested->top,
+                             suggested->right - suggested->left, suggested->bottom - suggested->top,
+                             SWP_NOZORDER | SWP_NOACTIVATE);
+            }
+            Redraw();
+        }
+        return 0;
+    }
     case WM_CLOSE:
         if (g_busy && MessageBoxW(hwnd, ui::T(L"A preparacao ainda esta rodando. Fechar mesmo assim?", L"The preparation is still running. Close anyway?"), L"LEGO Dimensions PC", MB_YESNO) != IDYES) {
             return 0;

@@ -49,11 +49,13 @@
 #include "runtime/mp_net.h"
 #include "runtime/orbis_tls.h"
 
+#ifdef _WIN32
 // Hint NVIDIA Optimus / AMD Switchable Graphics laptops to prefer the discrete GPU.
 extern "C" {
 __declspec(dllexport) unsigned long NvOptimusEnablement = 0x00000001;
 __declspec(dllexport) int AmdPowerXpressRequestHighPerformance = 1;
 }
+#endif
 
 namespace hle {
 void ResetUserServiceEvents();

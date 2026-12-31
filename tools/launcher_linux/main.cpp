@@ -1454,6 +1454,10 @@ private:
                         [this](int) { ResetTrophiesAction(); }});
 
         // ---- Tab 5: ADVANCED ----
+        rows.push_back({kTabAdvanced, RowKind::kChoice, T("Discord Rich Presence", "Discord Rich Presence"),
+                        T("Mostra no Discord o mundo atual, figuras do Toy Pad, sala online e conquistas.",
+                          "Shows current world, Toy Pad figures, online room and trophy progress in Discord."),
+                        OnOff(opt_discord_rpc_), toggle(opt_discord_rpc_)});
         rows.push_back({kTabAdvanced, RowKind::kChoice, T("Contador de desempenho (F10)", "Performance overlay (F10)"),
                         T("FPS, tempo de quadro, CPU / GPU e memória no jogo.", "FPS, frame time, CPU / GPU and memory in game."),
                         OnOff(opt_overlay_), toggle(opt_overlay_)});
@@ -1949,6 +1953,7 @@ private:
         if (std::find(kRenderScales.begin(), kRenderScales.end(), scale_value_) == kRenderScales.end()) scale_value_ = "100";
         opt_fullscreen_ = ini.Get("telacheia", "0") == "1";
         opt_overlay_ = ini.Get("contador", "0") == "1";
+        opt_discord_rpc_ = ini.Get("discord_rpc", "1") != "0";
         opt_hdr_ = ini.Get("hdr", "0") == "1";
         hdr_peak_ = std::clamp(ini.Get("hdr_brilho_maximo", "1000").toInt(), 400, 10000);
         hdr_paper_white_ = std::clamp(ini.Get("hdr_branco_papel", "200").toInt(), 80, 500);
@@ -2025,6 +2030,7 @@ private:
         ini.Set("idioma", lang_value_);
         ini.Set("pularcenas", opt_skip_ ? "1" : "0");
         ini.Set("contador", opt_overlay_ ? "1" : "0");
+        ini.Set("discord_rpc", opt_discord_rpc_ ? "1" : "0");
         ini.Set("toypad_auto", opt_toypad_ ? "1" : "0");
         ini.Set("multiplayer", opt_mp_ ? "1" : "0");
         ini.Set("mp_servidor", mp_server_);
@@ -3169,6 +3175,7 @@ private:
         if (!blank_freq_value_.isEmpty()) args << "--blank-frequency" << blank_freq_value_;
         if (opt_skip_) args << "--skip-cutscenes";
         if (opt_overlay_) args << "--stats-overlay";
+        if (!opt_discord_rpc_) args << "--no-discord-rpc";
 
         QProcessEnvironment env = QProcessEnvironment::systemEnvironment();
         env.insert("LD_PREWARM_GATE", "area");
@@ -3278,7 +3285,7 @@ private:
     QString saves_value_ = "savedata0", trophy_sound_value_ = "auto", popup_style_value_ = "ps5", blank_freq_value_ = "900";
     QString mp_server_ = kDefaultMpServer, mp_room_, mp_name_, mp_pass_;
     bool opt_hdr_ = false, opt_dof_ = true, opt_avx512_ = true, opt_console_ = false, opt_fullscreen_ = false;
-    bool opt_skip_ = false, opt_overlay_ = false, opt_toypad_ = true, opt_mp_ = false;
+    bool opt_skip_ = false, opt_overlay_ = false, opt_toypad_ = true, opt_mp_ = false, opt_discord_rpc_ = true;
     int hdr_peak_ = 1000, hdr_paper_white_ = 200;
 
     std::vector<QString> cached_saves_{"savedata0"};

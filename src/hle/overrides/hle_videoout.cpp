@@ -4590,6 +4590,7 @@ void WindowThread() {
                 hle::toypad::SavePortalState();
                 render::VulkanRenderer::Instance().SavePipelineCache();
                 hle::log::StopCapture();
+                runtime::discord_rpc::Stop();
                 runtime::mp_net::Stop();
                 _exit(0);
                 break;

@@ -18,10 +18,20 @@
 #include <utility>
 #include <vector>
 
+#ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
 #include <windows.h>
+#else
+#include <cerrno>
+#include <cstdlib>
+#include <fcntl.h>
+#include <poll.h>
+#include <sys/socket.h>
+#include <sys/un.h>
+#include <unistd.h>
+#endif
 
 #include "hle/overrides/hle_toypad.h"
 #include "hle/trophy_manager.h"
@@ -100,6 +110,7 @@ std::string JsonEscape(std::string_view in) {
     return out;
 }
 
+#ifdef _WIN32
 std::string NarrowUtf8(const std::wstring& w) {
     if (w.empty()) return {};
     const int n = WideCharToMultiByte(CP_UTF8, 0, w.c_str(), static_cast<int>(w.size()), nullptr, 0, nullptr, nullptr);
@@ -116,8 +127,65 @@ std::string ReadIniUtf8(const std::filesystem::path& ini, const wchar_t* key, co
     return NarrowUtf8(std::wstring(buf, n));
 }
 
+int ReadIniInt(const std::filesystem::path& ini, const wchar_t* key, int fallback) {
+    return static_cast<int>(GetPrivateProfileIntW(L"launcher", key, fallback, ini.c_str()));
+}
+#else
+std::string ReadIniUtf8(const std::filesystem::path& ini, const char* key, const char* fallback) {
+    std::ifstream in(ini);
+    if (!in) return fallback ? std::string(fallback) : std::string();
+    bool in_launcher = false;
+    const std::string want = ToLower(key);
+    std::string line;
+    while (std::getline(in, line)) {
+        while (!line.empty() && (line.back() == '\r' || line.back() == ' ' || line.back() == '\t')) line.pop_back();
+        size_t s = 0;
+        while (s < line.size() && (line[s] == ' ' || line[s] == '\t')) ++s;
+        if (s >= line.size() || line[s] == ';' || line[s] == '#') continue;
+        if (line[s] == '[') {
+            const size_t e = line.find(']', s + 1);
+            in_launcher = (e != std::string::npos && ToLower(line.substr(s + 1, e - s - 1)) == "launcher");
+            continue;
+        }
+        if (!in_launcher) continue;
+        const size_t eq = line.find('=', s);
+        if (eq == std::string::npos) continue;
+        std::string k = line.substr(s, eq - s);
+        while (!k.empty() && (k.back() == ' ' || k.back() == '\t')) k.pop_back();
+        if (ToLower(k) == want) {
+            size_t v = eq + 1;
+            while (v < line.size() && (line[v] == ' ' || line[v] == '\t')) ++v;
+            const std::string val = line.substr(v);
+            return val.empty() ? (fallback ? std::string(fallback) : std::string()) : val;
+        }
+    }
+    return fallback ? std::string(fallback) : std::string();
+}
+
+int ReadIniInt(const std::filesystem::path& ini, const char* key, int fallback) {
+    const std::string val = ReadIniUtf8(ini, key, "");
+    if (val.empty()) return fallback;
+    char* end = nullptr;
+    const long parsed = std::strtol(val.c_str(), &end, 10);
+    return (end && end != val.c_str()) ? static_cast<int>(parsed) : fallback;
+}
+#endif
+
 void LoadFigureNames(const std::filesystem::path& root) {
-    const std::filesystem::path tsv = root / "tools" / "setup" / "toypad_portraits.tsv";
+    std::filesystem::path tsv = root / "tools" / "setup" / "toypad_portraits.tsv";
+#ifndef _WIN32
+    std::error_code ec;
+    if (!std::filesystem::is_regular_file(tsv, ec)) {
+        char exe_buf[4096]{};
+        const ssize_t n = ::readlink("/proc/self/exe", exe_buf, sizeof(exe_buf) - 1);
+        if (n > 0) {
+            const std::filesystem::path alt =
+                std::filesystem::path(std::string(exe_buf, static_cast<size_t>(n))).parent_path().parent_path() /
+                "tools" / "setup" / "toypad_portraits.tsv";
+            if (std::filesystem::is_regular_file(alt, ec)) tsv = alt;
+        }
+    }
+#endif
     std::ifstream in(tsv);
     if (!in) return;
     std::string line;
@@ -282,12 +350,24 @@ std::string BuildSetActivityJson(const ActivitySnapshot& snap, uint32_t pid, uin
            "},\"nonce\":\"ldpc-" + std::to_string(nonce) + "\"}";
 }
 
-bool WriteAll(HANDLE pipe, const void* data, DWORD bytes) {
+#ifdef _WIN32
+using IpcHandle = HANDLE;
+constexpr IpcHandle kInvalidIpc = INVALID_HANDLE_VALUE;
+
+void CloseIpc(IpcHandle h) {
+    if (h != kInvalidIpc) CloseHandle(h);
+}
+
+uint32_t CurrentPid() {
+    return static_cast<uint32_t>(GetCurrentProcessId());
+}
+
+bool WriteAll(IpcHandle pipe, const void* data, size_t bytes) {
     const auto* p = static_cast<const uint8_t*>(data);
-    DWORD left = bytes;
+    size_t left = bytes;
     while (left > 0) {
         DWORD written = 0;
-        if (!WriteFile(pipe, p, left, &written, nullptr) || written == 0) {
+        if (!WriteFile(pipe, p, static_cast<DWORD>(left), &written, nullptr) || written == 0) {
             return false;
         }
         p += written;
@@ -296,15 +376,15 @@ bool WriteAll(HANDLE pipe, const void* data, DWORD bytes) {
     return true;
 }
 
-bool SendFrame(HANDLE pipe, Opcode op, const std::string& json) {
+bool SendFrame(IpcHandle pipe, Opcode op, const std::string& json) {
     const uint32_t header[2] = {static_cast<uint32_t>(op), static_cast<uint32_t>(json.size())};
     return WriteAll(pipe, header, sizeof(header)) &&
-           (json.empty() || WriteAll(pipe, json.data(), static_cast<DWORD>(json.size())));
+           (json.empty() || WriteAll(pipe, json.data(), json.size()));
 }
 
 // Non-blocking poll + read of one complete IPC frame if available.
 // Returns: 1 = frame read, 0 = no data yet, -1 = pipe broken/error.
-int TryReadFrame(HANDLE pipe, uint32_t* out_op, std::string* out_payload) {
+int TryReadFrame(IpcHandle pipe, uint32_t* out_op, std::string* out_payload) {
     DWORD avail = 0;
     if (!PeekNamedPipe(pipe, nullptr, 0, nullptr, &avail, nullptr)) {
         return -1;
@@ -335,14 +415,133 @@ int TryReadFrame(HANDLE pipe, uint32_t* out_op, std::string* out_payload) {
     return 1;
 }
 
-HANDLE ConnectDiscordPipe(const std::string& app_id) {
+IpcHandle OpenDiscordIpcSlot(int slot) {
+    const std::wstring name = L"\\\\.\\pipe\\discord-ipc-" + std::to_wstring(slot);
+    return CreateFileW(name.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, 0, nullptr);
+}
+#else
+using IpcHandle = int;
+constexpr IpcHandle kInvalidIpc = -1;
+
+void CloseIpc(IpcHandle fd) {
+    if (fd >= 0) ::close(fd);
+}
+
+uint32_t CurrentPid() {
+    return static_cast<uint32_t>(::getpid());
+}
+
+bool WriteAll(IpcHandle fd, const void* data, size_t bytes) {
+    const auto* p = static_cast<const uint8_t*>(data);
+    size_t left = bytes;
+    while (left > 0) {
+        const ssize_t n = ::send(fd, p, left, MSG_NOSIGNAL);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            return false;
+        }
+        if (n == 0) return false;
+        p += static_cast<size_t>(n);
+        left -= static_cast<size_t>(n);
+    }
+    return true;
+}
+
+bool SendFrame(IpcHandle fd, Opcode op, const std::string& json) {
+    const uint32_t header[2] = {static_cast<uint32_t>(op), static_cast<uint32_t>(json.size())};
+    return WriteAll(fd, header, sizeof(header)) &&
+           (json.empty() || WriteAll(fd, json.data(), json.size()));
+}
+
+bool ReadExactSocket(IpcHandle fd, void* dst, size_t bytes) {
+    auto* p = static_cast<uint8_t*>(dst);
+    size_t left = bytes;
+    while (left > 0) {
+        pollfd pfd{fd, POLLIN, 0};
+        const int pr = ::poll(&pfd, 1, 2000);
+        if (pr < 0) {
+            if (errno == EINTR) continue;
+            return false;
+        }
+        if (pr == 0) return false;
+        const ssize_t n = ::recv(fd, p, left, 0);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            return false;
+        }
+        if (n == 0) return false;
+        p += static_cast<size_t>(n);
+        left -= static_cast<size_t>(n);
+    }
+    return true;
+}
+
+// Non-blocking poll + read of one complete IPC frame if available.
+// Returns: 1 = frame read, 0 = no data yet, -1 = socket broken/error.
+int TryReadFrame(IpcHandle fd, uint32_t* out_op, std::string* out_payload) {
+    pollfd pfd{fd, POLLIN, 0};
+    const int pr = ::poll(&pfd, 1, 0);
+    if (pr < 0) return (errno == EINTR) ? 0 : -1;
+    if (pr == 0) return 0;
+    if (pfd.revents & (POLLERR | POLLNVAL)) return -1;
+    if (!(pfd.revents & POLLIN)) return (pfd.revents & POLLHUP) ? -1 : 0;
+
+    uint32_t header[2] = {};
+    if (!ReadExactSocket(fd, header, sizeof(header))) return -1;
+    const uint32_t len = header[1];
+    if (len > (1u << 20)) return -1;
+    std::string payload(len, '\0');
+    if (len > 0 && !ReadExactSocket(fd, payload.data(), len)) return -1;
+    if (out_op) *out_op = header[0];
+    if (out_payload) *out_payload = std::move(payload);
+    return 1;
+}
+
+std::vector<std::string> LinuxDiscordIpcDirs() {
+    std::vector<std::string> dirs;
+    auto push_unique = [&](const std::string& d) {
+        if (!d.empty() && std::find(dirs.begin(), dirs.end(), d) == dirs.end()) dirs.push_back(d);
+    };
+    if (const char* xdg = std::getenv("XDG_RUNTIME_DIR"); xdg && *xdg) {
+        const std::string base(xdg);
+        push_unique(base);
+        push_unique(base + "/app/com.discordapp.Discord");
+        push_unique(base + "/snap.discord");
+        push_unique(base + "/app/dev.vencord.Vesktop");
+    }
+    for (const char* env : {"TMPDIR", "TMP", "TEMP"}) {
+        if (const char* v = std::getenv(env); v && *v) push_unique(v);
+    }
+    push_unique("/tmp");
+    return dirs;
+}
+
+IpcHandle OpenDiscordIpcSlot(int slot) {
+    const std::string suffix = "/discord-ipc-" + std::to_string(slot);
+    for (const std::string& dir : LinuxDiscordIpcDirs()) {
+        const std::string path = dir + suffix;
+        if (path.size() >= sizeof(sockaddr_un::sun_path)) continue;
+        const int fd = ::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+        if (fd < 0) continue;
+        sockaddr_un addr{};
+        addr.sun_family = AF_UNIX;
+        std::strncpy(addr.sun_path, path.c_str(), sizeof(addr.sun_path) - 1);
+        if (::connect(fd, reinterpret_cast<const sockaddr*>(&addr), sizeof(addr)) == 0) {
+            return fd;
+        }
+        ::close(fd);
+    }
+    return kInvalidIpc;
+}
+#endif
+
+IpcHandle ConnectDiscordPipe(const std::string& app_id) {
     for (int i = 0; i < 10; ++i) {
-        const std::wstring name = L"\\\\.\\pipe\\discord-ipc-" + std::to_wstring(i);
-        HANDLE pipe = CreateFileW(name.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, 0, nullptr);
-        if (pipe == INVALID_HANDLE_VALUE) continue;
+        IpcHandle pipe = OpenDiscordIpcSlot(i);
+        if (pipe == kInvalidIpc) continue;
         const std::string hs = "{\"v\":1,\"client_id\":\"" + JsonEscape(app_id) + "\"}";
         if (!SendFrame(pipe, kHandshake, hs)) {
-            CloseHandle(pipe);
+            CloseIpc(pipe);
             continue;
         }
         // Wait up to 2.5 s for READY frame without blocking shutdown.
@@ -350,16 +549,16 @@ HANDLE ConnectDiscordPipe(const std::string& app_id) {
             {
                 std::lock_guard lock(g_mutex);
                 if (g_stop || !g_enabled.load(std::memory_order_relaxed)) {
-                    CloseHandle(pipe);
-                    return INVALID_HANDLE_VALUE;
+                    CloseIpc(pipe);
+                    return kInvalidIpc;
                 }
             }
             uint32_t op = 0;
             std::string reply;
             const int r = TryReadFrame(pipe, &op, &reply);
             if (r < 0) {
-                CloseHandle(pipe);
-                pipe = INVALID_HANDLE_VALUE;
+                CloseIpc(pipe);
+                pipe = kInvalidIpc;
                 break;
             }
             if (r > 0) {
@@ -367,36 +566,36 @@ HANDLE ConnectDiscordPipe(const std::string& app_id) {
                     return pipe;
                 }
                 if (op == kClose) {
-                    CloseHandle(pipe);
-                    pipe = INVALID_HANDLE_VALUE;
+                    CloseIpc(pipe);
+                    pipe = kInvalidIpc;
                     break;
                 }
             }
-            Sleep(50);
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
         }
-        if (pipe != INVALID_HANDLE_VALUE) {
+        if (pipe != kInvalidIpc) {
             // Timed out waiting for READY; try next slot.
-            CloseHandle(pipe);
+            CloseIpc(pipe);
         }
     }
-    return INVALID_HANDLE_VALUE;
+    return kInvalidIpc;
 }
 
 void WorkerMain() {
-    HANDLE pipe = INVALID_HANDLE_VALUE;
+    IpcHandle pipe = kInvalidIpc;
     ActivitySnapshot last_sent;
     bool have_sent = false;
     uint64_t nonce = 0;
     auto last_send_time = std::chrono::steady_clock::now() - std::chrono::seconds(60);
     auto last_connect_try = std::chrono::steady_clock::now() - std::chrono::seconds(60);
-    const uint32_t pid = static_cast<uint32_t>(GetCurrentProcessId());
+    const uint32_t pid = CurrentPid();
     bool logged_connected = false;
 
     auto close_pipe = [&]() {
-        if (pipe != INVALID_HANDLE_VALUE) {
+        if (pipe != kInvalidIpc) {
             SendFrame(pipe, kClose, "{}");
-            CloseHandle(pipe);
-            pipe = INVALID_HANDLE_VALUE;
+            CloseIpc(pipe);
+            pipe = kInvalidIpc;
         }
         have_sent = false;
     };
@@ -407,15 +606,15 @@ void WorkerMain() {
             std::unique_lock lock(g_mutex);
             if (g_stop) break;
             app_id = g_cfg.app_id;
-            const auto wait_ms = (pipe != INVALID_HANDLE_VALUE) ? std::chrono::milliseconds(1500)
-                                                                : std::chrono::milliseconds(3000);
+            const auto wait_ms = (pipe != kInvalidIpc) ? std::chrono::milliseconds(1500)
+                                                       : std::chrono::milliseconds(3000);
             g_cv.wait_for(lock, wait_ms, [] { return g_stop || g_dirty; });
             g_dirty = false;
             if (g_stop) break;
         }
 
         if (!g_enabled.load(std::memory_order_relaxed)) {
-            if (pipe != INVALID_HANDLE_VALUE) {
+            if (pipe != kInvalidIpc) {
                 close_pipe();
                 std::printf("[DISCORD] Rich Presence disabled (disconnected)\n");
             }
@@ -423,17 +622,17 @@ void WorkerMain() {
         }
 
         const auto now = std::chrono::steady_clock::now();
-        if (pipe == INVALID_HANDLE_VALUE) {
+        if (pipe == kInvalidIpc) {
             if (now - last_connect_try < std::chrono::seconds(5)) {
                 continue;
             }
             last_connect_try = now;
             pipe = ConnectDiscordPipe(app_id);
-            if (pipe != INVALID_HANDLE_VALUE && !logged_connected) {
+            if (pipe != kInvalidIpc && !logged_connected) {
                 logged_connected = true;
                 std::printf("[DISCORD] Rich Presence connected\n");
             }
-            if (pipe == INVALID_HANDLE_VALUE) {
+            if (pipe == kInvalidIpc) {
                 continue;
             }
         }
@@ -676,16 +875,27 @@ std::string ResolveAreaDisplayName(const std::string& area, const std::string& l
 
 void Start(const std::filesystem::path& root) {
     const std::filesystem::path ini = root / "launcher.ini";
-    const bool enabled = GetPrivateProfileIntW(L"launcher", L"discord_rpc", 1, ini.c_str()) != 0;
-
+#ifdef _WIN32
+    const bool enabled = ReadIniInt(ini, L"discord_rpc", 1) != 0;
     Config cfg;
     cfg.app_id = ReadIniUtf8(ini, L"discord_app_id", kDefaultAppId);
     cfg.large_image = ReadIniUtf8(ini, L"discord_large_image", kDefaultCoverUrl);
     cfg.button_label = ReadIniUtf8(ini, L"discord_button_label", kDefaultButtonLabel);
     cfg.button_url = ReadIniUtf8(ini, L"discord_button_url", kDefaultButtonUrl);
-    cfg.show_world = GetPrivateProfileIntW(L"launcher", L"discord_show_world", 1, ini.c_str()) != 0;
-    cfg.show_figures = GetPrivateProfileIntW(L"launcher", L"discord_show_figures", 1, ini.c_str()) != 0;
-    cfg.show_trophies = GetPrivateProfileIntW(L"launcher", L"discord_show_trophies", 1, ini.c_str()) != 0;
+    cfg.show_world = ReadIniInt(ini, L"discord_show_world", 1) != 0;
+    cfg.show_figures = ReadIniInt(ini, L"discord_show_figures", 1) != 0;
+    cfg.show_trophies = ReadIniInt(ini, L"discord_show_trophies", 1) != 0;
+#else
+    const bool enabled = ReadIniInt(ini, "discord_rpc", 1) != 0;
+    Config cfg;
+    cfg.app_id = ReadIniUtf8(ini, "discord_app_id", kDefaultAppId);
+    cfg.large_image = ReadIniUtf8(ini, "discord_large_image", kDefaultCoverUrl);
+    cfg.button_label = ReadIniUtf8(ini, "discord_button_label", kDefaultButtonLabel);
+    cfg.button_url = ReadIniUtf8(ini, "discord_button_url", kDefaultButtonUrl);
+    cfg.show_world = ReadIniInt(ini, "discord_show_world", 1) != 0;
+    cfg.show_figures = ReadIniInt(ini, "discord_show_figures", 1) != 0;
+    cfg.show_trophies = ReadIniInt(ini, "discord_show_trophies", 1) != 0;
+#endif
 
     LoadFigureNames(root);
 

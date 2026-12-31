@@ -27,6 +27,13 @@ QUICK START
   5. Use Tools -> Check updates to install newer Enhanced releases automatically.
      Saves, configs, prepared shaders, portal.json, and installed mods are preserved.
 
+UPGRADING FROM ORIGINAL PORT (vascon-es)
+  No re-Prepare needed! All saves, trophies, mods, launcher.ini, and prepared shaders are compatible.
+  - Recommended: close the game/launcher/ToyPad and run LEGO_Dimensions_PC_Setup.exe over your
+    existing folder (it auto-detects previous installs, preserves user data, and cleans old tools\python).
+  - Portable: close running apps, delete old tools\python, then extract LEGO_Dimensions_PC_Portable.zip
+    over your existing folder.
+
 IN-GAME HOTKEYS
   - F1 / L3 + R3                In-game settings menu (live resolution, scale, upscaler, AA, FPS, HDR)
   - SELECT / BACK (short tap)   LegoToypad Quick-Swap HUD overlay

@@ -56,6 +56,27 @@ Grab `LEGO_Dimensions_PC_Setup.exe` (installer) or `LEGO_Dimensions_PC_Portable.
 
 ---
 
+## Upgrading from the Original Port (`vascon-es`)
+
+**You do not need to re-run Prepare (20–60 min).** All saves, trophies, mods (including `mods\idiomas_ps3_es_it`), settings (`launcher.ini`), `portal.json`, and prepared shaders (`eboot.bin.elf`, `aot_pairs.pak`) are 100% compatible.
+
+- **Option 1 — 1-Click Installer (Recommended, works for both Installed and Portable setups):**
+  1. Close the game, launcher, and LegoToypad.
+  2. Download and run **`LEGO_Dimensions_PC_Setup.exe`** from **[Releases](../../releases)**.
+  3. It automatically detects your previous installation (or click **Browse...** and pick your existing folder), switches to **UPDATE** mode, preserves all saves/mods/configs/shaders, cleans up legacy `tools\python`, and switches **Tools → Check updates** to this fork.
+  4. Click **Open Launcher** → **PLAY**.
+- **Option 2 — Manual Portable Upgrade:**
+  1. Close the game, launcher, and LegoToypad.
+  2. Delete the old `tools\python` folder inside your existing port directory (prevents Python version conflicts).
+  3. Extract the contents of `LEGO_Dimensions_PC_Portable.zip` over your existing folder and overwrite files.
+- **Option 3 — Command-Line Update (on existing `v4.5.3`):**
+  Once a non-draft Enhanced release is published, run inside your port folder:
+  ```bat
+  set LD_REPO=ITSeniy/lego-dimensions-pc && tools\python\python.exe tools\setup\atualizar.py
+  ```
+
+---
+
 ## In-Game Hotkeys
 
 | Key / Button | Action |

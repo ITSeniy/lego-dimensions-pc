@@ -32,5 +32,6 @@ All notable changes to **LEGO Dimensions PC Enhanced** (community fork of `vasco
 - Fixed `Ngs2WatchThread` dangling-handle crash (#19), boot `MEM1_out_of_memory` crash with corrupt/modded DLC archives (#45), black/stale streaming textures (#30), and HLE thread-safety races.
 - Fixed GitHub updater HTTP 403/429 rate-limit handling (ETag caching + web-redirect fallback), preserved user settings/trophies during updates, OR-merged all `trophies.dat` locations, added Latin American Spanish (`es-mx`, #42), fixed save sorting/mtime (#20), and regional DLC detection (#46).
 - Pointed fork auto-updater to `ITSeniy/lego-dimensions-pc` by default (`LD_REPO` override supported).
-- Made bundling the ~1.08 GB ES/IT localization mod opt-in (`--include-es-it`) in `montar.py` so default release packages stay compact (~180 MB) while keeping existing users' installed mod intact.
+- Made bundling the ~1.08 GB ES/IT localization mod opt-in (`--include-es-it`) in `montar.py` so default release packages stay compact (~200 MB) while keeping existing users' installed mod intact.
+- Upgraded `LEGO_Dimensions_PC_Setup.exe` (`installer.cpp`) for 1-click migration from upstream `vascon-es`: auto-detects existing install path from registry, fixes `Browse...` nested folder bug, switches to **UPDATE** mode preserving saves/trophies/mods/configs/prepared shaders (no re-Prepare needed), checks for running game/launcher/ToyPad processes, and cleans legacy `tools\python` before extracting.
 - Enabled unit tests (`ctest`) and Python syntax checks in GitHub Actions CI.

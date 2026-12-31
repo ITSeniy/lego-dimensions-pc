@@ -9,7 +9,9 @@
 #include <shellapi.h>
 #include <shlobj.h>
 #include <shobjidl.h>
+#include <tlhelp32.h>
 
+#include <algorithm>
 #include <filesystem>
 #include <fstream>
 #include <string>
@@ -31,6 +33,7 @@ namespace {
 
 constexpr char kMagic[8] = {'L', 'D', 'P', 'C', 'P', 'A', 'Y', '1'};
 constexpr wchar_t kAppName[] = L"LEGO Dimensions PC";
+constexpr wchar_t kDisplayName[] = L"LEGO Dimensions PC Enhanced";
 constexpr wchar_t kUninstallKey[] = L"Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\LegoDimensionsPC";
 constexpr UINT WM_APP_DONE = WM_APP + 1, WM_APP_STEP = WM_APP + 2;
 enum Id { kDir = 100, kBrowse, kDesktop, kInstall, kCancel };
@@ -42,8 +45,87 @@ HBRUSH g_field_brush, g_bg_brush;
 HICON g_icon;
 std::wstring g_self;
 bool g_busy = false, g_done = false, g_focus = false;
+bool g_is_update = false, g_is_prepared = false;
 int g_pct = 0;
 std::wstring g_step = ui::T(L"Pronto para instalar.", L"Ready to install."), g_launcher;
+
+bool IsExistingInstall(const fs::path& dir) {
+    if (dir.empty()) return false;
+    std::error_code ec;
+    return fs::is_regular_file(dir / L"LegoDimensionsLauncher.exe", ec) ||
+           fs::is_regular_file(dir / L"build" / L"lego_dimensions.exe", ec) ||
+           fs::is_regular_file(dir / L"launcher.ini", ec);
+}
+
+bool IsPreparedInstall(const fs::path& dir) {
+    if (dir.empty()) return false;
+    std::error_code ec;
+    return fs::is_regular_file(dir / L"assets" / L"decrypted_elfs" / L"eboot.bin.elf", ec) &&
+           fs::is_regular_file(dir / L"assets" / L"shaders_aot" / L"aot_pairs.pak", ec);
+}
+
+std::wstring DetectDefaultInstallDir() {
+    HKEY key = nullptr;
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, kUninstallKey, 0, KEY_READ, &key) == ERROR_SUCCESS) {
+        wchar_t buf[MAX_PATH * 2]{};
+        DWORD type = 0, bytes = sizeof(buf) - sizeof(wchar_t);
+        const bool ok = RegQueryValueExW(key, L"InstallLocation", nullptr, &type, reinterpret_cast<BYTE*>(buf), &bytes) == ERROR_SUCCESS &&
+                        (type == REG_SZ || type == REG_EXPAND_SZ) && buf[0] != L'\0';
+        RegCloseKey(key);
+        if (ok) {
+            std::wstring loc(buf);
+            while (!loc.empty() && (loc.back() == L'\\' || loc.back() == L' ')) loc.pop_back();
+            std::error_code ec;
+            if (fs::is_directory(loc, ec) && IsExistingInstall(loc)) {
+                return loc;
+            }
+        }
+    }
+    return L"C:\\Games\\LEGO Dimensions PC";
+}
+
+std::wstring FindRunningAppProcess() {
+    static const wchar_t* const kNames[] = {
+        L"lego_dimensions.exe",
+        L"LegoDimensionsLauncher.exe",
+        L"LegoToypad.exe",
+        L"LegoToypadCatalog.exe",
+    };
+    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    if (snap == INVALID_HANDLE_VALUE) return {};
+    PROCESSENTRY32W pe{sizeof(pe)};
+    std::wstring found;
+    if (Process32FirstW(snap, &pe)) {
+        do {
+            for (const wchar_t* name : kNames) {
+                if (_wcsicmp(pe.szExeFile, name) == 0) {
+                    found = pe.szExeFile;
+                    break;
+                }
+            }
+        } while (found.empty() && Process32NextW(snap, &pe));
+    }
+    CloseHandle(snap);
+    return found;
+}
+
+std::wstring GetText(HWND h);
+
+void RefreshInstallMode() {
+    if (!g_dir || g_busy || g_done) return;
+    const fs::path dest = GetText(g_dir);
+    g_is_update = IsExistingInstall(dest);
+    g_is_prepared = g_is_update && IsPreparedInstall(dest);
+    if (g_install) {
+        SetWindowTextW(g_install, g_is_update ? ui::T(L"ATUALIZAR", L"UPDATE") : ui::T(L"INSTALAR", L"INSTALL"));
+    }
+    g_step = g_is_prepared
+                 ? ui::T(L"Instala\u00e7\u00e3o pronta encontrada \u2014 saves, mods e shaders ser\u00e3o mantidos.",
+                         L"Existing installation found \u2014 saves, mods, and prepared shaders will be kept.")
+                 : g_is_update ? ui::T(L"Instala\u00e7\u00e3o encontrada \u2014 configura\u00e7\u00f5es e saves ser\u00e3o mantidos.",
+                                       L"Existing installation found \u2014 configs and saves will be kept.")
+                               : ui::T(L"Pronto para instalar.", L"Ready to install.");
+}
 // (os textos com acento usam \u: o .cpp e compilado sem depender da pagina de codigo)
 
 std::wstring GetText(HWND h) {
@@ -133,6 +215,14 @@ void Install(fs::path dest, bool desktop) {
         fail(ui::T(L"Este instalador esta incompleto (sem os arquivos do port).", L"This installer is incomplete (the port files are missing)."));
         return;
     }
+    if (!g_test_mode) {
+        if (const std::wstring running = FindRunningAppProcess(); !running.empty()) {
+            fail(std::wstring(ui::T(L"Feche o aplicativo em execucao antes de atualizar: ",
+                                    L"Please close the running app before updating: ")) +
+                 running);
+            return;
+        }
+    }
     std::error_code ec;
     fs::create_directories(dest, ec);
     if (ec) {
@@ -162,10 +252,14 @@ void Install(fs::path dest, bool desktop) {
         }
     }
     Step(ui::T(L"Extraindo (pode levar um minuto)...", L"Extracting (this can take a minute)..."), 45);
-    // Preserve user configs and trophy progress if installing over an existing directory (issues #21, #22).
+    // Preserve user configs, mod choices, and trophy progress if installing/updating over an existing directory.
     const fs::path keep_rel[] = {
         L"launcher.ini",
+        L"jogadores.txt",
+        L"mods\\desligados.txt",
+        L"LegoToypad.ini",
         L"tools\\LegoToypad.ini",
+        L"tools\\LegoToypad\\LegoToypad.ini",
         L"tools\\LegoToypadCatalog.ini",
         L"assets\\portal.json",
         L"assets\\toypad_last_state.json",
@@ -177,7 +271,7 @@ void Install(fs::path dest, bool desktop) {
     const fs::path keep_dir = fs::path(temp) / L"lego_dimensions_pc_keep";
     fs::remove_all(keep_dir, ec);
     std::vector<fs::path> preserved;
-    for (const fs::path& rel : keep_rel) {
+    auto preserve_file = [&](const fs::path& rel) {
         const fs::path src = dest / rel;
         if (fs::is_regular_file(src, ec)) {
             const fs::path dst = keep_dir / rel;
@@ -186,7 +280,23 @@ void Install(fs::path dest, bool desktop) {
                 preserved.push_back(rel);
             }
         }
+    };
+    for (const fs::path& rel : keep_rel) {
+        preserve_file(rel);
     }
+    // Also preserve trophies.dat in any custom savedata* folder (--saves-dir).
+    for (fs::directory_iterator it(dest / L"assets", ec), end; !ec && it != end; it.increment(ec)) {
+        const std::wstring name = it->path().filename().wstring();
+        if (it->is_directory(ec) && name.rfind(L"savedata", 0) == 0 && name != L"savedata0") {
+            preserve_file(fs::path(L"assets") / name / L"trophies.dat");
+        }
+    }
+    // Clean old portable Python (prevents Python 3.11 Lib\pathlib.py colliding with Python 3.14 Lib\pathlib\)
+    // and remove legacy root LegoToypadCatalog.exe (now located in tools\LegoToypadCatalog.exe).
+    if (fs::is_directory(dest / L"tools" / L"python", ec)) {
+        fs::remove_all(dest / L"tools" / L"python", ec);
+    }
+    fs::remove(dest / L"LegoToypadCatalog.exe", ec);
     wchar_t system[MAX_PATH];
     GetSystemDirectoryW(system, MAX_PATH);
     std::wstring command = L"\"" + (fs::path(system) / L"tar.exe").wstring() + L"\" -xf \"" + zip.wstring() + L"\" -C \"" + dest.wstring() + L"\"";
@@ -238,7 +348,7 @@ void Install(fs::path dest, bool desktop) {
     }
     HKEY key;
     if (RegCreateKeyExW(HKEY_CURRENT_USER, kUninstallKey, 0, nullptr, 0, KEY_WRITE, nullptr, &key, nullptr) == ERROR_SUCCESS) {
-        SetRegString(key, L"DisplayName", kAppName);
+        SetRegString(key, L"DisplayName", kDisplayName);
         std::string version; // Fase 61: version.txt do pacote
         std::ifstream version_file(dest / L"version.txt");
         std::getline(version_file, version);
@@ -246,7 +356,7 @@ void Install(fs::path dest, bool desktop) {
             version.pop_back();
         }
         SetRegString(key, L"DisplayVersion", std::wstring(version.begin(), version.end()));
-        SetRegString(key, L"Publisher", ui::T(L"Port nao oficial (feito em casa)", L"Unofficial fan port"));
+        SetRegString(key, L"Publisher", ui::T(L"Port nao oficial (Enhanced Fork)", L"Unofficial fan port (Enhanced Fork)"));
         SetRegString(key, L"InstallLocation", dest.wstring());
         SetRegString(key, L"DisplayIcon", launcher.wstring());
         SetRegString(key, L"UninstallString", L"\"" + (dest / L"Desinstalar.exe").wstring() + L"\" /uninstall");
@@ -325,8 +435,22 @@ std::wstring BrowseFolder(const std::wstring& start) {
         DWORD options = 0;
         dialog->GetOptions(&options);
         dialog->SetOptions(options | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM);
-        dialog->SetTitle(ui::T(L"Onde instalar o LEGO Dimensions PC", L"Where to install LEGO Dimensions PC"));
-        (void)start;
+        dialog->SetTitle(ui::T(L"Onde instalar ou atualizar o LEGO Dimensions PC Enhanced",
+                               L"Choose folder to install or update LEGO Dimensions PC Enhanced"));
+        if (!start.empty()) {
+            std::error_code ec;
+            fs::path seed = start;
+            while (!seed.empty() && !fs::is_directory(seed, ec)) {
+                seed = seed.parent_path();
+            }
+            if (!seed.empty()) {
+                IShellItem* init_item = nullptr;
+                if (SUCCEEDED(SHCreateItemFromParsingName(seed.c_str(), nullptr, IID_PPV_ARGS(&init_item)))) {
+                    dialog->SetFolder(init_item);
+                    init_item->Release();
+                }
+            }
+        }
         if (SUCCEEDED(dialog->Show(g_main))) {
             IShellItem* item = nullptr;
             if (SUCCEEDED(dialog->GetResult(&item))) {
@@ -391,19 +515,33 @@ void Paint(HDC target) {
         ui::Progress(g, bar, g_pct);
     }
     DrawIconEx(dc, S(36), S(40), g_icon, S(96), S(96), 0, nullptr, DI_NORMAL);
-    RECT title{S(152), S(44), w, S(100)}, sub{S(154), S(98), w, S(126)};
-    ui::Text(dc, L"LEGO\u00ae DIMENSIONS PC", title, g_title, RGB(255, 255, 255));
-    ui::Text(dc, ui::T(L"Instalador do port   \u2022   o jogo e as DLCs v\u00eam do seu pr\u00f3prio dump", L"Port installer   \u2022   the game and DLCs come from your own dump"), sub, g_subtitle, ui::kMuted);
+    RECT title{S(152), S(46), w, S(98)}, sub{S(154), S(98), w, S(126)};
+    ui::Text(dc, L"LEGO\u00ae DIMENSIONS PC ENHANCED", title, g_title, RGB(255, 255, 255));
+    ui::Text(dc, ui::T(L"Instalador / Atualizador   \u2022   o jogo e as DLCs v\u00eam do seu pr\u00f3prio dump",
+                       L"Installer / Updater   \u2022   the game and DLCs come from your own dump"),
+             sub, g_subtitle, ui::kMuted);
     RECT label{S(48), header - S(8), S(kW - 48), header + S(14)};
-    ui::Text(dc, ui::T(L"PASTA DE INSTALA\u00c7\u00c3O", L"INSTALL FOLDER"), label, g_label, ui::kMuted);
+    ui::Text(dc, g_is_update ? ui::T(L"PASTA DA INSTALA\u00c7\u00c3O EXISTENTE", L"EXISTING INSTALL FOLDER")
+                             : ui::T(L"PASTA DE INSTALA\u00c7\u00c3O", L"INSTALL FOLDER"),
+             label, g_label, ui::kMuted);
     RECT space{S(kW - 260), header - S(8), S(kW - 48), header + S(14)};
     ui::Text(dc, FreeSpace(GetText(g_dir)), space, g_label, ui::kMuted, DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
-    RECT info{S(48), header + S(118), S(kW - 48), header + S(164)};
+    RECT info{S(48), header + S(118), S(kW - 48), header + S(168)};
     ui::Text(dc,
-             ui::T(L"Depois de instalar: abra o launcher, escolha a pasta do jogo (dump do PS4, CUSA01176 ou CUSA00935) e a das DLCs, clique em Preparar "
-                   L"(s\u00f3 na primeira vez: traduz os shaders do seu jogo para Vulkan) e depois em JOGAR.",
-                   L"After installing: open the launcher, choose the game folder (PS4 dump, CUSA01176 or CUSA00935) and the DLC folder, click Prepare "
-                   L"(first time only: translates your game's shaders to Vulkan) and then PLAY."),
+             g_is_prepared
+                 ? ui::T(L"Migra\u00e7\u00e3o / atualiza\u00e7\u00e3o detectada: seus saves, trof\u00e9us, mods, configura\u00e7\u00f5es e shaders "
+                         L"preparados ser\u00e3o preservados automaticamente. N\u00e3o ser\u00e1 preciso rodar Preparar novamente.",
+                         L"Upgrade / migration detected: your saves, trophies, mods, settings, and prepared shaders will be "
+                         L"preserved automatically. No need to run Prepare again \u2014 just open the launcher and PLAY.")
+                 : g_is_update
+                       ? ui::T(L"Instala\u00e7\u00e3o existente detectada: seus saves, trof\u00e9us, mods e configura\u00e7\u00f5es ser\u00e3o "
+                               L"preservados. Depois de atualizar, abra o launcher para continuar.",
+                               L"Existing installation detected: your saves, trophies, mods, and settings will be preserved. "
+                               L"After updating, open the launcher to continue.")
+                       : ui::T(L"Depois de instalar: abra o launcher, escolha a pasta do jogo (dump do PS4, CUSA01176 ou CUSA00935) e a das DLCs, clique em Preparar "
+                               L"(s\u00f3 na primeira vez: traduz os shaders do seu jogo para Vulkan) e depois em JOGAR.",
+                               L"After installing: open the launcher, choose the game folder (PS4 dump, CUSA01176 or CUSA00935) and the DLC folder, click Prepare "
+                               L"(first time only: translates your game's shaders to Vulkan) and then PLAY."),
              info, g_small, ui::kMuted, DT_LEFT | DT_WORDBREAK);
     RECT step{S(48), S(kH - 154), S(kW - 120), S(kH - 130)}, pct{S(kW - 120), S(kH - 154), S(kW - 48), S(kH - 130)};
     ui::Text(dc, g_step, step, g_small, g_done ? ui::kGreen : ui::kText);
@@ -440,13 +578,21 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 g_focus = HIWORD(wp) == EN_SETFOCUS;
                 Invalidate();
             } else if (HIWORD(wp) == EN_CHANGE) {
+                RefreshInstallMode();
                 Invalidate();
             }
             break;
         case kBrowse: {
             const std::wstring folder = BrowseFolder(GetText(g_dir));
             if (!folder.empty()) {
-                SetWindowTextW(g_dir, (fs::path(folder) / kAppName).c_str());
+                const fs::path picked(folder);
+                const std::wstring leaf = picked.filename().wstring();
+                const bool use_directly = IsExistingInstall(picked) ||
+                                          _wcsicmp(leaf.c_str(), kAppName) == 0 ||
+                                          _wcsicmp(leaf.c_str(), kDisplayName) == 0;
+                SetWindowTextW(g_dir, (use_directly ? picked : (picked / kAppName)).c_str());
+                RefreshInstallMode();
+                Invalidate();
             }
             break;
         }
@@ -493,7 +639,11 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             g_done = true;
             g_pct = 100;
             g_launcher = *text;
-            g_step = ui::T(L"Instalado! Abra o launcher, escolha a pasta do jogo e clique em Preparar.", L"Installed! Open the launcher, choose the game folder and click Prepare.");
+            g_step = g_is_prepared
+                         ? ui::T(L"Atualizado! Seus saves e shaders foram mantidos \u2014 abra o launcher e clique em JOGAR.",
+                                 L"Updated! Your saves and prepared shaders were kept \u2014 open the launcher and click PLAY.")
+                         : ui::T(L"Instalado! Abra o launcher, escolha a pasta do jogo e clique em Preparar.",
+                                 L"Installed! Open the launcher, choose the game folder and click Prepare.");
             SetWindowTextW(g_install, ui::T(L"Abrir o launcher", L"Open the launcher"));
             SetWindowTextW(g_cancel, ui::T(L"Fechar", L"Close"));
             EnableWindow(g_install, TRUE);
@@ -553,7 +703,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR command_line, int show)
     g_font = ui::Font(15);
     g_small = ui::Font(13);
     g_label = ui::Font(11.5f, FW_SEMIBOLD);
-    g_title = ui::Font(38, FW_BLACK);
+    g_title = ui::Font(29, FW_BLACK);
     g_subtitle = ui::Font(13.5f, FW_SEMIBOLD);
     g_button = ui::Font(15, FW_SEMIBOLD);
     g_big_button = ui::Font(17, FW_BLACK);
@@ -569,18 +719,19 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR command_line, int show)
     wc.hIconSm = static_cast<HICON>(LoadImageW(instance, MAKEINTRESOURCEW(1), IMAGE_ICON, S(16), S(16), 0));
     wc.lpszClassName = L"LegoDimensionsPcSetup";
     RegisterClassExW(&wc);
-    g_main = CreateWindowExW(0, wc.lpszClassName, ui::T(L"Instalar LEGO Dimensions PC", L"Install LEGO Dimensions PC"), style, place.left, place.top, place.right,
+    g_main = CreateWindowExW(0, wc.lpszClassName, ui::T(L"Instalar / Atualizar LEGO Dimensions PC Enhanced", L"Install / Update LEGO Dimensions PC Enhanced"), style, place.left, place.top, place.right,
                              place.bottom, nullptr, nullptr, instance, nullptr);
     ui::DarkTitle(g_main);
     const int header = S(kHeader);
     g_dir = ui::Edit(g_main, S(58), header + S(26), S(kW - 300), S(24), kDir, g_font);
-    SetWindowTextW(g_dir, L"C:\\Games\\LEGO Dimensions PC");
+    SetWindowTextW(g_dir, DetectDefaultInstallDir().c_str());
     g_browse = ui::Button(g_main, ui::T(L"Procurar...", L"Browse..."), ui::Style::kSecondary, S(kW - 216), header + S(16), S(168), S(44), kBrowse, g_button, ui::kPanel);
     g_desktop = ui::Button(g_main, ui::T(L"Criar atalho na \u00e1rea de trabalho", L"Create a desktop shortcut"), ui::Style::kToggle, S(48), header + S(72), S(360), S(40), kDesktop, g_font,
                            ui::kPanel);
     ui::SetChecked(g_desktop, true);
     g_cancel = ui::Button(g_main, ui::T(L"Cancelar", L"Cancel"), ui::Style::kSecondary, S(kW - 400), S(kH - 76), S(150), S(52), kCancel, g_button);
     g_install = ui::Button(g_main, ui::T(L"INSTALAR", L"INSTALL"), ui::Style::kPrimary, S(kW - 236), S(kH - 76), S(212), S(52), kInstall, g_big_button);
+    RefreshInstallMode();
     ShowWindow(g_main, show);
     MSG msg;
     while (GetMessageW(&msg, nullptr, 0, 0)) {

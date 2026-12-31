@@ -14,6 +14,7 @@
 
 #include <SDL3/SDL.h>
 
+#include <QAction>
 #include <QApplication>
 #include <QComboBox>
 #include <QCoreApplication>
@@ -58,7 +59,9 @@
 #include <array>
 #include <atomic>
 #include <cctype>
+#include <cerrno>
 #include <cmath>
+#include <csignal>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -72,6 +75,7 @@
 #include <sstream>
 #include <string>
 #include <string_view>
+#include <strings.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/un.h>
@@ -144,7 +148,7 @@ const std::vector<QString> kResolutions = {
 const std::vector<QString> kRenderScales = {"50", "67", "75", "85", "100", "125", "150", "200"};
 const std::vector<QString> kFpsModes = {"30", "60", "livre", "livre_sem_vsync"};
 const std::vector<QString> kUpscalers = {"off", "fsr1", "dlss"};
-const std::vector<QString> kAntiAliasing = {"off", "taa", "dlssaa", "spatial"};
+const std::vector<QString> kAntiAliasing = {"off", "taa", "dlaa", "spatial"};
 const std::vector<QString> kAnisotropyLevels = {"0", "2", "4", "8", "16"};
 const std::vector<QString> kTargetResolutions = {
     "auto", "1280x720", "1600x900", "1920x1080", "2560x1080", "2560x1440", "3440x1440", "3840x2160", "5120x2880", "6144x3456", "7680x4320",
@@ -211,24 +215,56 @@ const LabeledChoice& FindChoice(const std::vector<LabeledChoice>& list, const QS
 
 // ---- UTF-8 INI helper preserving exact Windows [launcher] schema ----
 class IniFile {
+    struct CiLess {
+        bool operator()(const std::string& a, const std::string& b) const {
+            const size_t n = std::min(a.size(), b.size());
+            for (size_t i = 0; i < n; ++i) {
+                const unsigned char ca = static_cast<unsigned char>(std::tolower(static_cast<unsigned char>(a[i])));
+                const unsigned char cb = static_cast<unsigned char>(std::tolower(static_cast<unsigned char>(b[i])));
+                if (ca != cb) return ca < cb;
+            }
+            return a.size() < b.size();
+        }
+    };
+
+    static std::string Trim(std::string_view s) {
+        size_t b = 0;
+        while (b < s.size() && (s[b] == ' ' || s[b] == '\t' || s[b] == '\r' || s[b] == '\n')) ++b;
+        size_t e = s.size();
+        while (e > b && (s[e - 1] == ' ' || s[e - 1] == '\t' || s[e - 1] == '\r' || s[e - 1] == '\n')) --e;
+        return std::string(s.substr(b, e - b));
+    }
+
 public:
     explicit IniFile(const fs::path& p) : path_(p) { Reload(); }
 
     void Reload() {
         sections_.clear();
-        std::ifstream in(path_);
+        std::ifstream in(path_, std::ios::binary);
         if (!in) return;
         std::string line, cur = "launcher";
+        bool first_line = true;
         while (std::getline(in, line)) {
+            if (first_line) {
+                first_line = false;
+                if (line.size() >= 3 && static_cast<unsigned char>(line[0]) == 0xEF &&
+                    static_cast<unsigned char>(line[1]) == 0xBB && static_cast<unsigned char>(line[2]) == 0xBF) {
+                    line.erase(0, 3);
+                }
+            }
             if (!line.empty() && line.back() == '\r') line.pop_back();
-            if (line.empty() || line[0] == ';' || line[0] == '#') continue;
-            if (line.front() == '[' && line.back() == ']') {
-                cur = line.substr(1, line.size() - 2);
+            const std::string trimmed = Trim(line);
+            if (trimmed.empty() || trimmed[0] == ';' || trimmed[0] == '#') continue;
+            if (trimmed.front() == '[' && trimmed.back() == ']') {
+                const std::string sec = Trim(std::string_view(trimmed).substr(1, trimmed.size() - 2));
+                if (!sec.empty()) cur = sec;
                 continue;
             }
             const size_t eq = line.find('=');
             if (eq == std::string::npos) continue;
-            sections_[cur][line.substr(0, eq)] = line.substr(eq + 1);
+            const std::string key = Trim(std::string_view(line).substr(0, eq));
+            if (key.empty()) continue;
+            sections_[cur][key] = line.substr(eq + 1);
         }
     }
 
@@ -247,9 +283,9 @@ public:
     bool Save() const {
         std::error_code ec;
         if (!path_.parent_path().empty()) fs::create_directories(path_.parent_path(), ec);
-        std::ofstream out(path_, std::ios::trunc);
+        std::ofstream out(path_, std::ios::binary | std::ios::trunc);
         if (!out) return false;
-        auto write_sec = [&](const std::string& name, const std::map<std::string, std::string>& kv) {
+        auto write_sec = [&](const std::string& name, const std::map<std::string, std::string, CiLess>& kv) {
             out << "[" << name << "]\n";
             for (const auto& [k, v] : kv) out << k << "=" << v << "\n";
             out << "\n";
@@ -258,14 +294,14 @@ public:
             write_sec("launcher", it->second);
         }
         for (const auto& [name, kv] : sections_) {
-            if (name != "launcher") write_sec(name, kv);
+            if (CiLess()(name, "launcher") || CiLess()("launcher", name)) write_sec(name, kv);
         }
         return out.good();
     }
 
 private:
     fs::path path_;
-    std::map<std::string, std::map<std::string, std::string>> sections_;
+    std::map<std::string, std::map<std::string, std::string, CiLess>, CiLess> sections_;
 };
 
 QString CleanPathStr(QString s) {
@@ -541,6 +577,7 @@ public:
 
         version_ = ReadVersion();
         net_ = new QNetworkAccessManager(this);
+        clock_.start();
 
         if (!self_test_) {
             LoadSettings();
@@ -562,7 +599,11 @@ public:
                 if (!busy_ && !dev_tree_) CheckUpdate(false);
             });
         }
-        clock_.start();
+    }
+
+    ~LauncherWindow() override {
+        trophy_sound::Stop();
+        TerminateActiveTask();
     }
 
     int RunSelfTest(const fs::path& report_path) {
@@ -780,17 +821,36 @@ protected:
                 ev->ignore();
                 return;
             }
+            TerminateActiveTask();
         }
+        trophy_sound::Stop();
         SaveSettings();
         ev->accept();
     }
 
 private:
+    void TerminateActiveTask() {
+        if (!active_proc_) return;
+        QProcess* proc = active_proc_;
+        active_proc_ = nullptr;
+        if (proc->state() != QProcess::NotRunning) {
+            const qint64 pid = proc->processId();
+            if (pid > 0) ::kill(-static_cast<pid_t>(pid), SIGTERM);
+            proc->terminate();
+            if (!proc->waitForFinished(1500)) {
+                if (pid > 0) ::kill(-static_cast<pid_t>(pid), SIGKILL);
+                proc->kill();
+                proc->waitForFinished(500);
+            }
+        }
+    }
+
     float S(float v) const { return v * scale_; }
     QRectF U(float x, float y, float w, float h) const { return QRectF(S(x), S(y), S(w), S(h)); }
 
     fs::path IniPath() const { return root_dir_ / "launcher.ini"; }
     fs::path ModsDir() const { return root_dir_ / "mods"; }
+    fs::path LogsDir() const { return dev_tree_ ? (repo_dir_ / "build-linux" / "logs") : (root_dir_ / "logs"); }
 
     fs::path DetectRepoDir() const {
         std::error_code ec;
@@ -801,10 +861,12 @@ private:
 
     fs::path DetectRootDir(const fs::path& explicit_root) const {
         std::error_code ec;
-        if (!explicit_root.empty() && fs::is_directory(explicit_root, ec)) return explicit_root;
-        QSettings prefs("LegoDimensionsPC", "LinuxLauncher");
-        const QString saved = prefs.value("root_dir").toString();
-        if (!saved.isEmpty() && fs::is_directory(saved.toStdString(), ec)) return saved.toStdString();
+        if (!explicit_root.empty()) return explicit_root;
+        if (!self_test_) {
+            QSettings prefs("LegoDimensionsPC", "LinuxLauncher");
+            const QString saved = prefs.value("root_dir").toString();
+            if (!saved.isEmpty() && fs::is_directory(saved.toStdString(), ec)) return saved.toStdString();
+        }
         if (fs::is_regular_file(exe_dir_ / "launcher.ini", ec)) return exe_dir_;
         if (fs::is_regular_file(repo_dir_ / "launcher.ini", ec)) return repo_dir_;
         const fs::path docs = fs::path(QDir::homePath().toStdString()) / "Documents" / "LEGO Dimensions PC";
@@ -982,9 +1044,16 @@ private:
                             "--out", QString::fromStdString((root_dir_ / "assets" / "launcher").string())};
         if (!patch_dir_.isEmpty()) args << "--patch" << patch_dir_;
         connect(proc, QOverload<int, QProcess::ExitStatus>::of(&QProcess::finished), this, [this, proc](int, QProcess::ExitStatus) {
+            font_running_ = false;
             proc->deleteLater();
             LoadLegoFont();
             update();
+        });
+        connect(proc, &QProcess::errorOccurred, this, [this, proc](QProcess::ProcessError err) {
+            if (err == QProcess::FailedToStart) {
+                font_running_ = false;
+                proc->deleteLater();
+            }
         });
         proc->start("python3", args);
     }
@@ -1330,7 +1399,7 @@ private:
                         T("TAA: leve. NVIDIA DLAA: anti-aliasing temporal nativo em placas RTX.",
                           "TAA: light. NVIDIA DLAA: native temporal anti-aliasing on RTX GPUs."),
                         aa_value_ == "taa" ? QString("TAA x16")
-                        : aa_value_ == "dlssaa" ? QString("NVIDIA DLAA")
+                        : aa_value_ == "dlaa" ? QString("NVIDIA DLAA")
                         : aa_value_ == "spatial" ? T("AA espacial", "Spatial AA")
                         : T("Desligado", "Off"),
                         [this](int step) { aa_value_ = StepVec(kAntiAliasing, aa_value_, step); SaveSettings(); }});
@@ -1947,6 +2016,7 @@ private:
         anisotropy_value_ = ini.Get("filtro_anisotropico", "16");
         if (std::find(kAnisotropyLevels.begin(), kAnisotropyLevels.end(), anisotropy_value_) == kAnisotropyLevels.end()) anisotropy_value_ = "16";
         aa_value_ = ini.Get("antialiasing", "off");
+        if (aa_value_ == "dlssaa") aa_value_ = "dlaa";
         if (std::find(kAntiAliasing.begin(), kAntiAliasing.end(), aa_value_) == kAntiAliasing.end()) aa_value_ = "off";
         opt_dof_ = ini.Get("profundidade_campo", "1") != "0";
         scale_value_ = ini.Get("escala", "100");
@@ -1959,6 +2029,21 @@ private:
         hdr_paper_white_ = std::clamp(ini.Get("hdr_branco_papel", "200").toInt(), 80, 500);
         res_value_ = ini.Get("resolucao", "1920x1080");
         if (std::find(kResolutions.begin(), kResolutions.end(), res_value_) == kResolutions.end()) res_value_ = "1920x1080";
+    }
+
+    void ReloadInGameSettings() {
+        LoadGraphicsSettings();
+        IniFile ini(IniPath());
+        icons_value_ = FindChoice(kIconChoices, ini.Get("icones", icons_value_)).code;
+        trophy_sound_value_ = ini.Get("trophy_sound", trophy_sound_value_);
+        popup_style_value_ = ini.Get("popup_style", popup_style_value_);
+        blank_freq_value_ = ini.Get("blank_frequency", blank_freq_value_);
+        opt_mp_ = ini.Get("multiplayer", opt_mp_ ? "1" : "0") == "1";
+        mp_server_ = ini.Get("mp_servidor", mp_server_);
+        if (mp_server_.isEmpty()) mp_server_ = kDefaultMpServer;
+        mp_room_ = ini.Get("mp_sala", mp_room_);
+        mp_name_ = ini.Get("mp_nome", mp_name_);
+        mp_pass_ = ini.Get("mp_senha", mp_pass_);
     }
 
     void LoadSettings() {
@@ -2104,9 +2189,15 @@ private:
         env.insert("LD_LANG", Pt() ? "pt" : "en");
         env.insert("PYTHONIOENCODING", "utf-8");
         env.insert("LD_DATA_ROOT", QString::fromStdString(root_dir_.string()));
+        {
+            const QString repo_override = IniFile(IniPath()).Get("repo");
+            if (!repo_override.isEmpty()) env.insert("LD_REPO", repo_override);
+        }
         proc->setProcessEnvironment(env);
         proc->setProcessChannelMode(QProcess::MergedChannels);
+        proc->setChildProcessModifier([] { ::setpgid(0, 0); });
 
+        active_proc_ = proc;
         busy_ = true;
         task_ = task;
         pct_ = 1;
@@ -2115,8 +2206,9 @@ private:
         std::shared_ptr<std::ofstream> prep_log;
         if (task == Task::kPrepare) {
             std::error_code ec;
-            fs::create_directories(repo_dir_ / "build-linux" / "logs", ec);
-            prep_log = std::make_shared<std::ofstream>(repo_dir_ / "build-linux" / "logs" / "preparar.log", std::ios::binary | std::ios::trunc);
+            const fs::path ldir = LogsDir();
+            fs::create_directories(ldir, ec);
+            prep_log = std::make_shared<std::ofstream>(ldir / "preparar.log", std::ios::binary | std::ios::trunc);
         }
 
         connect(proc, &QProcess::readyReadStandardOutput, this, [this, proc, prep_log] {
@@ -2136,6 +2228,7 @@ private:
         });
         connect(proc, QOverload<int, QProcess::ExitStatus>::of(&QProcess::finished), this,
                 [this, proc, prep_log](int code, QProcess::ExitStatus) {
+                    if (active_proc_ == proc) active_proc_ = nullptr;
                     if (!pending_out_.isEmpty()) {
                         while (pending_out_.endsWith('\r')) pending_out_.chop(1);
                         if (!pending_out_.isEmpty()) OnLine(QString::fromUtf8(pending_out_));
@@ -2150,6 +2243,7 @@ private:
                 });
         connect(proc, &QProcess::errorOccurred, this, [this, proc, fail_pt, fail_en](QProcess::ProcessError err) {
             if (err == QProcess::FailedToStart) {
+                if (active_proc_ == proc) active_proc_ = nullptr;
                 AppendLog(T(fail_pt, fail_en));
                 busy_ = false;
                 proc->deleteLater();
@@ -2186,11 +2280,14 @@ private:
             return;
         }
         if (line.startsWith("ERRO ")) {
-            AppendLog(T("ERRO: ", "ERROR: ") + line.mid(5));
+            const QString msg = line.mid(5);
+            AppendLog(T("ERRO: ", "ERROR: ") + msg);
             if (task_ == Task::kCheck && !manual_check_) return;
-            step_ = T("Erro: ", "Error: ") + line.mid(5);
+            step_ = T("Erro: ", "Error: ") + msg;
             update();
-            QMessageBox::critical(this, "LEGO Dimensions PC", line.mid(5));
+            QTimer::singleShot(0, this, [this, msg] {
+                QMessageBox::critical(this, "LEGO Dimensions PC", msg);
+            });
             return;
         }
         if (line.contains("lote ") || line.contains("batch ")) return;
@@ -2213,7 +2310,7 @@ private:
                                     T("\nDeseja atualizar agora?", "\nDo you want to update now?");
                 if (QMessageBox::question(this, "LEGO Dimensions PC", msg) == QMessageBox::Yes) {
                     const fs::path script = FindSetupScript("atualizar.py");
-                    if (!script.empty()) RunBackground("python3", {"-u", QString::fromStdString(script.string()), "--apply"}, Task::kUpdate,
+                    if (!script.empty()) RunBackground("python3", {"-u", QString::fromStdString(script.string()), "--apply", "--root", QString::fromStdString(root_dir_.string())}, Task::kUpdate,
                                                        "ERRO: falha ao iniciar atualizar.py", "ERROR: could not start atualizar.py");
                 }
             }
@@ -2244,8 +2341,8 @@ private:
             step_ = T("Pronto! Escolha JOGAR.", "Done! Choose PLAY.");
             AppendLog(T("Preparação concluída.", "Preparation finished."));
         } else {
-            AppendLog(T("A preparação terminou com erro. Veja build-linux/logs/preparar.log.",
-                        "Preparation failed. See build-linux/logs/preparar.log."));
+            const QString log_path = QString::fromStdString((LogsDir() / "preparar.log").string());
+            AppendLog(T("A preparação terminou com erro. Veja ", "Preparation failed. See ") + log_path + ".");
         }
         UpdateStatus();
     }
@@ -2306,7 +2403,7 @@ private:
         if (script.empty()) return;
         new_version_.clear();
         notes_.clear();
-        if (RunBackground("python3", {"-u", QString::fromStdString(script.string()), "--check"}, Task::kCheck,
+        if (RunBackground("python3", {"-u", QString::fromStdString(script.string()), "--check", "--root", QString::fromStdString(root_dir_.string())}, Task::kCheck,
                           "ERRO: falha ao checar atualizações.", "ERROR: update check failed.")) {
             if (manual) { step_ = T("Procurando atualizações...", "Looking for updates..."); UpdateStatus(); }
         }
@@ -2443,11 +2540,16 @@ private:
         proc.setWorkingDirectory(QString::fromStdString(repo_dir_.string()));
         proc.setProcessChannelMode(QProcess::MergedChannels);
         proc.start("python3", args);
-        proc.waitForFinished(300000);
+        const bool finished = proc.waitForFinished(300000);
+        if (!finished) {
+            proc.kill();
+            proc.waitForFinished(2000);
+        }
         const QByteArray out = proc.readAllStandardOutput();
         std::error_code ec;
-        fs::create_directories(repo_dir_ / "build-linux" / "logs", ec);
-        std::ofstream lf(repo_dir_ / "build-linux" / "logs" / log_name, std::ios::binary | std::ios::trunc);
+        const fs::path ldir = LogsDir();
+        fs::create_directories(ldir, ec);
+        std::ofstream lf(ldir / log_name, std::ios::binary | std::ios::trunc);
         lf.write(out.constData(), out.size());
         for (const QByteArray& raw : out.split('\n')) {
             const QString line = QString::fromUtf8(raw).trimmed();
@@ -2455,7 +2557,15 @@ private:
                 AppendLog(line);
             }
         }
+        if (!finished || proc.exitStatus() != QProcess::NormalExit) return -1;
         return proc.exitCode();
+    }
+
+    template <typename Fn>
+    QAction* AddMenuAction(QMenu* menu, const QString& text, Fn&& fn) {
+        QAction* act = menu->addAction(text);
+        connect(act, &QAction::triggered, this, std::forward<Fn>(fn));
+        return act;
     }
 
     void OpenModsMenu(const QPoint& global_pos) {
@@ -2483,7 +2593,7 @@ private:
             const bool disabled = is_off(m);
             label += disabled ? "  [Disabled]" : "  [Enabled]";
             QMenu* sub = menu.addMenu(label);
-            sub->addAction(disabled ? "Enable for next launch" : "Disable for next launch", [this, m, disabled]() mutable {
+            AddMenuAction(sub, disabled ? "Enable for next launch" : "Disable for next launch", [this, m, disabled]() mutable {
                 auto list = ReadDisabledMods();
                 if (disabled) {
                     std::erase_if(list, [&](const QString& o) { return o.compare(m, Qt::CaseInsensitive) == 0; });
@@ -2494,8 +2604,8 @@ private:
                 }
                 WriteDisabledMods(list);
             });
-            sub->addAction("Details and file counts...", [this, folder, disabled] { ShowModDetails(folder, !disabled); });
-            sub->addAction("Open this mod folder", [folder] {
+            AddMenuAction(sub, "Details and file counts...", [this, folder, disabled] { ShowModDetails(folder, !disabled); });
+            AddMenuAction(sub, "Open this mod folder", [folder] {
                 QDesktopServices::openUrl(QUrl::fromLocalFile(QString::fromStdString(folder.string())));
             });
         }
@@ -2513,7 +2623,7 @@ private:
                               : T("Anomaly ligado (connorh315)", "Anomaly on (connorh315)"));
         });
         menu.addSeparator();
-        menu.addAction(T("Instalar mod (.zip, .rar, .7z)...", "Install a character or mod..."), [this] {
+        AddMenuAction(&menu, T("Instalar mod (.zip, .rar, .7z)...", "Install a character or mod..."), [this] {
             const QString archive = QFileDialog::getOpenFileName(
                 this, T("Mod para instalar", "Mod to install"), QString::fromStdString(root_dir_.string()),
                 "Mod Archives (*.zip *.rar *.7z)");
@@ -2521,13 +2631,13 @@ private:
                 RunSetupScriptSync("mods.py", {"--instalar", archive, "--mods", QString::fromStdString(ModsDir().string())}, "mods_instalar.log");
             }
         });
-        menu.addAction(T("Abrir a pasta de mods", "Open the mods folder"), [this] {
+        AddMenuAction(&menu, T("Abrir a pasta de mods", "Open the mods folder"), [this] {
             std::error_code ec;
             fs::create_directories(ModsDir(), ec);
             QDesktopServices::openUrl(QUrl::fromLocalFile(QString::fromStdString(ModsDir().string())));
         });
-        menu.addAction("View mod loading log", [this] {
-            const fs::path log = repo_dir_ / "build-linux" / "logs" / "mods.log";
+        AddMenuAction(&menu, "View mod loading log", [this] {
+            const fs::path log = LogsDir() / "mods.log";
             std::error_code ec;
             if (fs::is_regular_file(log, ec)) {
                 QDesktopServices::openUrl(QUrl::fromLocalFile(QString::fromStdString(log.string())));
@@ -2546,22 +2656,50 @@ private:
             "QMenu::item { padding: 6px 24px 6px 14px; }"
             "QMenu::item:selected { background-color: #2c3550; color: #ffc814; }"
             "QMenu::item:disabled { color: #7e87a0; }");
-        menu.addAction(T("Abrir o LegoToypad", "Open Toypad"), [this] { LaunchLegoToypad(true); });
-        menu.addAction(T("Criar atalho na Área de Trabalho", "Create desktop shortcut"), [this] { CreateDesktopShortcut(); });
-        QAction* act_prep = menu.addAction(T("Preparar o jogo", "Prepare game"), [this] { AskPrepare(); });
+        AddMenuAction(&menu, T("Abrir o LegoToypad", "Open Toypad"), [this] { LaunchLegoToypad(true); });
+        AddMenuAction(&menu, T("Criar atalho na Área de Trabalho", "Create desktop shortcut"), [this] { CreateDesktopShortcut(); });
+        QAction* act_prep = AddMenuAction(&menu, T("Preparar o jogo", "Prepare game"), [this] { AskPrepare(); });
         act_prep->setEnabled(GameFolderOk());
-        QAction* act_pipe = menu.addAction(T("Recriar os pipelines (depois de atualizar o driver)", "Rebuild pipelines (after a GPU driver update)"),
-                                           [this] { AskShaders(); });
+        QAction* act_pipe = AddMenuAction(&menu, T("Recriar os pipelines (depois de atualizar o driver)", "Rebuild pipelines (after a GPU driver update)"),
+                                          [this] { AskShaders(); });
         act_pipe->setEnabled(GameFolderOk() && Prepared());
-        menu.addAction(T("Extrair PKG...", "Extract PKG..."), [this] { ExtractPkgs(); });
-        menu.addAction(T("Transferir um save...", "Transfer a save..."), [this] { OpenTransferDialog(); });
-        menu.addAction(T("Procurar atualizações", "Check for updates"), [this] { CheckUpdate(true); });
+        AddMenuAction(&menu, T("Extrair PKG...", "Extract PKG..."), [this] { ExtractPkgs(); });
+        AddMenuAction(&menu, T("Transferir um save...", "Transfer a save..."), [this] { OpenTransferDialog(); });
+        AddMenuAction(&menu, T("Procurar atualizações", "Check for updates"), [this] { CheckUpdate(true); });
         menu.exec(global_pos);
     }
 
     // ---- XDG .desktop shortcut creator (Linux parity with CreateDesktopShortcut) ----
+    static QString EscapeDesktopExecArg(const QString& s) {
+        QString out;
+        out.reserve(s.size() + 8);
+        for (QChar c : s) {
+            if (c == '\\' || c == '"' || c == '$' || c == '`') {
+                out.append('\\');
+                out.append(c);
+            } else if (c == '%') {
+                out.append("%%");
+            } else {
+                out.append(c);
+            }
+        }
+        return out;
+    }
+
+    static QString EscapeDesktopString(const QString& s) {
+        QString out;
+        out.reserve(s.size() + 4);
+        for (QChar c : s) {
+            if (c == '\\') out.append("\\\\");
+            else if (c == '\n') out.append("\\n");
+            else if (c == '\r') out.append("\\r");
+            else out.append(c);
+        }
+        return out;
+    }
+
     void CreateDesktopShortcut() {
-        const fs::path exe = exe_dir_ / "LegoDimensionsLauncher";
+        const QString exe = QCoreApplication::applicationFilePath();
         const fs::path icon = repo_dir_ / "tools" / "dist" / "app_256.png";
         const QString content = QString(
             "[Desktop Entry]\n"
@@ -2573,10 +2711,10 @@ private:
             "Icon=%4\n"
             "Terminal=false\n"
             "Categories=Game;\n")
-            .arg(QString::fromStdString(exe.string()),
-                 QString::fromStdString(root_dir_.string()),
-                 QString::fromStdString(repo_dir_.string()),
-                 QString::fromStdString(icon.string()));
+            .arg(EscapeDesktopExecArg(exe),
+                 EscapeDesktopExecArg(QString::fromStdString(root_dir_.string())),
+                 EscapeDesktopString(QString::fromStdString(repo_dir_.string())),
+                 EscapeDesktopString(QString::fromStdString(icon.string())));
 
         int written = 0;
         const QString desktop = QStandardPaths::writableLocation(QStandardPaths::DesktopLocation);
@@ -2685,6 +2823,7 @@ private:
         lay->addWidget(ed_room);
         lay->addStretch();
 
+        bool launch_game = false;
         auto start_mp = [&](bool create) {
             QString code = CleanRoom(ed_room->text());
             if (create || code.isEmpty()) code = NewRoomCode();
@@ -2695,8 +2834,8 @@ private:
             SaveSettings();
             WakeMpServer();
             AppendLog(T("Multiplayer online: sala ", "Online multiplayer: room ") + code);
+            launch_game = true;
             dlg.accept();
-            RunGame();
         };
 
         auto* btns = new QHBoxLayout();
@@ -2715,7 +2854,9 @@ private:
         lay->addWidget(btn_cancel, 0, Qt::AlignHCenter);
 
         ed_room->setFocus();
-        dlg.exec();
+        if (dlg.exec() == QDialog::Accepted && launch_game) {
+            RunGame();
+        }
     }
 
     void OpenMpDialog() {
@@ -3022,7 +3163,12 @@ private:
             ed_src->setText(d);
             QProcess p;
             p.start("python3", {QString::fromStdString(script.string()), "--detectar", d});
-            p.waitForFinished(15000);
+            if (!p.waitForFinished(15000)) {
+                p.kill();
+                p.waitForFinished(2000);
+                status_lbl->setText(T("Tempo esgotado ao detectar o formato.", "Timed out detecting save format."));
+                return;
+            }
             status_lbl->setText(QString::fromUtf8(p.readAllStandardOutput()).trimmed());
         });
         connect(b_dst, &QPushButton::clicked, &dlg, [&] {
@@ -3048,12 +3194,19 @@ private:
                                 "--formato", cmb_fmt->currentData().toString(),
                                 "--backup", QString::fromStdString(backup.string()),
                                 "--lingua", Pt() ? "pt" : "en"});
-            p.waitForFinished(60000);
+            const bool finished = p.waitForFinished(60000);
+            if (!finished) {
+                p.kill();
+                p.waitForFinished(2000);
+            }
             const QString out = QString::fromUtf8(p.readAllStandardOutput()).trimmed();
-            status_lbl->setText(out);
-            AppendLog("Transfer: " + out.section('\n', -1));
-            if (p.exitCode() == 0) {
+            status_lbl->setText(finished ? out : T("Tempo esgotado durante a conversão.", "Timed out during save conversion."));
+            AppendLog("Transfer: " + (finished ? out.section('\n', -1) : QString("timeout")));
+            if (finished && p.exitStatus() == QProcess::NormalExit && p.exitCode() == 0) {
                 QMessageBox::information(&dlg, "LD PC Transfer", T("Conversão concluída!", "Save conversion complete!"));
+            } else {
+                QMessageBox::warning(&dlg, "LD PC Transfer",
+                                     T("A conversão falhou. Veja o status na janela.", "Save conversion failed. Check the status message."));
             }
         });
         btns->addWidget(btn_cancel);
@@ -3186,7 +3339,12 @@ private:
             if (ini.Get("mp_player", "0") == "1") all = "LD_MP_PLAYERMODE=1;" + all;
             for (const QString& pair : all.split(';', Qt::SkipEmptyParts)) {
                 const int eq = pair.indexOf('=');
-                if (eq > 0) env.insert(pair.left(eq), pair.mid(eq + 1));
+                if (eq > 0) {
+                    const QString key = pair.left(eq).trimmed();
+                    const QString val = pair.mid(eq + 1);
+                    if (val.isEmpty()) env.remove(key);
+                    else env.insert(key, val);
+                }
             }
         }
         if (opt_mp_) {
@@ -3217,15 +3375,18 @@ private:
 
         if (!opt_console_) {
             std::error_code ec;
-            fs::create_directories(repo_dir_ / "build-linux" / "logs", ec);
+            const fs::path ldir = LogsDir();
+            fs::create_directories(ldir, ec);
             const QString lname = QString("sessao_%1.log").arg(QDateTime::currentDateTime().toString("yyyyMMdd_HHmmss"));
-            const QString lpath = QString::fromStdString((repo_dir_ / "build-linux" / "logs").string()) + "/" + lname;
+            const QString lpath = QString::fromStdString(ldir.string()) + "/" + lname;
             proc->setProcessChannelMode(QProcess::MergedChannels);
             proc->setStandardOutputFile(lpath);
         }
 
         qint64 pid = 0;
         if (proc->startDetached(&pid)) {
+            game_pid_ = pid;
+            game_launch_ms_ = clock_.elapsed();
             saw_game_running_ = true;
             step_ = T("Jogo aberto. Bom jogo!", "Game started. Have fun!");
             update();
@@ -3241,14 +3402,25 @@ private:
     }
 
     void WatchGameProcess() {
-        const bool running = toypad_proc::IsExeRunning(L"lego_dimensions");
+        bool running = false;
+        if (game_pid_ > 0) {
+            running = (::kill(static_cast<pid_t>(game_pid_), 0) == 0 || errno == EPERM);
+        }
+        if (!running) {
+            running = toypad_proc::IsExeRunning(L"lego_dimensions");
+        }
         if (running) {
             saw_game_running_ = true;
             return;
         }
         if (saw_game_running_ && !running) {
+            if (game_pid_ <= 0 && game_launch_ms_ > 0 && clock_.elapsed() - game_launch_ms_ < 1500) {
+                return;
+            }
             saw_game_running_ = false;
-            LoadGraphicsSettings(); // in-game F1 menu writes to the same launcher.ini
+            game_pid_ = 0;
+            game_launch_ms_ = 0;
+            ReloadInGameSettings(); // in-game F1/F4 menus write to the same launcher.ini
             if (toypad_opened_for_game_) {
                 toypad_opened_for_game_ = false;
                 if (toypad_proc::CloseAll() > 0) {
@@ -3270,6 +3442,9 @@ private:
     bool font_running_ = false;
     bool saw_game_running_ = false;
     bool toypad_opened_for_game_ = false;
+    qint64 game_pid_ = 0;
+    qint64 game_launch_ms_ = 0;
+    QProcess* active_proc_ = nullptr;
     Task task_ = Task::kPrepare;
     int pct_ = 0;
     QString version_, new_version_, notes_, step_;

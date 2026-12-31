@@ -1,7 +1,9 @@
 // Native Linux Qt6 Virtual Toy Pad client for LEGO Dimensions PC
 // Uses the ITSeniy/LegoToypad catalog ("All Bin Files", abilities.csv, vehicles.csv)
 // and speaks the exact 127.0.0.1:9191 TCP listener protocol of lego_dimensions.
+#include <QAction>
 #include <QApplication>
+#include <QCloseEvent>
 #include <QColor>
 #include <QComboBox>
 #include <QCoreApplication>
@@ -9,11 +11,15 @@
 #include <QDrag>
 #include <QDragEnterEvent>
 #include <QDropEvent>
+#include <QElapsedTimer>
+#include <QEvent>
 #include <QFile>
 #include <QFileInfo>
 #include <QFrame>
 #include <QHBoxLayout>
+#include <QHideEvent>
 #include <QIcon>
+#include <QKeyEvent>
 #include <QLabel>
 #include <QLineEdit>
 #include <QListWidget>
@@ -27,6 +33,8 @@
 #include <QPushButton>
 #include <QRadialGradient>
 #include <QSettings>
+#include <QShowEvent>
+#include <QSocketNotifier>
 #include <QSplitter>
 #include <QStatusBar>
 #include <QTabBar>
@@ -38,13 +46,20 @@
 
 #include <algorithm>
 #include <array>
+#include <cerrno>
+#include <csignal>
 #include <cstdint>
 #include <cstring>
+#include <fcntl.h>
 #include <filesystem>
 #include <fstream>
 #include <map>
+#include <memory>
 #include <set>
 #include <string>
+#include <sys/file.h>
+#include <sys/socket.h>
+#include <unistd.h>
 #include <vector>
 
 namespace fs = std::filesystem;
@@ -55,6 +70,18 @@ constexpr int kSlots = 7;
 // Slot index -> pad zone (1 = Center, 2 = Left, 3 = Right)
 constexpr int kSlotPad[kSlots] = {1, 2, 2, 2, 3, 3, 3};
 constexpr const char* kIpcServerName = "/tmp/lego_toypad_ui.sock";
+constexpr const char* kIpcLockPath = "/tmp/lego_toypad_ui.lock";
+constexpr const char* kInputActivePath = "/tmp/lego_toypad_input_active";
+
+int g_sig_pipe[2] = {-1, -1};
+
+void PosixSignalHandler(int) {
+    if (g_sig_pipe[1] >= 0) {
+        const char b = 1;
+        const ssize_t ignored = ::write(g_sig_pipe[1], &b, 1);
+        (void)ignored;
+    }
+}
 
 struct CatalogItem {
     QString name;
@@ -137,9 +164,21 @@ fs::path FindDataDir(const QString& explicit_root) {
 // Persistent TCP client speaking the exact LegoToypad protocol on 127.0.0.1:<port>
 class ToypadClient {
 public:
-    explicit ToypadClient(int port) : port_(port) {}
+    explicit ToypadClient(int port) : port_(port) {
+        connect_backoff_.start();
+    }
 
-    void SetPort(int port) { port_ = port; }
+    ~ToypadClient() {
+        sock_.abort();
+    }
+
+    void SetPort(int port) {
+        if (port_ != port) {
+            port_ = port;
+            sock_.abort();
+            has_attempted_connect_ = false;
+        }
+    }
     int Port() const { return port_; }
 
     bool SendLoad(int pad, int index, const QByteArray& tag, const QString& path) {
@@ -157,7 +196,7 @@ public:
         msg.append(char(len & 0xFF));
         msg.append(char((len >> 8) & 0xFF));
         msg.append(p.constData(), len);
-        return SendAndRecv(msg, 0, nullptr);
+        return SendAndRecv(msg, 0, nullptr, /*user_action=*/true);
     }
 
     bool SendRemove(int pad, int index) {
@@ -165,7 +204,7 @@ public:
         msg[0] = char(2);
         msg[1] = char(pad);
         msg[2] = char(index);
-        return SendAndRecv(msg, 0, nullptr);
+        return SendAndRecv(msg, 0, nullptr, /*user_action=*/true);
     }
 
     bool SendMove(int dst_pad, int dst_idx, int src_pad, int src_idx) {
@@ -175,14 +214,14 @@ public:
         msg[2] = char(dst_idx);
         msg[3] = char(src_pad);
         msg[4] = char(src_idx);
-        return SendAndRecv(msg, 0, nullptr);
+        return SendAndRecv(msg, 0, nullptr, /*user_action=*/true);
     }
 
     bool PollLed(std::array<LedZone, 3>* out) {
         QByteArray msg(5, '\0');
         msg[0] = char(4);
         QByteArray resp;
-        if (!SendAndRecv(msg, 40, &resp) || resp.size() < 40 || resp[0] != 'L') return false;
+        if (!SendAndRecv(msg, 40, &resp, /*user_action=*/false) || resp.size() < 40 || resp[0] != 'L') return false;
         const auto* d = reinterpret_cast<const uint8_t*>(resp.constData());
         for (int z = 0; z < 3; ++z) {
             const uint8_t* zb = d + 4 + z * 12;
@@ -195,7 +234,7 @@ public:
         QByteArray msg(5, '\0');
         msg[0] = char(5);
         QByteArray resp;
-        if (!SendAndRecv(msg, 2 + kSlots * 5, &resp) || resp.size() < 2 + kSlots * 5 || resp[0] != 'T') return false;
+        if (!SendAndRecv(msg, 2 + kSlots * 5, &resp, /*user_action=*/false) || resp.size() < 2 + kSlots * 5 || resp[0] != 'T') return false;
         const auto* d = reinterpret_cast<const uint8_t*>(resp.constData());
         for (int i = 0; i < kSlots; ++i) {
             const uint8_t* s = d + 2 + i * 5;
@@ -207,28 +246,59 @@ public:
     }
 
 private:
-    bool SendAndRecv(const QByteArray& payload, int expect_bytes, QByteArray* out) {
-        QTcpSocket sock;
-        sock.connectToHost(QStringLiteral("127.0.0.1"), static_cast<quint16>(port_));
-        if (!sock.waitForConnected(250)) return false;
-        if (sock.write(payload) != payload.size() || !sock.waitForBytesWritten(300)) return false;
-        if (expect_bytes <= 0) {
-            sock.disconnectFromHost();
-            return true;
+    bool EnsureConnected(bool user_action) {
+        if (sock_.state() == QAbstractSocket::ConnectedState) return true;
+        if (!user_action && has_attempted_connect_ && connect_backoff_.elapsed() < 1000) {
+            return false;
         }
-        QByteArray buf;
-        buf.reserve(expect_bytes);
-        while (buf.size() < expect_bytes) {
-            if (!sock.waitForReadyRead(300)) break;
-            buf.append(sock.read(expect_bytes - buf.size()));
+        has_attempted_connect_ = true;
+        connect_backoff_.restart();
+        sock_.abort();
+        sock_.connectToHost(QStringLiteral("127.0.0.1"), static_cast<quint16>(port_));
+        if (!sock_.waitForConnected(user_action ? 150 : 60)) {
+            sock_.abort();
+            return false;
         }
-        sock.disconnectFromHost();
-        if (buf.size() < expect_bytes) return false;
-        if (out) *out = std::move(buf);
+        sock_.setSocketOption(QAbstractSocket::LowDelayOption, 1);
         return true;
     }
 
+    bool SendAndRecv(const QByteArray& payload, int expect_bytes, QByteArray* out, bool user_action) {
+        for (int attempt = 0; attempt < 2; ++attempt) {
+            const bool was_connected = (sock_.state() == QAbstractSocket::ConnectedState);
+            if (!EnsureConnected(user_action || attempt > 0)) return false;
+
+            if (sock_.write(payload) != payload.size() || !sock_.waitForBytesWritten(150)) {
+                sock_.abort();
+                if (was_connected) continue;
+                return false;
+            }
+            if (expect_bytes <= 0) {
+                sock_.flush();
+                return true;
+            }
+            QByteArray buf;
+            buf.reserve(expect_bytes);
+            while (buf.size() < expect_bytes) {
+                if (sock_.bytesAvailable() == 0 && !sock_.waitForReadyRead(150)) break;
+                const QByteArray chunk = sock_.read(expect_bytes - buf.size());
+                if (chunk.isEmpty()) break;
+                buf.append(chunk);
+            }
+            if (buf.size() >= expect_bytes) {
+                if (out) *out = std::move(buf);
+                return true;
+            }
+            sock_.abort();
+            if (!was_connected) return false;
+        }
+        return false;
+    }
+
     int port_ = 9191;
+    QTcpSocket sock_;
+    QElapsedTimer connect_backoff_;
+    bool has_attempted_connect_ = false;
 };
 
 // Interactive 7-slot LEGO Dimensions Toy Pad widget with live LED zone glow & drag-and-drop
@@ -486,8 +556,8 @@ private:
 class ToypadWindow : public QMainWindow {
     Q_OBJECT
 public:
-    ToypadWindow(const fs::path& data_dir, int port)
-        : data_dir_(data_dir), client_(port) {
+    ToypadWindow(const fs::path& data_dir, int port, pid_t parent_pid)
+        : data_dir_(data_dir), client_(port), parent_pid_(parent_pid) {
         setWindowTitle("LEGO Dimensions — Virtual Toy Pad");
         resize(940, 740);
         ApplyDarkStyle();
@@ -503,11 +573,56 @@ public:
     }
 
     ~ToypadWindow() override {
+        SetInputActive(false);
         if (ipc_server_) ipc_server_->close();
         QLocalServer::removeServer(kIpcServerName);
     }
 
+    void PresentWindow(bool focus_search) {
+        showNormal();
+        raise();
+        activateWindow();
+        SetInputActive(true);
+        if (focus_search && search_edit_) {
+            search_edit_->setFocus();
+            search_edit_->selectAll();
+        }
+    }
+
+protected:
+    void showEvent(QShowEvent* ev) override {
+        QMainWindow::showEvent(ev);
+        if (isActiveWindow()) SetInputActive(true);
+    }
+
+    void hideEvent(QHideEvent* ev) override {
+        SetInputActive(false);
+        QMainWindow::hideEvent(ev);
+    }
+
+    void closeEvent(QCloseEvent* ev) override {
+        SetInputActive(false);
+        QMainWindow::closeEvent(ev);
+    }
+
+    void changeEvent(QEvent* ev) override {
+        if (ev->type() == QEvent::ActivationChange) {
+            SetInputActive(isVisible() && isActiveWindow());
+        }
+        QMainWindow::changeEvent(ev);
+    }
+
 private:
+    void SetInputActive(bool active) {
+        if (active == input_active_) return;
+        input_active_ = active;
+        if (active) {
+            std::ofstream out(kInputActivePath, std::ios::trunc);
+            if (out) out << static_cast<long>(::getpid()) << "\n";
+        } else {
+            ::unlink(kInputActivePath);
+        }
+    }
     void ApplyDarkStyle() {
         setStyleSheet(
             "QMainWindow, QWidget { background-color: #141822; color: #e8edf6; font-family: 'Noto Sans', 'DejaVu Sans', sans-serif; }"
@@ -725,12 +840,13 @@ private:
             const int cat_idx = item->data(Qt::UserRole).toInt();
             if (cat_idx < 0 || cat_idx >= static_cast<int>(catalog_.size())) return;
             QMenu menu(this);
-            menu.addAction("Place in Selected Slot", [this, cat_idx] { LoadCatalogItem(cat_idx, pad_widget_->SelectedSlot()); });
-            menu.addAction("Place in Next Free Slot", [this, cat_idx] { LoadCatalogItem(cat_idx, PickTargetSlot()); });
+            QAction* act_sel = menu.addAction("Place in Selected Slot");
+            connect(act_sel, &QAction::triggered, this, [this, cat_idx] { LoadCatalogItem(cat_idx, pad_widget_->SelectedSlot()); });
+            QAction* act_free = menu.addAction("Place in Next Free Slot");
+            connect(act_free, &QAction::triggered, this, [this, cat_idx] { LoadCatalogItem(cat_idx, PickTargetSlot()); });
             const bool fav = catalog_[cat_idx].favorite;
-            menu.addAction(fav ? "Remove from Favorites" : "Add to Favorites", [this, cat_idx] {
-                ToggleFavorite(cat_idx);
-            });
+            QAction* act_fav = menu.addAction(fav ? "Remove from Favorites" : "Add to Favorites");
+            connect(act_fav, &QAction::triggered, this, [this, cat_idx] { ToggleFavorite(cat_idx); });
             menu.exec(grid_->viewport()->mapToGlobal(pos));
         });
         root->addWidget(grid_, 1);
@@ -913,6 +1029,11 @@ private:
     }
 
     void PollGame() {
+        if (parent_pid_ > 1 && ::kill(parent_pid_, 0) != 0 && errno == ESRCH) {
+            QCoreApplication::quit();
+            return;
+        }
+
         std::array<LedZone, 3> leds{};
         const bool ok = client_.PollLed(&leds);
         if (ok != connected_) {
@@ -932,23 +1053,36 @@ private:
             if (client_.PollSnapshot(&snap)) {
                 bool changed = false;
                 for (int i = 0; i < kSlots; ++i) {
+                    const int snap_pad = snap[i].first ? snap[i].first : kSlotPad[i];
                     const uint32_t id = snap[i].second;
                     if (id == 0 && slots_[i].occupied) {
                         slots_[i] = SlotState{kSlotPad[i], 0, {}, {}, {}, false};
                         changed = true;
-                    } else if (id != 0 && !slots_[i].occupied) {
-                        slots_[i].occupied = true;
-                        slots_[i].pad = snap[i].first ? snap[i].first : kSlotPad[i];
-                        slots_[i].id = id;
-                        // Try matching catalog vehicle ID
-                        for (const auto& c : catalog_) {
-                            if (c.tag_id == id) {
-                                slots_[i].name = c.name;
-                                slots_[i].icon_path = c.icon_path;
-                                break;
-                            }
+                    } else if (id != 0) {
+                        const bool new_slot = !slots_[i].occupied;
+                        const bool id_replaced = slots_[i].occupied && slots_[i].id != 0 && slots_[i].id != id;
+                        const bool pad_changed = slots_[i].occupied && slots_[i].pad != snap_pad;
+                        if (slots_[i].occupied && slots_[i].id == 0) {
+                            slots_[i].id = id;
                         }
-                        changed = true;
+                        if (new_slot || id_replaced || pad_changed) {
+                            slots_[i].occupied = true;
+                            slots_[i].pad = snap_pad;
+                            slots_[i].id = id;
+                            if (new_slot || id_replaced) {
+                                slots_[i].name.clear();
+                                slots_[i].icon_path.clear();
+                                slots_[i].bin_path.clear();
+                                for (const auto& c : catalog_) {
+                                    if (c.tag_id == id) {
+                                        slots_[i].name = c.name;
+                                        slots_[i].icon_path = c.icon_path;
+                                        break;
+                                    }
+                                }
+                            }
+                            changed = true;
+                        }
                     }
                 }
                 if (changed) pad_widget_->SetSlots(slots_);
@@ -962,18 +1096,39 @@ private:
         if (ipc_server_->listen(kIpcServerName)) {
             connect(ipc_server_, &QLocalServer::newConnection, this, [this] {
                 while (auto* sock = ipc_server_->nextPendingConnection()) {
-                    connect(sock, &QLocalSocket::readyRead, this, [this, sock] {
-                        const QByteArray cmd = sock->readAll().trimmed();
+                    auto buf = std::make_shared<QByteArray>();
+                    auto* timeout = new QTimer(sock);
+                    timeout->setSingleShot(true);
+                    timeout->start(500);
+                    connect(timeout, &QTimer::timeout, sock, &QLocalSocket::disconnectFromServer);
+
+                    auto handle_cmd = [this, sock](const QByteArray& raw_cmd) {
+                        const QByteArray cmd = raw_cmd.trimmed();
+                        if (cmd.isEmpty()) return;
                         if (cmd == "QUIT") {
                             QCoreApplication::quit();
+                        } else if (cmd == "QUICK") {
+                            PresentWindow(/*focus_search=*/true);
                         } else {
-                            showNormal();
-                            raise();
-                            activateWindow();
+                            PresentWindow(/*focus_search=*/false);
                         }
                         sock->disconnectFromServer();
+                    };
+
+                    connect(sock, &QLocalSocket::readyRead, this, [sock, buf, handle_cmd] {
+                        buf->append(sock->readAll());
+                        const int nl = buf->indexOf('\n');
+                        if (nl >= 0) {
+                            handle_cmd(buf->left(nl));
+                            buf->clear();
+                        } else if (buf->size() > 256) {
+                            sock->disconnectFromServer();
+                        }
                     });
-                    connect(sock, &QLocalSocket::disconnected, sock, &QObject::deleteLater);
+                    connect(sock, &QLocalSocket::disconnected, this, [sock, buf, handle_cmd] {
+                        if (!buf->isEmpty()) handle_cmd(*buf);
+                        sock->deleteLater();
+                    });
                 }
             });
         }
@@ -998,6 +1153,8 @@ private:
 
     fs::path data_dir_;
     ToypadClient client_;
+    pid_t parent_pid_ = 0;
+    bool input_active_ = false;
     std::vector<CatalogItem> catalog_;
     QStringList all_franchises_;
     std::set<QString> all_abilities_;
@@ -1024,34 +1181,86 @@ private:
 #include "main.moc"
 
 int main(int argc, char* argv[]) {
-    // If another instance is already listening, just raise it and exit.
+    QApplication app(argc, argv);
+    app.setApplicationName("LegoToypad");
+
     bool start_hidden = false;
+    bool quick_mode = false;
     int port = 9191;
+    pid_t parent_pid = 0;
     QString explicit_root;
     for (int i = 1; i < argc; ++i) {
         if (!std::strcmp(argv[i], "--port") && i + 1 < argc) {
             port = std::atoi(argv[++i]);
         } else if (!std::strcmp(argv[i], "--root") && i + 1 < argc) {
             explicit_root = QString::fromUtf8(argv[++i]);
+        } else if (!std::strcmp(argv[i], "--parent-pid") && i + 1 < argc) {
+            parent_pid = static_cast<pid_t>(std::atol(argv[++i]));
         } else if (!std::strcmp(argv[i], "--hidden") || !std::strcmp(argv[i], "--background")) {
             start_hidden = true;
+        } else if (!std::strcmp(argv[i], "--quick")) {
+            quick_mode = true;
+            start_hidden = false;
+        } else if (!std::strcmp(argv[i], "--show")) {
+            start_hidden = false;
         }
     }
 
-    {
+    // Serialize single-instance startup via advisory flock so concurrent launches never unlink each other's socket.
+    auto try_ping_existing = [&]() -> bool {
         QLocalSocket probe;
         probe.connectToServer(kIpcServerName);
-        if (probe.waitForConnected(150)) {
-            if (!start_hidden) {
-                probe.write("SHOW\n");
-                probe.waitForBytesWritten(150);
+        if (!probe.waitForConnected(150)) return false;
+        if (!start_hidden) {
+            probe.write(quick_mode ? "QUICK\n" : "SHOW\n");
+            probe.waitForBytesWritten(150);
+        }
+        return true;
+    };
+
+    const int lock_fd = ::open(kIpcLockPath, O_CREAT | O_RDWR | O_CLOEXEC, 0600);
+    if (lock_fd >= 0) {
+        bool locked = (::flock(lock_fd, LOCK_EX | LOCK_NB) == 0);
+        for (int attempt = 0; !locked && attempt < 15; ++attempt) {
+            if (try_ping_existing()) {
+                ::close(lock_fd);
+                return 0;
             }
+            ::usleep(50000);
+            locked = (::flock(lock_fd, LOCK_EX | LOCK_NB) == 0);
+        }
+        if (!locked) {
+            try_ping_existing();
+            ::close(lock_fd);
             return 0;
         }
     }
 
-    QApplication app(argc, argv);
-    app.setApplicationName("LegoToypad");
+    if (try_ping_existing()) {
+        if (lock_fd >= 0) ::close(lock_fd);
+        return 0;
+    }
+
+    // Cleanly handle SIGTERM/SIGINT so ToypadWindow's destructor removes the UNIX socket & input-active file.
+    if (::socketpair(AF_UNIX, SOCK_STREAM, 0, g_sig_pipe) == 0) {
+        ::fcntl(g_sig_pipe[0], F_SETFL, O_NONBLOCK);
+        ::fcntl(g_sig_pipe[1], F_SETFL, O_NONBLOCK);
+        ::fcntl(g_sig_pipe[0], F_SETFD, FD_CLOEXEC);
+        ::fcntl(g_sig_pipe[1], F_SETFD, FD_CLOEXEC);
+        auto* sig_notifier = new QSocketNotifier(g_sig_pipe[0], QSocketNotifier::Read, &app);
+        QObject::connect(sig_notifier, &QSocketNotifier::activated, &app, [sig_notifier](int) {
+            sig_notifier->setEnabled(false);
+            char tmp[16];
+            while (::read(g_sig_pipe[0], tmp, sizeof(tmp)) > 0) {}
+            QCoreApplication::quit();
+        });
+        struct sigaction sa{};
+        sa.sa_handler = PosixSignalHandler;
+        sigemptyset(&sa.sa_mask);
+        sa.sa_flags = SA_RESTART;
+        ::sigaction(SIGTERM, &sa, nullptr);
+        ::sigaction(SIGINT, &sa, nullptr);
+    }
 
     // Read LegoToypad.ini if present (for default port / opacity)
     const fs::path exe_dir = fs::path(QCoreApplication::applicationDirPath().toStdString());
@@ -1066,9 +1275,13 @@ int main(int argc, char* argv[]) {
     }
 
     const fs::path data_dir = FindDataDir(explicit_root);
-    ToypadWindow win(data_dir, port);
+    ToypadWindow win(data_dir, port, parent_pid);
     if (!start_hidden) {
-        win.show();
+        win.PresentWindow(/*focus_search=*/quick_mode);
     }
-    return app.exec();
+    const int rc = app.exec();
+    if (g_sig_pipe[0] >= 0) ::close(g_sig_pipe[0]);
+    if (g_sig_pipe[1] >= 0) ::close(g_sig_pipe[1]);
+    if (lock_fd >= 0) ::close(lock_fd);
+    return rc;
 }

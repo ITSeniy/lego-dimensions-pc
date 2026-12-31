@@ -1,4 +1,5 @@
 #include "runtime/crash_handler.h"
+#include "runtime/crash_popup.h"
 #include "common/platform.h"
 
 #include <map>
@@ -297,6 +298,10 @@ LONG CALLBACK VectoredHandler(EXCEPTION_POINTERS* info) {
     hle::log::PrintSummary();
     hle::log::StopCapture();
     std::fflush(stdout);
+    char summary[160] = {};
+    std::snprintf(summary, sizeof(summary), "%s (0x%08lX) at %s", name, rec->ExceptionCode,
+                  DescribeAddress(c.Rip).c_str());
+    LaunchCrashPopup(summary);
     TerminateProcess(GetCurrentProcess(), 2);
     return EXCEPTION_CONTINUE_SEARCH;
 }
@@ -347,17 +352,25 @@ void PrintHostStack(const char* why) {
 
 void InstallCrashHandler() {
     AddVectoredExceptionHandler(1, VectoredHandler);
-    std::signal(SIGABRT, [](int) { PrintHostStack("ABORT"); });
+    std::signal(SIGABRT, [](int) {
+        PrintHostStack("ABORT");
+        hle::log::StopCapture();
+        LaunchCrashPopup("SIGABRT (abort called)");
+    });
     std::set_terminate([] {
+        std::string msg = "std::terminate";
         try {
             if (auto e = std::current_exception()) std::rethrow_exception(e);
             std::printf("std::terminate sem excecao\n");
         } catch (const std::exception& e) {
             std::printf("std::terminate: %s\n", e.what());
+            msg = std::string("std::terminate: ") + e.what();
         } catch (...) {
             std::printf("std::terminate: excecao desconhecida\n");
         }
         PrintHostStack("TERMINATE");
+        hle::log::StopCapture();
+        LaunchCrashPopup(msg.c_str());
         std::_Exit(3);
     });
 }
@@ -1238,6 +1251,9 @@ void PosixSignalHandler(int sig, siginfo_t* si, void* uctx) {
     hle::log::PrintSummary();
     hle::log::StopCapture();
     std::fflush(stdout);
+    char summary[160] = {};
+    std::snprintf(summary, sizeof(summary), "Signal %d at %s", sig, DescribeAddress(rip).c_str());
+    LaunchCrashPopup(summary);
     _exit(2);
 }
 
@@ -1269,17 +1285,25 @@ void InstallCrashHandler() {
     sigaction(SIGILL, &sa, nullptr);
     sigaction(SIGFPE, &sa, nullptr);
     std::signal(SIGPIPE, SIG_IGN);
-    std::signal(SIGABRT, [](int) { PrintHostStack("ABORT"); });
+    std::signal(SIGABRT, [](int) {
+        PrintHostStack("ABORT");
+        hle::log::StopCapture();
+        LaunchCrashPopup("SIGABRT (abort called)");
+    });
     std::set_terminate([] {
+        std::string msg = "std::terminate";
         try {
             if (auto e = std::current_exception()) std::rethrow_exception(e);
             std::printf("std::terminate without exception\n");
         } catch (const std::exception& e) {
             std::printf("std::terminate: %s\n", e.what());
+            msg = std::string("std::terminate: ") + e.what();
         } catch (...) {
             std::printf("std::terminate: unknown exception\n");
         }
         PrintHostStack("TERMINATE");
+        hle::log::StopCapture();
+        LaunchCrashPopup(msg.c_str());
         std::_Exit(3);
     });
 }

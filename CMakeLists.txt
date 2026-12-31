@@ -84,6 +84,7 @@ add_executable(lego_dimensions
     src/patcher/fs_tls_patcher.cpp
     src/runtime/orbis_tls.cpp
     src/runtime/crash_handler.cpp
+    src/runtime/crash_popup.cpp
     src/runtime/multiplayer.cpp
     src/runtime/mp_net.cpp
     src/runtime/hwmon.cpp

@@ -271,6 +271,15 @@ bool GetWindowRectPx(void* win, RECT* rc) {
 } // namespace
 #endif
 
+namespace hle {
+void SetMouseLookMode(int mode);
+int GetMouseLookMode();
+void SetMouseLookSensitivity(int pct);
+int GetMouseLookSensitivity();
+void AccumulateMouseLookDelta(int dx, int dy);
+void SetMouseRightHeld(bool down);
+} // namespace hle
+
 namespace hle::gnm {
 void WarmupStatus(char* text, size_t size); // hle_gnm.cpp
 void SetButtonIcons(const char* name); // hle_gnm.cpp
@@ -579,8 +588,11 @@ enum MenuIdx {
     kMenuPopupStyle,
     kMenuBlankFreq,
     kMenuDiscordRpc,
+    kMenuMouseLook,
+    kMenuMouseSens,
     kMenuMpRoom,
     kMenuMpJoin,
+    kMenuQuitGame,
     kMenuCount
 };
 
@@ -638,8 +650,11 @@ static std::array<MenuItem, kMenuCount> g_menu_items{{
     {"POPUP STYLE", {"PS5", "PS4", "PS3", "XBOX ONE", "XBOX 360", "WII U", "STEAM", "SWITCH"}, 0}, // 3.0: trophy_popup::kStyleKeys
     {"BLANK FREQUENCY", {"900 HZ", "600 HZ", "300 HZ", "120 HZ", "60 HZ"}, 0},
     {"DISCORD RICH PRESENCE", {"OFF", "ON"}, 1},
+    {"MOUSE LOOK", {"OFF", "HOLD RMB", "ALWAYS"}, 0},
+    {"MOUSE SENSITIVITY", {}, 100},
     {"MULTIPLAYER ROOM (F4)", {"< PRESS ENTER >"}, 0},
-    {"JOIN/CONFIG ROOM (F3)", {"< PRESS ENTER >"}, 0}
+    {"JOIN/CONFIG ROOM (F3)", {"< PRESS ENTER >"}, 0},
+    {"QUIT TO DESKTOP", {"< PRESS ENTER >"}, 0}
 }};
 constexpr int kMenuGraphicsLast = kMenuHdrPaperWhite; // ultima linha da pagina Graficos (Opcoes do jogo)
 std::array<std::atomic<int>, kMenuGraphicsLast + 1> g_graphics_saved{};
@@ -1257,6 +1272,24 @@ void SetWindowResolution(u32 width, u32 height) {
 
 namespace {
 
+static void PerformCleanShutdown(const char* reason) {
+    std::printf("\n%s\n", reason);
+    FlushImageSettingsIni();
+    hle::toypad::SavePortalState();
+    render::VulkanRenderer::Instance().SavePipelineCache();
+    hle::log::StopCapture();
+    runtime::discord_rpc::Stop();
+    runtime::mp_net::Stop(); // 4.0: avisa o servidor que saiu (o TerminateProcess/_exit pula o atexit)
+#ifdef _WIN32
+    if (!toypad_proc::IsExeRunning(L"LegoDimensionsLauncher.exe")) {
+        toypad_proc::CloseAll();
+    }
+    TerminateProcess(GetCurrentProcess(), 0);
+#else
+    _exit(0);
+#endif
+}
+
 static void ApplyAndSaveVideoSettings() {
     if (g_menu_selected == kMenuMpRoom) { // 4.1: "SALA DO MULTIPLAYER (F4)"
         g_video_menu_open = false;
@@ -1267,6 +1300,10 @@ static void ApplyAndSaveVideoSettings() {
         g_video_menu_open = false;
         hle::videoout::OpenMpRoomDialog();
         return;
+    }
+    if (g_menu_selected == kMenuQuitGame) {
+        g_video_menu_open = false;
+        PerformCleanShutdown("Game exited via F1 menu (Quit to Desktop).");
     }
     void* hwnd = WindowHandle();
 
@@ -1478,6 +1515,17 @@ static void ApplyAndSaveVideoSettings() {
         runtime::discord_rpc::SetEnabled(drpc);
     }
 
+    // Mouse Look & Sensitivity (live apply)
+    if (g_menu_items.size() > static_cast<size_t>(kMenuMouseSens)) {
+        static const wchar_t* const kMlStr[] = {L"off", L"rmb", L"always"};
+        const int ml = std::clamp(g_menu_items[kMenuMouseLook].selected.load(), 0, 2);
+        const int ms = std::clamp(g_menu_items[kMenuMouseSens].selected.load(), 25, 250);
+        WriteLauncherIni(L"mouse_look", kMlStr[ml]);
+        WriteLauncherIni(L"mouse_sensitivity", std::to_wstring(ms).c_str());
+        hle::SetMouseLookMode(ml);
+        hle::SetMouseLookSensitivity(ms);
+    }
+
 }
 
 static void InitMenuDefaults() {
@@ -1523,10 +1571,15 @@ static void InitMenuDefaults() {
         g_menu_items[kMenuBlankFreq].options = {"900 HZ (FLUIDO)", "600 HZ", "300 HZ", "120 HZ", "60 HZ"};
         g_menu_items[kMenuDiscordRpc].label = "DISCORD RICH PRESENCE";
         g_menu_items[kMenuDiscordRpc].options = {"DESLIGADO", "LIGADO"};
+        g_menu_items[kMenuMouseLook].label = "CAMERA COM MOUSE";
+        g_menu_items[kMenuMouseLook].options = {"DESLIGADA", "SEGURAR BOTAO DIR.", "SEMPRE"};
+        g_menu_items[kMenuMouseSens].label = "SENSIBILIDADE MOUSE";
         g_menu_items[kMenuMpRoom].label = "SALA DO MULTIPLAYER (F4)";
         g_menu_items[kMenuMpRoom].options = {"< APERTE ENTER >"};
         g_menu_items[kMenuMpJoin].label = "ENTRAR NA SALA (F3)";
         g_menu_items[kMenuMpJoin].options = {"< APERTE ENTER >"};
+        g_menu_items[kMenuQuitGame].label = "SAIR DO JOGO";
+        g_menu_items[kMenuQuitGame].options = {"< APERTE ENTER >"};
     }
     const auto ini = GetLauncherIniPath();
     if (!ini.empty()) {
@@ -1592,6 +1645,8 @@ static void InitMenuDefaults() {
         SetBlankFrequency(bf);
     }
     g_menu_items[kMenuDiscordRpc].selected = runtime::discord_rpc::IsEnabled() ? 1 : 0;
+    g_menu_items[kMenuMouseLook].selected = hle::GetMouseLookMode();
+    g_menu_items[kMenuMouseSens].selected = hle::GetMouseLookSensitivity();
     for (const MenuRes& r : g_res_list) {
         g_menu_items[kMenuRes].options.push_back(std::to_string(r.w) + "X" + std::to_string(r.h));
     }
@@ -1722,7 +1777,7 @@ std::string VideoMenuValue(int index, bool pt) {
         // ligado, mas o Windows esta em SDR nesta tela (ou o driver nao oferece HDR)
         return pt ? "< LIGADO (TELA EM SDR) >" : "< ON (DISPLAY IN SDR) >";
     }
-    const std::string option = (index == kMenuGamma || index == kMenuSharpness)
+    const std::string option = (index == kMenuGamma || index == kMenuSharpness || index == kMenuMouseSens)
         ? std::to_string(sel) + "%"
         : (sel >= 0 && sel < static_cast<int>(item.options.size()) ? item.options[sel] : std::string{});
     return "< " + option + " >";
@@ -1748,6 +1803,10 @@ static void StepVideoMenuOption(int delta) {
     }
     if (g_menu_selected == kMenuHdrPaperWhite) {
         item.selected = std::clamp((item.selected.load() + delta * 10) / 10 * 10, kHdrWhiteMin, kHdrWhiteMax);
+        return;
+    }
+    if (g_menu_selected == kMenuMouseSens) {
+        item.selected = std::clamp((item.selected.load() + delta * 25) / 25 * 25, 25, 250);
         return;
     }
     const int count = static_cast<int>(item.options.size());
@@ -3992,24 +4051,42 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) {
         }
         return DefWindowProcA(hwnd, msg, wparam, lparam);
     }
-    case WM_SETCURSOR:
-        if (g_fullscreen && LOWORD(lparam) == HTCLIENT) {
+    case WM_INPUT: {
+        const int ml = hle::GetMouseLookMode();
+        const bool any_overlay = g_video_menu_open.load() || g_image_menu_open.load() ||
+                                 g_mp_panel_open.load() || IsChatTyping() || IsMpDialogOpen() ||
+                                 g_achievements_overlay_open.load() || g_logs_overlay_open.load() ||
+                                 ToypadOwnsInput();
+        if (ml > 0 && !any_overlay && WindowHasFocus()) {
+            UINT size = 0;
+            GetRawInputData(reinterpret_cast<HRAWINPUT>(lparam), RID_INPUT, nullptr, &size, sizeof(RAWINPUTHEADER));
+            if (size > 0 && size <= 128) {
+                alignas(8) BYTE buf[128];
+                if (GetRawInputData(reinterpret_cast<HRAWINPUT>(lparam), RID_INPUT, buf, &size, sizeof(RAWINPUTHEADER)) == size) {
+                    const auto* raw = reinterpret_cast<const RAWINPUT*>(buf);
+                    if (raw->header.dwType == RIM_TYPEMOUSE && !(raw->data.mouse.usFlags & MOUSE_MOVE_ABSOLUTE)) {
+                        if (ml == 2 || (ml == 1 && (GetAsyncKeyState(VK_RBUTTON) & 0x8000))) {
+                            hle::AccumulateMouseLookDelta(raw->data.mouse.lLastX, raw->data.mouse.lLastY);
+                        }
+                    }
+                }
+            }
+        }
+        return DefWindowProcA(hwnd, msg, wparam, lparam);
+    }
+    case WM_SETCURSOR: {
+        const bool any_overlay = g_video_menu_open.load() || g_image_menu_open.load() ||
+                                 g_mp_panel_open.load() || IsChatTyping() || IsMpDialogOpen() ||
+                                 g_achievements_overlay_open.load() || g_logs_overlay_open.load() ||
+                                 ToypadOwnsInput();
+        if ((g_fullscreen || (hle::GetMouseLookMode() == 2 && !any_overlay && WindowHasFocus())) && LOWORD(lparam) == HTCLIENT) {
             SetCursor(nullptr);
             return TRUE;
         }
         return DefWindowProcA(hwnd, msg, wparam, lparam);
+    }
     case WM_CLOSE:
-        std::printf("\nJanela fechada pelo usuario.\n");
-        FlushImageSettingsIni();
-        hle::toypad::SavePortalState();
-        render::VulkanRenderer::Instance().SavePipelineCache();
-        hle::log::StopCapture();
-        runtime::discord_rpc::Stop();
-        runtime::mp_net::Stop(); // 4.0: avisa o servidor que saiu (o TerminateProcess pula o atexit)
-        if (!toypad_proc::IsExeRunning(L"LegoDimensionsLauncher.exe")) {
-            toypad_proc::CloseAll();
-        }
-        TerminateProcess(GetCurrentProcess(), 0);
+        PerformCleanShutdown("Janela fechada pelo usuario.");
         return 0;
     default:
         break;
@@ -4069,6 +4146,14 @@ void WindowThread() {
         return;
     }
     g_hwnd.store(hwnd);
+    {
+        RAWINPUTDEVICE rid{};
+        rid.usUsagePage = 0x01; // HID_USAGE_PAGE_GENERIC
+        rid.usUsage = 0x02;     // HID_USAGE_GENERIC_MOUSE
+        rid.dwFlags = 0;        // foreground only
+        rid.hwndTarget = hwnd;
+        RegisterRawInputDevices(&rid, 1, sizeof(rid));
+    }
     if (g_start_fullscreen.load()) {
         SetFullscreen(hwnd, true);
     }
@@ -4546,13 +4631,27 @@ void WindowThread() {
     u64 last_mouse_move_ms = 0;
     bool chat_text_active = false;
     bool cursor_visible = true;
+    bool rel_mouse_active = false;
+    auto is_any_overlay = [&]() {
+        return g_video_menu_open.load() || g_image_menu_open.load() ||
+               g_mp_panel_open.load() || IsChatTyping() || IsMpDialogOpen() ||
+               g_achievements_overlay_open.load() || g_logs_overlay_open.load() ||
+               g_save_modal_open.load(std::memory_order_acquire) ||
+               g_mp_modal_open.load(std::memory_order_acquire) ||
+               ToypadOwnsInput();
+    };
     auto sync_cursor = [&](bool force) {
         const bool focused = g_window_focused.load(std::memory_order_relaxed);
         const bool modal_open = g_save_modal_open.load(std::memory_order_acquire) ||
                                 g_mp_modal_open.load(std::memory_order_acquire);
-        const bool recent_mouse = !g_fullscreen && last_mouse_move_ms != 0 &&
+        const bool want_rel = focused && !is_any_overlay() && hle::GetMouseLookMode() == 2;
+        if (force || want_rel != rel_mouse_active) {
+            rel_mouse_active = want_rel;
+            SDL_SetWindowRelativeMouseMode(win, rel_mouse_active);
+        }
+        const bool recent_mouse = !g_fullscreen && !rel_mouse_active && last_mouse_move_ms != 0 &&
                                   (platform::TickMs() - last_mouse_move_ms) < 2500;
-        const bool want_visible = !focused || modal_open || recent_mouse;
+        const bool want_visible = !rel_mouse_active && (!focused || modal_open || recent_mouse);
         if (force || want_visible != cursor_visible) {
             cursor_visible = want_visible;
             if (cursor_visible) SDL_ShowCursor();
@@ -4585,14 +4684,7 @@ void WindowThread() {
             switch (ev.type) {
             case SDL_EVENT_QUIT:
             case SDL_EVENT_WINDOW_CLOSE_REQUESTED:
-                std::printf("\nWindow closed by user.\n");
-                FlushImageSettingsIni();
-                hle::toypad::SavePortalState();
-                render::VulkanRenderer::Instance().SavePipelineCache();
-                hle::log::StopCapture();
-                runtime::discord_rpc::Stop();
-                runtime::mp_net::Stop();
-                _exit(0);
+                PerformCleanShutdown("Window closed by user.");
                 break;
             case SDL_EVENT_WINDOW_RESIZED:
             case SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED:
@@ -4604,6 +4696,7 @@ void WindowThread() {
                 break;
             case SDL_EVENT_WINDOW_FOCUS_LOST:
                 g_window_focused.store(false, std::memory_order_relaxed);
+                hle::SetMouseRightHeld(false);
                 padsdl::ClearKeys();
                 sync_cursor(true);
                 break;
@@ -4611,6 +4704,11 @@ void WindowThread() {
                 sync_cursor(true);
                 break;
             case SDL_EVENT_MOUSE_MOTION:
+                if (const int ml = hle::GetMouseLookMode(); ml > 0 && !is_any_overlay() && g_window_focused.load(std::memory_order_relaxed)) {
+                    if (ml == 2 || (ml == 1 && (ev.motion.state & SDL_BUTTON_RMASK))) {
+                        hle::AccumulateMouseLookDelta(static_cast<int>(ev.motion.xrel), static_cast<int>(ev.motion.yrel));
+                    }
+                }
                 if (!g_fullscreen) {
                     last_mouse_move_ms = platform::TickMs();
                     sync_cursor(false);
@@ -4636,12 +4734,20 @@ void WindowThread() {
                 }
                 break;
             case SDL_EVENT_MOUSE_BUTTON_DOWN:
+                if (ev.button.button == SDL_BUTTON_RIGHT) {
+                    hle::SetMouseRightHeld(true);
+                }
                 if (ev.button.button == SDL_BUTTON_LEFT) {
                     if (g_save_modal_open.load(std::memory_order_acquire)) {
                         SaveModalHandleMouse(ev.button.x, ev.button.y, ev.button.clicks);
                     } else if (g_mp_modal_open.load(std::memory_order_acquire)) {
                         MpModalHandleMouse(ev.button.x, ev.button.y);
                     }
+                }
+                break;
+            case SDL_EVENT_MOUSE_BUTTON_UP:
+                if (ev.button.button == SDL_BUTTON_RIGHT) {
+                    hle::SetMouseRightHeld(false);
                 }
                 break;
             case SDL_EVENT_MOUSE_WHEEL: {

@@ -26,6 +26,8 @@
 #include <cmath>
 #include <cstddef>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <mutex>
 #include <string>
 #include <vector>
@@ -318,6 +320,140 @@ bool Key(int scancode) {
 bool g_had_focus = false;
 bool g_blocked[512] = {};
 
+struct KeyBindings {
+#ifdef _WIN32
+    int start = VK_RETURN;
+    int jump = VK_SPACE;
+    int action = VK_ESCAPE;
+    int attack = 'X';
+    int character = 'Y';
+    int dpad_up = VK_UP;
+    int dpad_right = VK_RIGHT;
+    int dpad_down = VK_DOWN;
+    int dpad_left = VK_LEFT;
+    int l1 = 'Q';
+    int r1 = 'E';
+    int l2 = '1';
+    int r2 = '3';
+    int l3 = 0;
+    int r3 = 0;
+    int toypad = VK_TAB;
+    int move_left = 'A';
+    int move_right = 'D';
+    int move_up = 'W';
+    int move_down = 'S';
+    int cam_left = 'J';
+    int cam_right = 'L';
+    int cam_up = 'I';
+    int cam_down = 'K';
+#else
+    int start = SDL_SCANCODE_RETURN;
+    int jump = SDL_SCANCODE_SPACE;
+    int action = SDL_SCANCODE_ESCAPE;
+    int attack = SDL_SCANCODE_X;
+    int character = SDL_SCANCODE_Y;
+    int dpad_up = SDL_SCANCODE_UP;
+    int dpad_right = SDL_SCANCODE_RIGHT;
+    int dpad_down = SDL_SCANCODE_DOWN;
+    int dpad_left = SDL_SCANCODE_LEFT;
+    int l1 = SDL_SCANCODE_Q;
+    int r1 = SDL_SCANCODE_E;
+    int l2 = SDL_SCANCODE_1;
+    int r2 = SDL_SCANCODE_3;
+    int l3 = 0;
+    int r3 = 0;
+    int toypad = SDL_SCANCODE_TAB;
+    int move_left = SDL_SCANCODE_A;
+    int move_right = SDL_SCANCODE_D;
+    int move_up = SDL_SCANCODE_W;
+    int move_down = SDL_SCANCODE_S;
+    int cam_left = SDL_SCANCODE_J;
+    int cam_right = SDL_SCANCODE_L;
+    int cam_up = SDL_SCANCODE_I;
+    int cam_down = SDL_SCANCODE_K;
+#endif
+};
+
+KeyBindings g_keys{};
+std::atomic<int> g_mouse_look_mode{0}; // 0=off, 1=hold RMB, 2=always
+std::atomic<int> g_mouse_look_sens{100}; // 25..250%
+std::atomic<int> g_mouse_dx{0};
+std::atomic<int> g_mouse_dy{0};
+std::atomic<bool> g_mouse_rmb_held{false};
+float g_mouse_vx = 0.0f;
+float g_mouse_vy = 0.0f;
+
+int ParseKeyName(const std::string& raw, int fallback) {
+    std::string s;
+    for (unsigned char c : raw) {
+        if (!std::isspace(c)) s += static_cast<char>(std::toupper(c));
+    }
+    if (s.empty()) return fallback;
+    if (s == "NONE" || s == "OFF" || s == "UNBOUND") return 0;
+#ifdef _WIN32
+    if (s.size() == 1) {
+        const char c = s[0];
+        if ((c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')) return static_cast<int>(c);
+    }
+    if (s.rfind("0X", 0) == 0 && s.size() > 2) {
+        const unsigned long v = std::strtoul(s.c_str() + 2, nullptr, 16);
+        if (v > 0 && v < 256) return static_cast<int>(v);
+    }
+    static constexpr struct { const char* name; int code; } kTable[] = {
+        {"SPACE", VK_SPACE},       {"ENTER", VK_RETURN},     {"RETURN", VK_RETURN},
+        {"ESC", VK_ESCAPE},        {"ESCAPE", VK_ESCAPE},    {"TAB", VK_TAB},
+        {"BACKSPACE", VK_BACK},    {"BACK", VK_BACK},        {"SHIFT", VK_SHIFT},
+        {"LSHIFT", VK_LSHIFT},     {"RSHIFT", VK_RSHIFT},    {"CTRL", VK_CONTROL},
+        {"LCTRL", VK_LCONTROL},    {"RCTRL", VK_RCONTROL},   {"ALT", VK_MENU},
+        {"LALT", VK_LMENU},        {"RALT", VK_RMENU},       {"UP", VK_UP},
+        {"DOWN", VK_DOWN},         {"LEFT", VK_LEFT},        {"RIGHT", VK_RIGHT},
+        {"INSERT", VK_INSERT},     {"INS", VK_INSERT},       {"DELETE", VK_DELETE},
+        {"DEL", VK_DELETE},        {"HOME", VK_HOME},        {"END", VK_END},
+        {"PGUP", VK_PRIOR},        {"PAGEUP", VK_PRIOR},     {"PGDN", VK_NEXT},
+        {"PAGEDOWN", VK_NEXT},     {"LMB", VK_LBUTTON},      {"MOUSE1", VK_LBUTTON},
+        {"RMB", VK_RBUTTON},       {"MOUSE2", VK_RBUTTON},   {"MMB", VK_MBUTTON},
+        {"MOUSE3", VK_MBUTTON},    {"MOUSE4", VK_XBUTTON1},  {"X1", VK_XBUTTON1},
+        {"MOUSE5", VK_XBUTTON2},   {"X2", VK_XBUTTON2},
+        {"F1", VK_F1}, {"F2", VK_F2}, {"F3", VK_F3}, {"F4", VK_F4},
+        {"F5", VK_F5}, {"F6", VK_F6}, {"F7", VK_F7}, {"F8", VK_F8},
+        {"F9", VK_F9}, {"F10", VK_F10}, {"F11", VK_F11}, {"F12", VK_F12},
+        {"NUM0", VK_NUMPAD0}, {"NUM1", VK_NUMPAD1}, {"NUM2", VK_NUMPAD2}, {"NUM3", VK_NUMPAD3},
+        {"NUM4", VK_NUMPAD4}, {"NUM5", VK_NUMPAD5}, {"NUM6", VK_NUMPAD6}, {"NUM7", VK_NUMPAD7},
+        {"NUM8", VK_NUMPAD8}, {"NUM9", VK_NUMPAD9},
+    };
+#else
+    if (s.size() == 1) {
+        const char c = s[0];
+        if (c >= 'A' && c <= 'Z') return SDL_SCANCODE_A + (c - 'A');
+        if (c >= '1' && c <= '9') return SDL_SCANCODE_1 + (c - '1');
+        if (c == '0') return SDL_SCANCODE_0;
+    }
+    static constexpr struct { const char* name; int code; } kTable[] = {
+        {"SPACE", SDL_SCANCODE_SPACE},       {"ENTER", SDL_SCANCODE_RETURN},     {"RETURN", SDL_SCANCODE_RETURN},
+        {"ESC", SDL_SCANCODE_ESCAPE},        {"ESCAPE", SDL_SCANCODE_ESCAPE},    {"TAB", SDL_SCANCODE_TAB},
+        {"BACKSPACE", SDL_SCANCODE_BACKSPACE},{"BACK", SDL_SCANCODE_BACKSPACE},  {"SHIFT", SDL_SCANCODE_LSHIFT},
+        {"LSHIFT", SDL_SCANCODE_LSHIFT},     {"RSHIFT", SDL_SCANCODE_RSHIFT},    {"CTRL", SDL_SCANCODE_LCTRL},
+        {"LCTRL", SDL_SCANCODE_LCTRL},       {"RCTRL", SDL_SCANCODE_RCTRL},      {"ALT", SDL_SCANCODE_LALT},
+        {"LALT", SDL_SCANCODE_LALT},         {"RALT", SDL_SCANCODE_RALT},        {"UP", SDL_SCANCODE_UP},
+        {"DOWN", SDL_SCANCODE_DOWN},         {"LEFT", SDL_SCANCODE_LEFT},        {"RIGHT", SDL_SCANCODE_RIGHT},
+        {"INSERT", SDL_SCANCODE_INSERT},     {"INS", SDL_SCANCODE_INSERT},       {"DELETE", SDL_SCANCODE_DELETE},
+        {"DEL", SDL_SCANCODE_DELETE},        {"HOME", SDL_SCANCODE_HOME},        {"END", SDL_SCANCODE_END},
+        {"PGUP", SDL_SCANCODE_PAGEUP},       {"PAGEUP", SDL_SCANCODE_PAGEUP},    {"PGDN", SDL_SCANCODE_PAGEDOWN},
+        {"PAGEDOWN", SDL_SCANCODE_PAGEDOWN},
+        {"F1", SDL_SCANCODE_F1}, {"F2", SDL_SCANCODE_F2}, {"F3", SDL_SCANCODE_F3}, {"F4", SDL_SCANCODE_F4},
+        {"F5", SDL_SCANCODE_F5}, {"F6", SDL_SCANCODE_F6}, {"F7", SDL_SCANCODE_F7}, {"F8", SDL_SCANCODE_F8},
+        {"F9", SDL_SCANCODE_F9}, {"F10", SDL_SCANCODE_F10}, {"F11", SDL_SCANCODE_F11}, {"F12", SDL_SCANCODE_F12},
+        {"NUM0", SDL_SCANCODE_KP_0}, {"NUM1", SDL_SCANCODE_KP_1}, {"NUM2", SDL_SCANCODE_KP_2}, {"NUM3", SDL_SCANCODE_KP_3},
+        {"NUM4", SDL_SCANCODE_KP_4}, {"NUM5", SDL_SCANCODE_KP_5}, {"NUM6", SDL_SCANCODE_KP_6}, {"NUM7", SDL_SCANCODE_KP_7},
+        {"NUM8", SDL_SCANCODE_KP_8}, {"NUM9", SDL_SCANCODE_KP_9},
+    };
+#endif
+    for (const auto& entry : kTable) {
+        if (s == entry.name) return entry.code;
+    }
+    return fallback;
+}
+
 bool FreshKey(int code) {
     if (code <= 0 || code >= 512) return false;
     const bool down = Key(code);
@@ -334,9 +470,14 @@ void ReadKeyboard(Input& in, bool player1 = true) {
     const bool any_overlay = videoout::IsVideoSettingsMenuOpen() || videoout::IsImageSettingsMenuOpen() ||
                              videoout::IsMpRoomMenuOpen() || videoout::IsChatTyping() ||
                              videoout::IsMpDialogOpen() ||
-                             videoout::IsAchievementsMenuOpen() || videoout::IsLogsMenuOpen();
+                             videoout::IsAchievementsMenuOpen() || videoout::IsLogsMenuOpen() ||
+                             videoout::ToypadOwnsInput();
     if (!g_keyboard_enabled || !videoout::WindowHasFocus() || any_overlay) {
         g_had_focus = false;
+        g_mouse_dx.store(0, std::memory_order_relaxed);
+        g_mouse_dy.store(0, std::memory_order_relaxed);
+        g_mouse_vx = 0.0f;
+        g_mouse_vy = 0.0f;
         return;
     }
     if (!g_had_focus) {
@@ -345,24 +486,23 @@ void ReadKeyboard(Input& in, bool player1 = true) {
             g_blocked[k] = Key(k);
         }
     }
+    const KeyBindings& k = g_keys;
+    const int mouse_mode = player1 ? g_mouse_look_mode.load(std::memory_order_relaxed) : 0;
     const struct {
         int key;
         u32 orbis;
     } map[] = {
-#ifdef _WIN32
-        {VK_RETURN, kOptions}, {VK_SPACE, kCross}, {VK_ESCAPE, kCircle}, {'X', kSquare}, {'Y', kTriangle},
-        {VK_UP, kUp},          {VK_RIGHT, kRight}, {VK_DOWN, kDown},     {VK_LEFT, kLeft},
-        {'Q', kL1},            {'E', kR1},         {'1', kL2},           {'3', kR2},     {VK_TAB, kTouchPad},
-#else
-        {SDL_SCANCODE_RETURN, kOptions}, {SDL_SCANCODE_SPACE, kCross}, {SDL_SCANCODE_ESCAPE, kCircle},
-        {SDL_SCANCODE_X, kSquare},       {SDL_SCANCODE_Y, kTriangle},
-        {SDL_SCANCODE_UP, kUp},          {SDL_SCANCODE_RIGHT, kRight}, {SDL_SCANCODE_DOWN, kDown},
-        {SDL_SCANCODE_LEFT, kLeft},      {SDL_SCANCODE_Q, kL1},        {SDL_SCANCODE_E, kR1},
-        {SDL_SCANCODE_1, kL2},           {SDL_SCANCODE_3, kR2},        {SDL_SCANCODE_TAB, kTouchPad},
-#endif
+        {k.start, kOptions},   {k.jump, kCross},       {k.action, kCircle},  {k.attack, kSquare},
+        {k.character, kTriangle},
+        {k.dpad_up, kUp},      {k.dpad_right, kRight}, {k.dpad_down, kDown}, {k.dpad_left, kLeft},
+        {k.l1, kL1},           {k.r1, kR1},            {k.l2, kL2},          {k.r2, kR2},
+        {k.l3, kL3},           {k.r3, kR3},            {k.toypad, kTouchPad},
     };
     bool any = false;
     for (const auto& m : map) {
+#ifdef _WIN32
+        if (m.key == VK_RBUTTON && mouse_mode == 1) continue;
+#endif
         if (FreshKey(m.key)) {
             in.buttons |= m.orbis;
             any = true;
@@ -374,23 +514,60 @@ void ReadKeyboard(Input& in, bool player1 = true) {
     if (in.buttons & kR2) {
         in.r2 = 255;
     }
-    // WASD = analogico esquerdo, IJKL = direito
+    // Left stick (WASD by default), right stick (IJKL by default)
+    if (FreshKey(k.move_left)) in.lx = 0x00;
+    if (FreshKey(k.move_right)) in.lx = 0xFF;
+    if (FreshKey(k.move_up)) in.ly = 0x00;
+    if (FreshKey(k.move_down)) in.ly = 0xFF;
+    bool cam_key_held = false;
+    if (FreshKey(k.cam_left))  { in.rx = 0x00; cam_key_held = true; }
+    if (FreshKey(k.cam_right)) { in.rx = 0xFF; cam_key_held = true; }
+    if (FreshKey(k.cam_up))    { in.ry = 0x00; cam_key_held = true; }
+    if (FreshKey(k.cam_down))  { in.ry = 0xFF; cam_key_held = true; }
+    for (const int code : {k.move_left, k.move_right, k.move_up, k.move_down, k.cam_left, k.cam_right, k.cam_up, k.cam_down}) {
+        any = any || (code > 0 && code < 512 && !g_blocked[code] && Key(code));
+    }
+
+    // Optional Mouse Look camera (feeds right analog stick)
+    if (mouse_mode > 0) {
+        const int raw_dx = g_mouse_dx.exchange(0, std::memory_order_relaxed);
+        const int raw_dy = g_mouse_dy.exchange(0, std::memory_order_relaxed);
 #ifdef _WIN32
-    constexpr int kA = 'A', kD = 'D', kW = 'W', kS = 'S', kJ = 'J', kL = 'L', kI = 'I', kK = 'K';
+        const bool rmb_down = Key(VK_RBUTTON);
 #else
-    constexpr int kA = SDL_SCANCODE_A, kD = SDL_SCANCODE_D, kW = SDL_SCANCODE_W, kS = SDL_SCANCODE_S;
-    constexpr int kJ = SDL_SCANCODE_J, kL = SDL_SCANCODE_L, kI = SDL_SCANCODE_I, kK = SDL_SCANCODE_K;
+        const bool rmb_down = g_mouse_rmb_held.load(std::memory_order_relaxed);
 #endif
-    if (FreshKey(kA)) in.lx = 0x00;
-    if (FreshKey(kD)) in.lx = 0xFF;
-    if (FreshKey(kW)) in.ly = 0x00;
-    if (FreshKey(kS)) in.ly = 0xFF;
-    if (FreshKey(kJ)) in.rx = 0x00;
-    if (FreshKey(kL)) in.rx = 0xFF;
-    if (FreshKey(kI)) in.ry = 0x00;
-    if (FreshKey(kK)) in.ry = 0xFF;
-    for (const int k : {kA, kD, kW, kS, kJ, kL, kI, kK}) {
-        any = any || (!g_blocked[k] && Key(k));
+        const bool active = (mouse_mode == 2) || (mouse_mode == 1 && rmb_down);
+        if (active && !cam_key_held) {
+            const float sens = static_cast<float>(g_mouse_look_sens.load(std::memory_order_relaxed)) / 100.0f;
+            g_mouse_vx = g_mouse_vx * 0.45f + static_cast<float>(raw_dx) * (6.5f * sens);
+            g_mouse_vy = g_mouse_vy * 0.45f + static_cast<float>(raw_dy) * (6.5f * sens);
+            if (std::fabs(g_mouse_vx) < 1.2f) g_mouse_vx = 0.0f;
+            if (std::fabs(g_mouse_vy) < 1.2f) g_mouse_vy = 0.0f;
+            if (g_mouse_vx != 0.0f || g_mouse_vy != 0.0f) {
+                if (in.rx == 0x80) in.rx = static_cast<u8>(std::clamp(128 + static_cast<int>(g_mouse_vx), 0, 255));
+                if (in.ry == 0x80) in.ry = static_cast<u8>(std::clamp(128 + static_cast<int>(g_mouse_vy), 0, 255));
+                any = true;
+            }
+        } else {
+            g_mouse_vx = 0.0f;
+            g_mouse_vy = 0.0f;
+        }
+#ifdef _WIN32
+        if (mouse_mode == 2) {
+            if (HWND hwnd = static_cast<HWND>(videoout::WindowHandle())) {
+                RECT rc{};
+                if (GetClientRect(hwnd, &rc) && rc.right > 0 && rc.bottom > 0) {
+                    POINT center{rc.right / 2, rc.bottom / 2};
+                    ClientToScreen(hwnd, &center);
+                    POINT cur{};
+                    if (GetCursorPos(&cur) && (std::abs(cur.x - center.x) > 4 || std::abs(cur.y - center.y) > 4)) {
+                        SetCursorPos(center.x, center.y);
+                    }
+                }
+            }
+        }
+#endif
     }
     if (any && player1 && g_last_device.exchange(1) != 1) {
         log::Tagged("PAD", "t=%.1fs keyboard in use", Seconds());
@@ -1077,6 +1254,119 @@ void PadMacroTick(u64 draws, u64 stable_frames) {
 
 void SetLoadGameMacro(bool enabled) {
     g_macro_enabled = enabled;
+}
+
+void SetMouseLookMode(int mode) {
+    g_mouse_look_mode.store(std::clamp(mode, 0, 2), std::memory_order_relaxed);
+    g_mouse_dx.store(0, std::memory_order_relaxed);
+    g_mouse_dy.store(0, std::memory_order_relaxed);
+    g_mouse_vx = 0.0f;
+    g_mouse_vy = 0.0f;
+}
+
+int GetMouseLookMode() {
+    return g_mouse_look_mode.load(std::memory_order_relaxed);
+}
+
+void SetMouseLookSensitivity(int pct) {
+    g_mouse_look_sens.store(std::clamp(pct, 25, 250), std::memory_order_relaxed);
+}
+
+int GetMouseLookSensitivity() {
+    return g_mouse_look_sens.load(std::memory_order_relaxed);
+}
+
+void AccumulateMouseLookDelta(int dx, int dy) {
+    g_mouse_dx.fetch_add(dx, std::memory_order_relaxed);
+    g_mouse_dy.fetch_add(dy, std::memory_order_relaxed);
+}
+
+void SetMouseRightHeld(bool down) {
+    g_mouse_rmb_held.store(down, std::memory_order_relaxed);
+}
+
+void LoadPadConfigFromIni(const std::filesystem::path& ini_path) {
+    std::ifstream in(ini_path);
+    if (!in) return;
+
+    auto trim = [](std::string s) {
+        while (!s.empty() && std::isspace(static_cast<unsigned char>(s.front()))) s.erase(s.begin());
+        while (!s.empty() && std::isspace(static_cast<unsigned char>(s.back()))) s.pop_back();
+        return s;
+    };
+    auto lower = [](std::string s) {
+        for (char& c : s) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        return s;
+    };
+
+    std::string section;
+    std::string line;
+    int custom_count = 0;
+    while (std::getline(in, line)) {
+        // Strip UTF-8 BOM if present on line 1
+        if (line.size() >= 3 && static_cast<unsigned char>(line[0]) == 0xEF &&
+            static_cast<unsigned char>(line[1]) == 0xBB && static_cast<unsigned char>(line[2]) == 0xBF) {
+            line.erase(0, 3);
+        }
+        line = trim(line);
+        if (line.empty() || line[0] == ';' || line[0] == '#') continue;
+        if (line.front() == '[' && line.back() == ']') {
+            section = lower(trim(line.substr(1, line.size() - 2)));
+            continue;
+        }
+        const size_t eq = line.find('=');
+        if (eq == std::string::npos) continue;
+        const std::string key = lower(trim(line.substr(0, eq)));
+        const std::string val = trim(line.substr(eq + 1));
+
+        if (section == "launcher") {
+            if (key == "mouse_look") {
+                const std::string lv = lower(val);
+                if (lv == "rmb" || lv == "1") SetMouseLookMode(1);
+                else if (lv == "always" || lv == "on" || lv == "2") SetMouseLookMode(2);
+                else SetMouseLookMode(0);
+            } else if (key == "mouse_sensitivity") {
+                const int sens = std::atoi(val.c_str());
+                if (sens > 0) SetMouseLookSensitivity(sens);
+            }
+        } else if (section == "keys") {
+            int* slot = nullptr;
+            if (key == "start") slot = &g_keys.start;
+            else if (key == "jump") slot = &g_keys.jump;
+            else if (key == "action") slot = &g_keys.action;
+            else if (key == "attack") slot = &g_keys.attack;
+            else if (key == "character") slot = &g_keys.character;
+            else if (key == "dpad_up") slot = &g_keys.dpad_up;
+            else if (key == "dpad_right") slot = &g_keys.dpad_right;
+            else if (key == "dpad_down") slot = &g_keys.dpad_down;
+            else if (key == "dpad_left") slot = &g_keys.dpad_left;
+            else if (key == "l1") slot = &g_keys.l1;
+            else if (key == "r1") slot = &g_keys.r1;
+            else if (key == "l2") slot = &g_keys.l2;
+            else if (key == "r2") slot = &g_keys.r2;
+            else if (key == "l3") slot = &g_keys.l3;
+            else if (key == "r3") slot = &g_keys.r3;
+            else if (key == "toypad") slot = &g_keys.toypad;
+            else if (key == "move_left") slot = &g_keys.move_left;
+            else if (key == "move_right") slot = &g_keys.move_right;
+            else if (key == "move_up") slot = &g_keys.move_up;
+            else if (key == "move_down") slot = &g_keys.move_down;
+            else if (key == "cam_left") slot = &g_keys.cam_left;
+            else if (key == "cam_right") slot = &g_keys.cam_right;
+            else if (key == "cam_up") slot = &g_keys.cam_up;
+            else if (key == "cam_down") slot = &g_keys.cam_down;
+            if (slot) {
+                const int parsed = ParseKeyName(val, *slot);
+                if (parsed != *slot) {
+                    *slot = parsed;
+                    ++custom_count;
+                }
+            }
+        }
+    }
+    if (custom_count > 0) {
+        std::printf("[PAD] Loaded %d custom keyboard binding(s) from [keys] in launcher.ini\n", custom_count);
+    }
 }
 
 bool SetPadInputScript(const char* text) {

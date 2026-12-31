@@ -29,10 +29,17 @@ All notable changes to **LEGO Dimensions PC Enhanced** (community fork of `vasco
 - Fixed SDL gamepad `BUTTON_DOWN` race and kept `MAILBOX` present mode at 30/60 FPS so fullscreen overlays remain visible on NVIDIA GPUs.
 - Fixed English character/vehicle display-name typos in `toypad_portraits.tsv` (e.g. `Unikitty`, `Beetlejuice`).
 
-### Discord Rich Presence & Hardware Hints
-- Added zero-dependency native Windows IPC **Discord Rich Presence** (`src/runtime/discord_rpc.cpp`): maps 100% of base + Year 1/2 DLC worlds, story/level/story-pack levels, and battle arenas, shows live Toy Pad figures, online multiplayer party size (without exposing room code/password), and trophy progress.
-- Added live `DISCORD RICH PRESENCE` toggle in the `F1` menu, Advanced tab toggle in `LegoDimensionsLauncher.exe`, `--no-discord-rpc` CLI flag, and optional `launcher.ini` customization keys.
+### Native Linux x86-64 Port
+- Added full native Linux x86-64 support (`src/common/platform.h`, POSIX TLS/crash handler, SDL3 windowing/input/audio, FFmpeg video playback, Cairo/Pango trophy popups, OpenSSL/libcurl networking, `hidapi-hidraw` physical ToyPad, and Unix-socket Discord Rich Presence IPC).
+- Added native Qt6 Linux launcher (`tools/launcher_linux`) with 1:1 Windows feature parity and native Qt6 Linux `LegoToypad` (`tools/toypad_linux`) with Quick-Swap IPC and cursor auto-hide.
+
+### Discord Rich Presence, Input & QoL
+- Added zero-dependency native IPC **Discord Rich Presence** (`src/runtime/discord_rpc.cpp`, Windows Named Pipe & Linux Unix socket): maps 100% of base + Year 1/2 DLC worlds, story/level/story-pack levels, and battle arenas, shows live Toy Pad figures, online multiplayer party size (without exposing room code/password), and trophy progress.
+- Added live `DISCORD RICH PRESENCE` toggle in the `F1` menu, Advanced tab toggle in `LegoDimensionsLauncher` (Windows & Linux), `--no-discord-rpc` CLI flag, and optional `launcher.ini` customization keys.
 - Added `NvOptimusEnablement` and `AmdPowerXpressRequestHighPerformance` exports to prefer the discrete GPU on hybrid laptops.
+- Added cross-platform **Crash Report Dialog** (`--crash-report` in `src/runtime/crash_popup.cpp`): on unhandled crash, offers to open a pre-filled GitHub Issue (with version, OS, GPU, crash address, and log excerpt) and reveal the session log.
+- Added **`QUIT TO DESKTOP`** to the `F1` menu for clean keyboard/gamepad shutdown.
+- Added customizable **`[keys]` keyboard bindings** in `launcher.ini` (Windows & Linux) and live **`MOUSE LOOK`** (`OFF` / `HOLD RMB` / `ALWAYS`) + **`MOUSE SENSITIVITY`** (`25%–250%`) in `F1`.
 
 ### Stability, Saves, Trophies, Localization & Packaging
 - Fixed `Ngs2WatchThread` dangling-handle crash (#19), boot `MEM1_out_of_memory` crash with corrupt/modded DLC archives (#45), black/stale streaming textures (#30), and HLE thread-safety races.

@@ -352,7 +352,7 @@ std::string BuildSetActivityJson(const ActivitySnapshot& snap, uint32_t pid, uin
 
 #ifdef _WIN32
 using IpcHandle = HANDLE;
-constexpr IpcHandle kInvalidIpc = INVALID_HANDLE_VALUE;
+const IpcHandle kInvalidIpc = INVALID_HANDLE_VALUE;
 
 void CloseIpc(IpcHandle h) {
     if (h != kInvalidIpc) CloseHandle(h);

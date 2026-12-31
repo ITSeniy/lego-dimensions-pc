@@ -2,8 +2,8 @@
 
 **English** | [Русский](README.ru.md) | [Português (upstream archive)](README.pt-BR.md)
 
-An unofficial native Windows x64 port of the PS4 version of **LEGO Dimensions** (`CUSA01176` EU / `CUSA00935` US, update `01.24`).  
-This is a community-maintained fork of [`vascon-es/lego-dimensions-pc`](https://github.com/vascon-es/lego-dimensions-pc), continuing development after upstream `v4.5.3` with major performance, rendering, upscaler, ultrawide, ToyPad, and stability improvements.
+An unofficial native **Windows x64 & Linux x86-64** port of the PS4 version of **LEGO Dimensions** (`CUSA01176` EU / `CUSA00935` US, update `01.24`).  
+This is a community-maintained fork of [`vascon-es/lego-dimensions-pc`](https://github.com/vascon-es/lego-dimensions-pc), continuing development after upstream `v4.5.3` with full native Linux support and major performance, rendering, upscaler, ultrawide, ToyPad, and stability improvements.
 
 It is **not** a PS4 emulator: the game binary runs natively on x64, PS4 system libraries are reimplemented on Windows, GCN graphics are translated to Vulkan 1.3, and shaders are pre-translated from your own dump.
 
@@ -13,6 +13,7 @@ It is **not** a PS4 emulator: the game binary runs natively on x64, PS4 system l
 
 ## What's New in Enhanced
 
+- **Native Linux x86-64 Port:** full native Linux build (SDL3 + Vulkan 1.3, FFmpeg video, hidraw physical ToyPad, native Qt6 `LegoDimensionsLauncher` & `LegoToypad` with Quick-Swap IPC, and Unix-socket Discord Rich Presence) — no Wine or Proton required.
 - **Pipelined Renderer & VRAM Optimizations:** 3-stage pipeline (Game → Async Submit → Render Thread, 2 frames in flight), `DEVICE_LOCAL` VRAM geometry/storage buffers, barrier batching, and GNM Submit optimizations for **+35–94% FPS** in CPU-heavy scenes and dramatically reduced stutters.
 - **Live Settings (No Restart):** Render Scale (`50%–200%`), Window Resolution, Target Upscale Resolution, Anisotropic Filtering, Upscaler, and Anti-Aliasing apply immediately in-game.
 - **NVIDIA DLSS 4 / DLAA & Native-Res UI:**
@@ -21,7 +22,8 @@ It is **not** a PS4 emulator: the game binary runs natively on x64, PS4 system l
   - To enable DLSS 4 / DLAA, place your own `nvngx_dlss.dll` into `build\` next to `lego_dimensions.exe`.
 - **Ultrawide (21:9+) & Visual Fixes:** fixed ultrawide dialog portrait rings, loading screen, minimap, build manuals, 1440p SSAO horizontal banding, and Adventure Time / Teen Titans Go cel-outline rendering above 1080p.
 - **Native LegoToypad Integration:** bundled updated [`LegoToypad`](https://github.com/ITSeniy/LegoToypad) with zero focus-loss IPC, non-blocking TCP listener, and unified gamepad controls (**short tap `SELECT/BACK`** → Quick-Swap HUD; **hold ≥ 350 ms** → Full Catalog).
-- **Discord Rich Presence:** built-in, zero-dependency IPC showing your current world/level/arena (100% base + Year 1/2 DLC), active Toy Pad figures, online multiplayer room count, and trophy progress, with live toggle in `F1` / Launcher.
+- **Discord Rich Presence:** built-in, zero-dependency IPC (Windows Named Pipe / Linux Unix socket) showing your current world/level/arena (100% base + Year 1/2 DLC), active Toy Pad figures, online multiplayer room count, and trophy progress, with live toggle in `F1` / Launcher.
+- **Keyboard Remapping, Mouse Look & QoL:** customizable `[keys]` bindings in `launcher.ini`, live `MOUSE LOOK` (`OFF` / `HOLD RMB` / `ALWAYS`) & `MOUSE SENSITIVITY` in `F1`, `QUIT TO DESKTOP` in `F1`, and an automatic crash-report dialog with pre-filled GitHub Issue link + session log highlight.
 - **Built-in Profilers:** **F6** GPU pass/bandwidth profiler and **F7** CPU/frame-pipeline profiler.
 - **Stability & Quality-of-Life:** fixes for `Ngs2WatchThread` crash, boot `MEM1_out_of_memory` crash, black streaming textures, accurate 30/60 FPS pacing, Latin American Spanish (`es-mx`), save sorting, trophy merging, and GitHub updater rate-limit resilience.
 
@@ -39,7 +41,7 @@ Grab `LEGO_Dimensions_PC_Setup.exe` (installer) or `LEGO_Dimensions_PC_Portable.
 
 ## Requirements
 
-- **OS:** Windows 10 (1803+) or Windows 11, 64-bit.
+- **OS:** Windows 10 (1803+) / Windows 11 (64-bit) or Linux x86-64 (Vulkan 1.3 + SDL3; Qt6 for the native launcher & ToyPad).
 - **GPU:** Vulkan 1.3 capable GPU with up-to-date drivers (tested on AMD Radeon and NVIDIA GeForce RTX).
 - **RAM:** 16 GB recommended (8 GB may stutter).
 - **Game Dump:** `CUSA01176` (EU) or `CUSA00935` (US) **v01.24** — either merged (`data\chunk1\PATCH.DAT`) or separate base + `*-patch` folder (shadPS4 layout). `.pkg` files can be extracted directly via **Tools → Extract PKG...** in the launcher.
@@ -105,6 +107,7 @@ Grab `LEGO_Dimensions_PC_Setup.exe` (installer) or `LEGO_Dimensions_PC_Portable.
 
 ## Building from Source
 
+### Windows
 Requires **Visual Studio 2022+** (C++ workload + **clang-cl**), **CMake**, **Ninja**, and **Python 3**. Vulkan headers are bundled; installing the [Vulkan SDK](https://vulkan.lunarg.com/) is optional for the main port (required only to rebuild `tools/shader_compiler_tool` or enable validation layers).
 
 ```bat
@@ -115,6 +118,15 @@ python tools\dist\montar.py  :: packages Portable.zip & Setup.exe in dist\
 ```
 
 Pass `--include-es-it` to `montar.py` (with `LD_LOCALIZATION_DIR` if stored outside `mods\idiomas_ps3_es_it`) to include the ES/IT localization mod in the generated package.
+
+### Linux (x86-64)
+Requires **Clang** or **GCC** (C++20), **CMake**, **Ninja**, **pkg-config**, **SDL3**, and optionally **Qt6** (Widgets/Network for `LegoDimensionsLauncher` & `LegoToypad`), **FFmpeg**, **Cairo/Pango**, **OpenSSL**, **libcurl**, and **hidapi-hidraw**.
+
+```bash
+cmake -S . -B build-linux -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo -DBUILD_TESTING=ON
+cmake --build build-linux -j
+ctest --test-dir build-linux --output-on-failure
+```
 
 ---
 

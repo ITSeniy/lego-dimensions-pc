@@ -44,6 +44,7 @@
 #include "hle/trophy_manager.h"
 #include "hle/trophy_popup.h"
 #include "runtime/crash_handler.h"
+#include "runtime/crash_popup.h"
 #include "runtime/discord_rpc.h"
 #include "runtime/multiplayer.h"
 #include "runtime/mp_net.h"
@@ -69,6 +70,7 @@ bool SetPadInputScript(const char* text);
 void SetLoadGameMacro(bool enabled);
 void SetPadKeyboardEnabled(bool enabled);
 void SetPadBackgroundInput(bool enabled);
+void LoadPadConfigFromIni(const std::filesystem::path& ini_path);
 void SetNgs2VoiceClock(bool enabled);
 void SetNgs2VoiceLog(bool enabled);
 void SetAudioOutput(bool enabled);
@@ -1311,6 +1313,9 @@ std::filesystem::path WideArg(int i, const char* fallback) {
 }
 
 int main(int argc, char** argv) {
+    if (const int rc = runtime::MaybeRunCrashReportMode(argc, argv); rc >= 0) {
+        return rc;
+    }
 #ifdef _WIN32
     // DPI Awareness: evita virtualização de DPI pelo Windows e distorção bilinear para 720p em telas de alta escala
     using SetCtx = BOOL(WINAPI*)(DPI_AWARENESS_CONTEXT);
@@ -1326,6 +1331,7 @@ int main(int argc, char** argv) {
 
     const std::filesystem::path root = FindRoot(argc, argv);
     hle::videoout::SetGraphicsIniRoot(root);
+    hle::LoadPadConfigFromIni(root / "launcher.ini");
     // AVX-512 (opcional): ligado se a CPU tiver; launcher.ini avx512=0 ou --no-avx512 desliga
 #ifdef _WIN32
     simd::SetAvx512Enabled(GetPrivateProfileIntW(L"launcher", L"avx512", 1, (root / "launcher.ini").wstring().c_str()) != 0);
@@ -1983,6 +1989,9 @@ int main(int argc, char** argv) {
     }
     hle::videoout::SetWindowEnabled(window && !selftest);
     hle::SetStubLogger(&hle::log::StubLogger);
+    if (selftest || prewarm_only || timeout_s > 0) {
+        runtime::SetCrashPopupEnabled(false);
+    }
     runtime::InstallCrashHandler();
     std::printf("Overrides  : %u actual implementations installed over generated table (%zu symbols)\n",
                 ov.installed, hle::Symbols().size());

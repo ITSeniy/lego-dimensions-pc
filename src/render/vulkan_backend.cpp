@@ -12806,6 +12806,16 @@ void CameraAspectScale(float* x, float* y) {
     *y = g_camera_scale_y.load(std::memory_order_relaxed);
 }
 
+void TargetScale(float* x, float* y) {
+    if (g.native_boot_raster.load(std::memory_order_relaxed)) {
+        *x = 1.0f;
+        *y = 1.0f;
+        return;
+    }
+    *x = g_target_scale_x;
+    *y = g_target_scale_y;
+}
+
 void VulkanRenderer::PredictedStats(u32* built, u32* failed) const {
     *built = g_predicted_built.load();
     *failed = g_predicted_failed.load();

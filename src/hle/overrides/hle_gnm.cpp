@@ -6029,9 +6029,14 @@ void SubmitDrawToVulkan(u32 opcode, const u32* body, u32 body_dwords, s32 captur
         const bool is_camera_res = static_cast<int>(ri) == info->camera_resource;
             const bool camera_only_res = camera_only && is_camera_res;
             const bool unikitty_trail = r.stage == 0 && r.binding == 8 && bytes == 20 * sizeof(u32) && info->vs_hash == 0xc8a9fccb9a67d5d5ull;
+            // Cartoon cel-outline pipeline (Adventure Time / Teen Titans Go / etc., VS dfc4db6e27485ce5):
+            // cb0[4..7] holds (screen_w, screen_h, inv_half_w, inv_half_h) for the 2x2-packed half-res RGBA8
+            // edge buffer. Scale it to match scaled render targets so edge detection taps and fract() unpack
+            // stay phase-locked at resolutions other than 1080p.
+            const bool cel_outline_cb = r.stage == 0 && r.binding == 0 && bytes >= 32 && info->vs_hash == 0xdfc4db6e27485ce5ull;
             bool cb_hit = false;
             u32 cb_slot_idx = 0;
-            if (allow_cb_cache && r.source != 3 && !unikitty_trail && have && address >= 0x10000 && bytes && bytes <= 262144) {
+            if (allow_cb_cache && r.source != 3 && !unikitty_trail && !cel_outline_cb && have && address >= 0x10000 && bytes && bytes <= 262144) {
                 cb_slot_idx = static_cast<u32>(((address >> 4) ^ (address >> 14) ^ (bytes * 31u) ^ (projection_patch ? 0x800u : 0u) ^
                                                 (camera_only_res ? 0x400u : 0u) ^ (g_frame_hud_cleared ? 0x200u : 0u)) & (kCbCacheSlots - 1u));
                 const CbCacheSlot& cs = g_cb_cache[cb_slot_idx];
@@ -6103,6 +6108,37 @@ void SubmitDrawToVulkan(u32 opcode, const u32* body, u32 body_dwords, s32 captur
                         }
                     }
                 }
+                if (cel_outline_cb) {
+                    float tsx = 1.0f, tsy = 1.0f;
+                    render::TargetScale(&tsx, &tsy);
+                    if (tsx != 1.0f || tsy != 1.0f) {
+                        float vals[4];
+                        std::memcpy(vals, arena.data() + used + 16, sizeof(vals));
+                        const u32 half_w = std::clamp<u32>(static_cast<u32>(960.0f * tsx + 0.5f), 1u, 16384u);
+                        const u32 half_h = std::clamp<u32>(static_cast<u32>(540.0f * tsy + 0.5f), 1u, 16384u);
+                        const float exact_sx = static_cast<float>(half_w) / 960.0f;
+                        const float exact_sy = static_cast<float>(half_h) / 540.0f;
+                        const float orig0 = vals[0], orig1 = vals[1], orig2 = vals[2], orig3 = vals[3];
+                        if (vals[0] >= 128.0f && vals[0] <= 8192.0f && vals[1] >= 128.0f && vals[1] <= 8192.0f) {
+                            vals[0] *= exact_sx;
+                            vals[1] *= exact_sy;
+                        }
+                        if (vals[2] > 0.0f && vals[2] < 0.05f && vals[3] > 0.0f && vals[3] < 0.05f) {
+                            vals[2] /= exact_sx;
+                            vals[3] /= exact_sy;
+                        }
+                        std::memcpy(arena.data() + used + 16, vals, sizeof(vals));
+                        static u32 logged = 0;
+                        if (logged < 12) {
+                            ++logged;
+                            std::printf("[CEL-OUTLINE] PS %016llx rt=%ux%u cb0[4..7] (%.1f,%.1f,%.6f,%.6f) -> (%.1f,%.1f,%.6f,%.6f)\n",
+                                        static_cast<unsigned long long>(info->ps_hash),
+                                        draw.color_count ? draw.colors[0].width : 0u,
+                                        draw.color_count ? draw.colors[0].height : 0u,
+                                        orig0, orig1, orig2, orig3, vals[0], vals[1], vals[2], vals[3]);
+                        }
+                    }
+                }
                 u8* const cb = arena.data() + used;
                 buffer.data = cb;
                 buffer.bytes = static_cast<u32>(bytes);
@@ -6139,7 +6175,7 @@ void SubmitDrawToVulkan(u32 opcode, const u32* body, u32 body_dwords, s32 captur
                         draw.world_camera = true;
                     }
                 }
-                if (allow_cb_cache && !unikitty_trail && !pinfo.keep_16x9 && pending_cb_count < 24) {
+                if (allow_cb_cache && !unikitty_trail && !cel_outline_cb && !pinfo.keep_16x9 && pending_cb_count < 24) {
                     PendingCbCache& pc = pending_cb[pending_cb_count++];
                     pc.slot = cb_slot_idx;
                     pc.buf_index = draw.buffer_count;

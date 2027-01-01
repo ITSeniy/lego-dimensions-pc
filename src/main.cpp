@@ -41,6 +41,7 @@
 #include "common/toypad_process.h"
 #include "patcher/fs_tls_patcher.h"
 #include "runtime/lang.h"
+#include "runtime/stutter_profiler.h"
 #include "hle/trophy_manager.h"
 #include "hle/trophy_popup.h"
 #include "runtime/crash_handler.h"
@@ -238,6 +239,7 @@ struct EntryParams {
 // Segundo argumento do entry point: o crt0 chama isto se main() retornar.
 HLE_SYSV_ABI void ProgramExit() {
     std::printf("\nProgram called the exit handler passed in RSI. Exiting.\n");
+    runtime::stutter_profiler::FlushAutoSaveOnExit();
     runtime::discord_rpc::Stop();
     hle::toypad::SavePortalState();
     if (!toypad_proc::IsExeRunning(L"LegoDimensionsLauncher.exe")) {
@@ -1545,6 +1547,10 @@ int main(int argc, char** argv) {
             hle::videoout::SetStatsOverlay(true); // Fase 65: contador de FPS / info (F10 alterna no jogo)
         } else if (!std::strcmp(argv[i], "--gpu-profiler")) {
             hle::videoout::SetGpuProfilerOpen(true); // GPU profiler overlay (F6 alterna no jogo)
+        } else if (!std::strcmp(argv[i], "--stutter-profiler")) {
+            hle::videoout::SetStutterProfilerOpen(true); // Stutter hunter overlay (F12 alterna no jogo)
+        } else if (!std::strcmp(argv[i], "--stutter-autosave")) {
+            runtime::stutter_profiler::SetAutoSaveOnExit(true);
         } else if (!std::strcmp(argv[i], "--trophy-sound") && i + 1 < argc) {
             hle::trophy::TrophyManager::Instance().SetSoundType(argv[++i]);
         } else if (!std::strcmp(argv[i], "--popup-style") && i + 1 < argc) {

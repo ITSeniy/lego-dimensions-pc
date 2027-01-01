@@ -3526,8 +3526,15 @@ void MaybeSavePipelineCache(bool prewarm_finished) {
 }
 
 VkResult QueueWaitIdle() {
+    const auto t0 = std::chrono::steady_clock::now();
     std::lock_guard lock(g_queue_mutex);
-    return vk.vkQueueWaitIdle(g.queue);
+    const VkResult res = vk.vkQueueWaitIdle(g.queue);
+    const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    if (ms >= 0.25 && runtime::stutter_profiler::IsRecording()) {
+        runtime::stutter_profiler::RecordEvent(runtime::stutter_profiler::EventKind::kQueueWaitIdle, ms, 0, 0, 0, 0,
+                                               "vkQueueWaitIdle", t_render_thread ? 1 : 2);
+    }
+    return res;
 }
 
 VkResult QueueSubmit(u32 count, const VkSubmitInfo* submits, VkFence fence) {
@@ -4003,6 +4010,10 @@ State::RenderTarget* GetTarget(const GameDraw::Target& wanted, bool depth) {
         return nullptr;
     }
     const HitchClock hitch(HitchClock::kTarget); // Fase 59
+    runtime::stutter_profiler::EventScope stutter_target(
+        runtime::stutter_profiler::EventKind::kTargetCreate, 0.25, wanted.address, 0,
+        static_cast<u16>(wanted.width), (static_cast<u32>(format) << 16) | (wanted.height & 0xFFFFu),
+        depth ? "depth" : "color", t_render_thread ? 0 : 1);
     State::RenderTarget target;
     target.format = format;
     target.game_width = wanted.width;
@@ -4569,6 +4580,10 @@ VkPipeline BuildGamePipeline(const GameDraw& draw, VkShaderModule vs, VkShaderMo
             ++g_gpl_stats.links;
             g_gpl_stats.link_ms += ms;
             g_gpl_stats.link_worst_ms = std::max(g_gpl_stats.link_worst_ms, ms);
+            if (ms >= 0.25 && runtime::stutter_profiler::IsRecording()) {
+                runtime::stutter_profiler::RecordEvent(runtime::stutter_profiler::EventKind::kPipelineCreate, ms, draw.pair, 0, 1, 0,
+                                                       t_render_thread ? "gpl-sync" : "gpl-worker", t_render_thread ? 0 : 2);
+            }
             if (ms >= 1.0 || g_gpl_stats.links <= 12) {
                 std::printf("[DIAG-PIPE] thread=%lu GPL link: %.3f ms (hash=%016llx, ok=1)\n",
                             static_cast<unsigned long>(platform::CurrentTid()), ms, static_cast<unsigned long long>(draw.pair));
@@ -4583,6 +4598,10 @@ VkPipeline BuildGamePipeline(const GameDraw& draw, VkShaderModule vs, VkShaderMo
         pipeline = VK_NULL_HANDLE;
     }
     const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+    if (ms >= 0.25 && runtime::stutter_profiler::IsRecording()) {
+        runtime::stutter_profiler::RecordEvent(runtime::stutter_profiler::EventKind::kPipelineCreate, ms, draw.pair, 0, 0, 0,
+                                               t_render_thread ? "mono-sync" : "mono-worker", t_render_thread ? 0 : 2);
+    }
     std::printf("[DIAG-PIPE] thread=%lu Monolithic compile: %.3f ms (hash=%016llx, fast=%d, ok=%d)\n",
                 static_cast<unsigned long>(platform::CurrentTid()), ms, static_cast<unsigned long long>(draw.pair), g_pipeline_flags != 0, pipeline != VK_NULL_HANDLE);
     const TimedLock lock(g_lib_mutex);
@@ -5221,18 +5240,23 @@ u64 g_draws_late_texture = 0;
 // ate g_burst_wait_ms: um engasgo curto no corte, no lugar de objetos faltando.
 // Fase 56: limiar 1 e teto 400 ms: o frame nao sai sem objetos (a 1a vez vira um engasgo no corte, sem
 // pop-in). Os pipelines urgentes saem sem otimizacao (Fase 56), o que encurta esse engasgo.
-double g_burst_wait_ms = 16.0; // Teto de 1 frame (16 ms) para compilar sem pop-in preto
+// Cap pipeline wait to 4 ms by default: GPL fast-links finish in <1-2 ms (zero pop-in),
+// while rare slow monolithic compiles finish asynchronously without causing 16-22 ms stutters.
+// Override with --pipeline-burst-wait <ms>.
+double g_burst_wait_ms = 4.0;
 u32 g_burst_threshold = 1;
 
 void WaitFramePipelines(double minimum_budget_ms = 0.0) {
     const auto start = std::chrono::steady_clock::now();
-    double budget = std::max(minimum_budget_ms, std::clamp(g_sync_budget_ms - g_frame_wait_spent_ms, 0.0, 16.0)); // ate 1 frame
+    double budget = std::max(minimum_budget_ms, std::clamp(g_sync_budget_ms - g_frame_wait_spent_ms, 0.0, 4.0));
     g_frame_wait_spent_ms = 0;
     if (g_burst_wait_ms > budget) {
         std::unordered_set<u64> pending;
         {
             const TimedLock lock(g.mutex);
-            for (const auto& draw : g.queue_game) {
+            // Inspect the frame actually being drawn (CommitQueuedFrame already swapped it into draw_queue_game).
+            const auto& queue = g.draw_queue_committed ? g.draw_queue_game : g.queue_game;
+            for (const auto& draw : queue) {
                 if (!draw.pipeline && draw.pipeline_key && !g.game_pipelines.count(draw.pipeline_key)) {
                     pending.insert(draw.pipeline_key);
                 }
@@ -5246,17 +5270,20 @@ void WaitFramePipelines(double minimum_budget_ms = 0.0) {
     }
     const auto deadline = start + std::chrono::microseconds(static_cast<long long>(budget * 1000.0));
     bool waited = false;
+    u32 last_missing = 0;
     for (;;) {
         u32 missing = 0;
         u64 seen = 0;
         {
             const TimedLock lock(g.mutex);
-            for (const auto& draw : g.queue_game) {
+            const auto& queue = g.draw_queue_committed ? g.draw_queue_game : g.queue_game;
+            for (const auto& draw : queue) {
                 if (!draw.pipeline && draw.pipeline_key && !g.game_pipelines.count(draw.pipeline_key)) {
                     ++missing;
                 }
             }
         }
+        last_missing = missing;
         if (!missing || std::chrono::steady_clock::now() >= deadline) {
             break;
         }
@@ -5267,6 +5294,10 @@ void WaitFramePipelines(double minimum_budget_ms = 0.0) {
     }
     if (waited) {
         const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+        if (ms >= 0.3 && runtime::stutter_profiler::IsRecording()) {
+            runtime::stutter_profiler::RecordEvent(runtime::stutter_profiler::EventKind::kPipelineWait, ms, last_missing, 0, 0, 0,
+                                                   "WaitFramePipelines", 1);
+        }
         if (ms >= 1.0) {
             std::printf("[DIAG-PIPE-WAIT] thread=%lu frame waited=%.2f ms (budget=%.1f ms)\n",
                         static_cast<unsigned long>(platform::CurrentTid()), ms, budget);
@@ -5882,6 +5913,8 @@ void EvictForgottenTextures() {
         last_empty_scan = g.frame_serial;
         return;
     }
+    const auto evict_t0 = std::chrono::steady_clock::now();
+    u64 freed_bytes = 0;
     const size_t count = std::min<size_t>(candidates.size(), 64);
     std::partial_sort(candidates.begin(), candidates.begin() + count, candidates.end());
     for (size_t i = 0; i < count; ++i) {
@@ -5890,11 +5923,17 @@ void EvictForgottenTextures() {
         if (texture.set) {
             vk.vkFreeDescriptorSets(g.device, g.descriptor_pool, 1, &texture.set);
         }
+        freed_bytes += texture.bytes;
         g.texture_bytes -= std::min(g.texture_bytes, texture.bytes);
         DestroyTextureObjects(texture);
         g.textures.erase(it);
         ++g.tex_cache_gen;
         g_textures_evicted.fetch_add(1, std::memory_order_release);
+    }
+    const double evict_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - evict_t0).count();
+    if (evict_ms >= 0.25 && runtime::stutter_profiler::IsRecording()) {
+        runtime::stutter_profiler::RecordEvent(runtime::stutter_profiler::EventKind::kTextureEvict, evict_ms, count, freed_bytes,
+                                               0, 0, "EvictTex", 1);
     }
 }
 
@@ -8987,12 +9026,18 @@ bool VulkanRenderer::DrawFrame(u64 display_address, u64 pace_deadline_ns) {
     if (!g.active) {
         return false;
     }
-    auto skip = [&](bool rebuild) {
+    auto skip = [&](bool rebuild, const char* reason = "dirty") {
         ++g.skipped;
         if (rebuild) {
+            const auto swp_t0 = std::chrono::steady_clock::now();
             vk.vkDeviceWaitIdle(g.device);
             ++g.swapchain_rebuilds;
             CreateSwapchain(); // se falhar (janela minimizada), o proximo frame tenta de novo
+            if (runtime::stutter_profiler::IsRecording()) {
+                const double swp_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - swp_t0).count();
+                runtime::stutter_profiler::RecordEvent(runtime::stutter_profiler::EventKind::kSwapchainRebuild, swp_ms,
+                                                       g.swapchain_rebuilds, 0, 0, 0, reason, 1);
+            }
         }
         return false;
     };
@@ -9024,6 +9069,10 @@ bool VulkanRenderer::DrawFrame(u64 display_address, u64 pace_deadline_ns) {
     g.completed_serial = std::max(g.completed_serial, g.slot_serial[slot]);
     PublishDepthSampleDumps(slot);
     lap(2);
+    if (g.draw_frame_ms[2] >= 1.5 && runtime::stutter_profiler::IsRecording()) {
+        runtime::stutter_profiler::RecordEvent(runtime::stutter_profiler::EventKind::kGpuFenceWait, g.draw_frame_ms[2], slot, 0, 0,
+                                               0, "vkWaitForFences", 1);
+    }
     GrabFlush(); // DIAGNOSTICO (LD_GRAB_TRIGGER)
     g.hang_timeouts = 0;
     EvictForgottenTextures(); // Fase 59
@@ -11022,11 +11071,16 @@ bool VulkanRenderer::DrawFrame(u64 display_address, u64 pace_deadline_ns) {
         // Only reset static geometry when no concurrent Submit has already queued draws referencing g.statics.
         // If static_reset was triggered mid-Submit(N), DrawFrame(N-1) defers the reset; Frame N+1 sees
         // HasPendingReset() == true, serializes until DrawFrame(N) finishes with g.queue_game empty, and resets cleanly.
+        const auto rst_t0 = std::chrono::steady_clock::now();
+        const u64 old_head = g.statics.head;
         QueueWaitIdle();
         g.statics.head = 0;
         g.statics.pending_copies.clear();
         g.static_reset.store(false, std::memory_order_release);
         ++g.static_generation;
+        const double rst_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - rst_t0).count();
+        runtime::stutter_profiler::RecordEvent(runtime::stutter_profiler::EventKind::kStaticReset, rst_ms, old_head, 0, 0, 0,
+                                               "static_reset", 1);
     }
     const bool can_reset = g.queue_game.empty();
     const bool dirty_samplers = can_reset && g.samplers_dirty.exchange(false, std::memory_order_acq_rel);
@@ -11149,14 +11203,30 @@ bool VulkanRenderer::DrawFrame(u64 display_address, u64 pace_deadline_ns) {
         lock.lock();
     }
     lap(6);
+    if (g.draw_frame_ms[3] >= 1.5 && runtime::stutter_profiler::IsRecording()) {
+        runtime::stutter_profiler::RecordEvent(runtime::stutter_profiler::EventKind::kSwapchainAcquire, g.draw_frame_ms[3], 0, 0,
+                                               0, 0, "vkAcquireNext", 1);
+    }
+    // Under FIFO VSync, waiting up to ~16.67ms in vkQueuePresentKHR is normal VBlank pacing, not a stall.
+    const double present_stall_thresh = (g.present_mode == VK_PRESENT_MODE_FIFO_KHR) ? 18.5 : 2.5;
+    if (g.draw_frame_ms[6] >= present_stall_thresh && runtime::stutter_profiler::IsRecording()) {
+        runtime::stutter_profiler::RecordEvent(runtime::stutter_profiler::EventKind::kPresentStall, g.draw_frame_ms[6], 0, 0, 0,
+                                               0, "vkQueuePresent", 1);
+    }
     MaybeSavePipelineCache(g_prewarm_total.load() && g_prewarm_done.load() >= g_prewarm_total.load()); // Fase 70
     FlushLevelNotes(); // Fase 72
     if (result == VK_ERROR_OUT_OF_DATE_KHR || result == VK_SUBOPTIMAL_KHR) {
         // apresentou (SUBOPTIMAL) ou nao (OUT_OF_DATE); de todo modo o swapchain e refeito
         const bool was_shown = result == VK_SUBOPTIMAL_KHR;
+        const auto swp_t0 = std::chrono::steady_clock::now();
         vk.vkDeviceWaitIdle(g.device);
         ++g.swapchain_rebuilds;
         CreateSwapchain();
+        if (runtime::stutter_profiler::IsRecording()) {
+            const double swp_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - swp_t0).count();
+            runtime::stutter_profiler::RecordEvent(runtime::stutter_profiler::EventKind::kSwapchainRebuild, swp_ms,
+                                                   g.swapchain_rebuilds, 0, 0, 0, was_shown ? "suboptimal" : "out_of_date", 1);
+        }
         if (was_shown) {
             ++g.presented;
         } else {
@@ -11741,6 +11811,9 @@ bool VulkanRenderer::QueueGameDraw(const GameDraw& draw, u64* out_storage_offset
         g.frame_index_bytes + index_bytes + 8 > RingFrameBudget(g.indices.size, kIndexReserved) ||
         g.frame_storage_bytes + storage_bytes > RingFrameBudget(g.storage.size, kZeroBytes)) {
         ++g.ring_rejected; // nao cabe no que resta dos aneis para este frame
+        runtime::stutter_profiler::RecordEvent(runtime::stutter_profiler::EventKind::kRingRejected, 0.0,
+                                               g.frame_vertex_bytes + vertex_bytes, g.frame_index_bytes + index_bytes + 8,
+                                               static_cast<u16>(std::min<size_t>(g.queue_game.size(), 65535)), 0, "ring_full", 0);
         static u32 ring_rej_logged = 0;
         if (ring_rej_logged++ < 10) {
             std::printf("[VULKAN] ring_rejected: vtx %.1f/%.1f MB, idx %.1f/%.1f MB, stg %.1f/%.1f MB (draws=%zu)\n",

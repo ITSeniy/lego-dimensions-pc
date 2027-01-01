@@ -1,5 +1,6 @@
 #pragma once
 
+#include <atomic>
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -65,7 +66,17 @@ private:
     ~TrophyManager() = default;
 
     void LoadTrophyXml();
-    void SaveTrophyXml();
+    struct SaveSnapshot {
+        uint64_t gen = 0;
+        std::filesystem::path xml_path;
+        std::filesystem::path root_path;
+        std::filesystem::path saves_dir;
+        uint32_t flags[4] = {};
+        uint64_t timestamps[128] = {};
+    };
+    SaveSnapshot CaptureSaveSnapshotLocked();
+    static void WriteSaveSnapshot(const SaveSnapshot& snap);
+    void DispatchSaveAsync(SaveSnapshot snap);
     bool RecordUnlock(int trophy_id, int* platinum_id);
 
     mutable std::recursive_mutex m_mutex;
@@ -75,12 +86,15 @@ private:
 
     uint32_t m_flags[4] = {}; // 128-bit bitmask
     uint64_t m_timestamps[128] = {};
+    uint64_t m_save_gen = 0;
     std::string m_sound_type = "auto"; // 3.0: auto (o som do console do pop-up), playstation, xbox, steam, off
     std::string m_popup_style = "ps5";  // trophy_popup::kStyleKeys
 
     std::deque<int> m_toast_queue;
     ToastState m_active_toast;
     float m_toast_cooldown = 0.0f;
+    std::atomic<bool> m_has_active_toast{false};
+    std::atomic<bool> m_toast_work_pending{false};
     bool m_initialized = false;
     bool m_retroactive_disabled = false;
     std::set<std::filesystem::path> m_checked_saves;

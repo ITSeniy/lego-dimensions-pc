@@ -76,7 +76,9 @@ inline std::FILE* GnmOpenFile(const std::filesystem::path& p, const char* mode) 
 #include "render/vulkan_backend.h"
 #include "runtime/crash_handler.h"
 #include "runtime/lang.h"
+#include "runtime/hwmon.h"
 #include "runtime/perf_profiler.h"
+#include "runtime/stutter_profiler.h"
 #include "miniz.h"
 
 namespace hle::gnm {
@@ -1794,8 +1796,11 @@ constexpr int kIconPlatformCount = 6;
 constexpr int kKeyboardIcons = 5;
 std::atomic<int> g_icons_forced{-1}; // --button-icons: -1 = pelo controle
 struct IconSheets {
-    std::once_flag once;
+    std::once_flag meta_once;
+    std::once_flag rgba_once[kIconPlatformCount];
+    std::filesystem::path dir;
     bool ok = false;
+    bool has_keyboard = false;
     u64 hash = 0, bytes = 0;
     u32 width = 0, height = 0;
     std::vector<u8> rgba[kIconPlatformCount];
@@ -1813,10 +1818,35 @@ int IconIndex(const char* name) {
     return -1;
 }
 
+// Fast binary load via fread (avoids 65-75ms std::istreambuf_iterator stall across all texture workers).
+const std::vector<u8>& GetIconSheetRgba(int idx) {
+    static const std::vector<u8> kEmpty;
+    if (idx < 0 || idx >= kIconPlatformCount || !g_icons.ok) {
+        return kEmpty;
+    }
+    std::call_once(g_icons.rgba_once[idx], [idx] {
+        const size_t expected = static_cast<size_t>(g_icons.width) * g_icons.height * 4;
+        if (!expected) {
+            return;
+        }
+        const std::filesystem::path path = g_icons.dir / (std::string(kIconPlatforms[idx]) + ".rgba");
+        if (std::FILE* f = GnmOpenFile(path, "rb")) {
+            std::vector<u8> buf(expected);
+            const size_t got = std::fread(buf.data(), 1, expected, f);
+            const int extra = std::fgetc(f);
+            std::fclose(f);
+            if (got == expected && extra == EOF) {
+                g_icons.rgba[idx] = std::move(buf);
+            }
+        }
+    });
+    return g_icons.rgba[idx];
+}
+
 bool LoadIconSheets() {
-    std::call_once(g_icons.once, [] {
-        const std::filesystem::path dir = std::filesystem::path(render::GameSpirvDirectory()).parent_path() / "buttons";
-        if (std::FILE* f = GnmOpenFile(dir / "ps4_dxt5.hash", "r")) {
+    std::call_once(g_icons.meta_once, [] {
+        g_icons.dir = std::filesystem::path(render::GameSpirvDirectory()).parent_path() / "buttons";
+        if (std::FILE* f = GnmOpenFile(g_icons.dir / "ps4_dxt5.hash", "r")) {
             unsigned long long hash = 0, bytes = 0;
             unsigned width = 0, height = 0;
             g_icons.ok = std::fscanf(f, "%llx %u %u %llu", &hash, &width, &height, &bytes) == 4;
@@ -1826,16 +1856,13 @@ bool LoadIconSheets() {
             g_icons.width = width;
             g_icons.height = height;
         }
-        for (int i = 0; g_icons.ok && i < kIconPlatformCount; ++i) {
-            std::ifstream in(dir / (std::string(kIconPlatforms[i]) + ".rgba"), std::ios::binary);
-            g_icons.rgba[i].assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
-            if (g_icons.rgba[i].size() != static_cast<size_t>(g_icons.width) * g_icons.height * 4) {
-                g_icons.rgba[i].clear();
-            }
+        if (g_icons.ok) {
+            std::error_code ec;
+            g_icons.ok = std::filesystem::exists(g_icons.dir / "ps4.rgba", ec);
+            g_icons.has_keyboard = std::filesystem::exists(g_icons.dir / "keyboard.rgba", ec);
         }
-        g_icons.ok = g_icons.ok && !g_icons.rgba[0].empty();
-        log::Tagged("ICONS", g_icons.ok ? "icon sheets loaded (%s)" : "no icon sheets at %s (run Prepare)",
-                    dir.string().c_str());
+        log::Tagged("ICONS", g_icons.ok ? "icon sheets ready (%s)" : "no icon sheets at %s (run Prepare)",
+                    g_icons.dir.string().c_str());
     });
     return g_icons.ok;
 }
@@ -1847,7 +1874,7 @@ int WantedIconPlatform() {
     if (forced >= 0) {
         return forced;
     }
-    if (hle::PadKeyboardInUse() && !g_icons.rgba[kKeyboardIcons].empty()) {
+    if (hle::PadKeyboardInUse() && g_icons.has_keyboard) {
         return kKeyboardIcons;
     }
     const int from_pad = IconIndex(padsdl::IconPlatform(0));
@@ -1871,11 +1898,15 @@ void ReplaceIconSheet(const GuestTexture& t, PixelVector* out, render::TextureDa
         return;
     }
     int wanted = WantedIconPlatform();
-    if (g_icons.rgba[wanted].empty()) {
+    const std::vector<u8>* rgba = &GetIconSheetRgba(wanted);
+    if (rgba->empty()) {
         wanted = 0;
+        rgba = &GetIconSheetRgba(0);
     }
-    const std::vector<u8>& rgba = g_icons.rgba[wanted];
-    out->assign(rgba.begin(), rgba.end());
+    if (rgba->empty()) {
+        return;
+    }
+    out->assign(rgba->begin(), rgba->end());
     data->format = render::TextureData::kRgba8;
     data->levels = 1;
     data->level_offsets[0] = 0;
@@ -2390,18 +2421,21 @@ u64 EnsureGuestTexture(const GuestTexture& texture, u64* out_next_check = nullpt
         // Fase 62: o controle (ou a opcao) mudou: a folha de icones que esta na GPU e reescrita com a outra plataforma
         g_icon_next_check = g_texture_frame + 30;
         const int wanted = WantedIconPlatform();
-        if (wanted != g_icon_applied.load() && !g_icons.rgba[wanted].empty() && renderer.HasTexture(key)) {
-            render::TextureData data;
-            data.format = render::TextureData::kRgba8;
-            data.width = texture.width;
-            data.height = texture.height;
-            data.srgb = texture.srgb;
-            data.swizzle = texture.swizzle;
-            data.data = g_icons.rgba[wanted].data();
-            data.bytes = g_icons.rgba[wanted].size();
-            if (renderer.UpdateTexture(key, data)) {
-                g_icon_applied = wanted;
-                log::Tagged("ICONS", "controller changed: \"%s\" icons", kIconPlatforms[wanted]);
+        if (wanted != g_icon_applied.load() && renderer.HasTexture(key)) {
+            const std::vector<u8>& rgba = GetIconSheetRgba(wanted);
+            if (!rgba.empty()) {
+                render::TextureData data;
+                data.format = render::TextureData::kRgba8;
+                data.width = texture.width;
+                data.height = texture.height;
+                data.srgb = texture.srgb;
+                data.swizzle = texture.swizzle;
+                data.data = rgba.data();
+                data.bytes = rgba.size();
+                if (renderer.UpdateTexture(key, data)) {
+                    g_icon_applied = wanted;
+                    log::Tagged("ICONS", "controller changed: \"%s\" icons", kIconPlatforms[wanted]);
+                }
             }
         }
     }
@@ -2454,6 +2488,12 @@ u64 EnsureGuestTexture(const GuestTexture& texture, u64* out_next_check = nullpt
                 MarkTexFailed(key, sample);
             }
             const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+            if (ms >= 0.25 && runtime::stutter_profiler::IsRecording()) {
+                runtime::stutter_profiler::RecordEvent(runtime::stutter_profiler::EventKind::kTextureSync, ms, texture.address,
+                                                       data.bytes, static_cast<u16>(texture.width),
+                                                       (static_cast<u32>(texture.format & 0xFFu) << 16) | (texture.height & 0xFFFFu),
+                                                       "sync", 0);
+            }
             if (g_tex_frame_ms == 0) {
                 ++g_tex_sync_frames;
             }
@@ -2482,6 +2522,12 @@ u64 EnsureGuestTexture(const GuestTexture& texture, u64* out_next_check = nullpt
         const auto t2 = std::chrono::steady_clock::now();
         const double read_ms = std::chrono::duration<double, std::milli>(t1 - t0).count(),
                      send_ms = std::chrono::duration<double, std::milli>(t2 - t1).count();
+        if (read_ms + send_ms >= 0.25 && runtime::stutter_profiler::IsRecording()) {
+            runtime::stutter_profiler::RecordEvent(runtime::stutter_profiler::EventKind::kTextureSync, read_ms + send_ms,
+                                                   texture.address, data.bytes, static_cast<u16>(texture.width),
+                                                   (static_cast<u32>(texture.format & 0xFFu) << 16) | (texture.height & 0xFFFFu),
+                                                   small_linear ? "small-lin" : "ondemand", 0);
+        }
         if (read_ms + send_ms > 3.0) {
             std::printf("[TEXTURE-ON-DEMAND] 0x%llx %ux%ux%u format 0x%x tiling %u (%s): read %.1f ms, upload %.1f ms, %llu bytes\n",
                         static_cast<unsigned long long>(texture.address), texture.width, texture.height, texture.depth, texture.format,
@@ -2623,26 +2669,50 @@ double WaitFrameTextures() {
             break;
         }
         if (g_tex_parallel) { // Fase 59: em vez de so esperar, a thread de render destila tambem
-            TextureJob job;
-            bool got = false;
-            {
-                std::lock_guard lock(g_tex_mutex);
-                if (!g_tex_jobs.empty()) {
-                    job = std::move(g_tex_jobs.front());
-                    g_tex_jobs.pop_front();
-                    got = true;
+            // Only help with small textures (<= 256 KB) when >= 2 ms of wait budget remain;
+            // large 2K/4K textures can take 30-75 ms to CPU-detile and must stay on worker threads
+            // so WaitFrameTextures never blows past its 12 ms deadline.
+            const auto now_help = std::chrono::steady_clock::now();
+            if (deadline > now_help + std::chrono::milliseconds(2)) {
+                constexpr u64 kInlineHelpMaxBytes = 256ull * 1024ull;
+                TextureJob job;
+                bool got = false;
+                {
+                    std::lock_guard lock(g_tex_mutex);
+                    auto chosen = g_tex_jobs.end();
+                    for (auto it = g_tex_jobs.begin(); it != g_tex_jobs.end(); ++it) {
+                        if (it->level0_bytes <= kInlineHelpMaxBytes) {
+                            if (g_tex_frame_waiting.count(it->key)) {
+                                chosen = it;
+                                break;
+                            }
+                            if (chosen == g_tex_jobs.end()) {
+                                chosen = it;
+                            }
+                        }
+                    }
+                    if (chosen != g_tex_jobs.end()) {
+                        job = std::move(*chosen);
+                        g_tex_jobs.erase(chosen);
+                        got = true;
+                    }
                 }
-            }
-            if (got) {
-                RunTextureJob(job);
-                continue;
+                if (got) {
+                    RunTextureJob(job);
+                    continue;
+                }
             }
         }
         std::unique_lock lock(g_tex_mutex);
         g_tex_done_cv.wait_until(lock, deadline, [] { return !g_tex_done.empty(); });
     }
+    const u64 waited_count = g_tex_frame_waiting.size();
     g_tex_frame_waiting.clear();
     const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+    if (ms >= 0.3 && runtime::stutter_profiler::IsRecording()) {
+        runtime::stutter_profiler::RecordEvent(runtime::stutter_profiler::EventKind::kTextureWait, ms, waited_count, 0, 0, 0,
+                                               "WaitFrameTex", 0);
+    }
     ++g_tex_wait_frames;
     g_tex_wait_ms += ms;
     g_tex_wait_worst_ms = std::max(g_tex_wait_worst_ms, ms);
@@ -3843,6 +3913,8 @@ void NoteCamera(u8* cb, u32 bytes, const GamePairInfo* info, const render::GameD
 
 void LoadGamePair(u64 vs_hash, u64 ps_hash, u64 signature, const u32* cntl, GamePairInfo* info) {
     const render::HitchClock hitch(render::HitchClock::kPair);
+    runtime::stutter_profiler::EventScope stutter_pair(runtime::stutter_profiler::EventKind::kPairLoad, 0.25, vs_hash, ps_hash,
+                                                       0, 0, nullptr, render::t_render_thread ? 0 : 2);
     char name[96];
     std::snprintf(name, sizeof(name), "pair_%016llx_%016llx_%016llx", static_cast<unsigned long long>(vs_hash),
                   static_cast<unsigned long long>(ps_hash), static_cast<unsigned long long>(signature));
@@ -4551,13 +4623,20 @@ void PairWorker(int index) {
         std::vector<LiveSnapshot> batch;
         {
             std::unique_lock lock(g_pair_mutex);
-            g_pair_cv.wait_for(lock, std::chrono::milliseconds(50), [] { return !g_pair_jobs.empty(); }); // Fase 56: era 400 ms
+            g_pair_cv.wait_for(lock, std::chrono::milliseconds(50), [&] {
+                return !g_pair_jobs.empty() || (index == 0 && !g_live_snapshots.empty());
+            });
             if (!g_pair_jobs.empty()) {
                 job = g_pair_jobs.front();
                 g_pair_jobs.pop_front();
                 have = true;
-            } else if (index == 0) {
-                batch.swap(g_live_snapshots); // juntou por ate 400 ms: uma execucao da ferramenta para todos
+            } else if (index == 0 && !g_live_snapshots.empty()) {
+                // Brief 10 ms coalesce window so all missing pairs discovered in the same Submit frame
+                // batch into a single shader_compiler_tool invocation without waiting the full 50 ms.
+                lock.unlock();
+                std::this_thread::sleep_for(std::chrono::milliseconds(10));
+                lock.lock();
+                batch.swap(g_live_snapshots);
             }
         }
         if (have && !job.target) {
@@ -4574,21 +4653,29 @@ void PairWorker(int index) {
             g_pair_done.push_back(std::move(done));
         } else if (!batch.empty()) {
             RunLiveCompiler(batch);
-            std::lock_guard lock(g_pair_mutex);
-            for (const LiveSnapshot& snapshot : batch) {
-                g_pair_jobs.push_back(snapshot.job);
+            {
+                std::lock_guard lock(g_pair_mutex);
+                for (const LiveSnapshot& snapshot : batch) {
+                    g_pair_jobs.push_back(snapshot.job);
+                }
             }
+            // Wake both pair workers so GPL shader library compilation runs in parallel across workers.
+            g_pair_cv.notify_all();
         }
     }
 }
 
-void QueuePairJob(const PairJob& job) {
+void EnsurePairWorkers() {
     static std::once_flag once;
     std::call_once(once, [] {
         for (int i = 0; i < 2; ++i) {
             std::thread(PairWorker, i).detach();
         }
     });
+}
+
+void QueuePairJob(const PairJob& job) {
+    EnsurePairWorkers();
     {
         std::lock_guard lock(g_pair_mutex);
         g_pair_jobs.push_back(job);
@@ -4824,16 +4911,28 @@ HLE_NOINLINE u64 RawSample(const u8* p, u64 bytes) {
 // estatico (o draw vai pelo anel, como nos 3 primeiros frames) e a conferencia completa de um buffer cuja
 // amostra nao mudou. Nada deixa de ser desenhado.
 double g_geometry_budget_ms = 2.0; // --geometry-budget MS (0 = sem limite, como antes)
+constexpr u64 kGeomPromoteMaxBytesPerFrame = 8ull << 20; // cap static promotions to 8 MiB/frame after first upload
 u64 g_geometry_budget_frame = ~0ull;
 double g_geometry_spent_ms = 0;
+u64 g_geometry_promoted_bytes = 0;
 u64 g_geometry_deferred = 0, g_geometry_rechecks_deferred = 0;
 
-bool GeometryBudgetLeft() {
+bool GeometryBudgetLeft(u64 next_bytes = 0) {
     if (g_geometry_budget_frame != g_cache_frame) {
         g_geometry_budget_frame = g_cache_frame;
         g_geometry_spent_ms = 0;
+        g_geometry_promoted_bytes = 0;
     }
-    return g_geometry_budget_ms <= 0 || g_geometry_spent_ms < g_geometry_budget_ms;
+    if (g_geometry_budget_ms <= 0) {
+        return true;
+    }
+    if (g_geometry_spent_ms >= g_geometry_budget_ms) {
+        return false;
+    }
+    if (next_bytes > 0 && g_geometry_promoted_bytes > 0 && g_geometry_promoted_bytes + next_bytes > kGeomPromoteMaxBytesPerFrame) {
+        return false;
+    }
+    return true;
 }
 
 struct GeometrySpend {
@@ -4977,9 +5076,14 @@ bool g_tsharp_cache_tex_refresh = true;
 // `skip`: bytes do comeco que este draw nao usa (vertices abaixo do menor indice). A copia para o
 // anel os deixa de fora; o buffer estatico guarda tudo desde `address`.
 bool ResolveGeometry(u64 address, u64 whole, u64 needed, u64 skip, u8* scratch, u64* static_offset, const u8** data, u64* used,
-                     CachedGeometry** entry_out) {
+                     CachedGeometry** entry_out, u64 max_declared = 0) {
     auto& renderer = render::VulkanRenderer::Instance();
     VulkanDrawStats& stats = g_vk_stats;
+    static bool cache_reserved = false;
+    if (!cache_reserved) {
+        cache_reserved = true;
+        g_geometry_cache.reserve(65536);
+    }
     if (const u32 generation = renderer.StaticGeneration(); generation != g_geometry_generation) {
         // O buffer estatico foi esvaziado: as posicoes deixam de valer; o que ja se sabe sobre
         // cada buffer (dinamico ou nao) fica.
@@ -5008,21 +5112,32 @@ bool ResolveGeometry(u64 address, u64 whole, u64 needed, u64 skip, u8* scratch, 
             return scratch;
         }
         if (big.size() < bytes) {
+            const auto rt0 = std::chrono::steady_clock::now();
             big.resize(bytes);
+            const double rms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - rt0).count();
+            if (rms >= 0.25 && runtime::stutter_profiler::IsRecording()) {
+                runtime::stutter_profiler::RecordEvent(runtime::stutter_profiler::EventKind::kGeomResize, rms, bytes, 0, 2, 0,
+                                                       "geom_big", 0);
+            }
         }
         return big.data();
     };
     auto copy_to_ring = [&] {
         std::optional<render::HitchClock> hitch; // Fase 59: so as copias grandes entram na conta
-        if (needed - skip >= 65536) {
+        const u64 copy_bytes = needed - skip;
+        if (copy_bytes >= 65536) {
             hitch.emplace(render::HitchClock::kGeometry);
         }
-        if (!SafeCopyFast(scratch, address + skip, needed - skip)) {
+        std::optional<runtime::stutter_profiler::EventScope> ring_ev;
+        if (copy_bytes >= 262144) {
+            ring_ev.emplace(runtime::stutter_profiler::EventKind::kGeomRingCopy, 0.35, address, copy_bytes, 0, 0, nullptr, 0);
+        }
+        if (!SafeCopyFast(scratch, address + skip, copy_bytes)) {
             return false;
         }
         *data = scratch;
-        *used = needed - skip;
-        stats.ring_bytes += needed - skip;
+        *used = copy_bytes;
+        stats.ring_bytes += copy_bytes;
         return true;
     };
     if (needed < 1024 || !g_geometry_cache_enabled.load(std::memory_order_relaxed)) {
@@ -5070,6 +5185,8 @@ bool ResolveGeometry(u64 address, u64 whole, u64 needed, u64 skip, u8* scratch, 
         // amostra diferente, ou hora da conferencia completa
         const render::HitchClock hitch(render::HitchClock::kGeometry); // Fase 59
         const GeometrySpend spend; // Fase 61
+        runtime::stutter_profiler::EventScope stutter_recheck(runtime::stutter_profiler::EventKind::kGeomRecheck, 0.25, address,
+                                                              entry.bytes, 0, 0, nullptr, 0);
         u8* const work = room_for(entry.bytes);
         if (!SafeCopyFast(work, address, entry.bytes)) {
             return copy_to_ring();
@@ -5153,15 +5270,21 @@ bool ResolveGeometry(u64 address, u64 whole, u64 needed, u64 skip, u8* scratch, 
             }
         }
     }
-    // Envia (ou reenvia maior): o trecho deste draw com folga de 50% sobre o que ja havia, sem
-    // passar do que o descritor declara.
-    if (!GeometryBudgetLeft()) { // Fase 61: sem orcamento neste frame: este draw vai pelo anel, a promocao fica para depois
+    // Compute target static extent up front so byte-budget checks and geometric growth both see the exact size.
+    u64 extent = std::max({needed, entry.bytes, entry.max_needed});
+    if (entry.bytes > 0 && needed > entry.bytes && max_declared > extent) {
+        // Geometric growth (2x, capped at +8 MiB step and declared V# size) prevents O(N^2) bump-allocator
+        // churn in g.statics when frustum culling progressively reveals higher submeshes in shared vertex pools.
+        extent = std::min<u64>(max_declared, std::max(extent, std::min(entry.bytes * 2, entry.bytes + (8ull << 20))));
+    }
+    if (!GeometryBudgetLeft(extent)) { // Fase 61: sem orcamento neste frame: este draw vai pelo anel, a promocao fica para depois
         ++g_geometry_deferred;
         return copy_to_ring();
     }
     const render::HitchClock hitch(render::HitchClock::kGeometry); // Fase 59
     const GeometrySpend spend; // Fase 61
-    u64 extent = std::max({needed, entry.bytes, entry.max_needed}); // upload full high-water extent seen across submeshes in one shot
+    runtime::stutter_profiler::EventScope stutter_promote(runtime::stutter_profiler::EventKind::kGeomPromote, 0.25, address,
+                                                          extent, 0, 0, nullptr, 0);
     u8* const work = room_for(extent);
     if (!SafeCopyFast(work, address, extent)) {
         extent = needed;
@@ -5173,6 +5296,7 @@ bool ResolveGeometry(u64 address, u64 whole, u64 needed, u64 skip, u8* scratch, 
     if (offset == ~0ull) { // buffer estatico cheio: este frame vai pelo anel
         return copy_to_ring();
     }
+    g_geometry_promoted_bytes += extent;
     entry.offset = offset;
     entry.bytes = extent;
     entry.sample = RawSample(work, extent);
@@ -5841,7 +5965,13 @@ void SubmitDrawToVulkan(u32 opcode, const u32* body, u32 body_dwords, s32 captur
         }
         if (!idx_ring_hit) {
             if (index_copy.size() < index_bytes) {
+                const auto rt0 = std::chrono::steady_clock::now();
                 index_copy.resize(index_bytes);
+                const double rms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - rt0).count();
+                if (rms >= 0.25 && runtime::stutter_profiler::IsRecording()) {
+                    runtime::stutter_profiler::RecordEvent(runtime::stutter_profiler::EventKind::kGeomResize, rms, index_bytes, 0, 0, 0,
+                                                           "index_copy", 0);
+                }
             }
             const u8* data = nullptr;
             CachedGeometry* entry = nullptr;
@@ -6058,7 +6188,13 @@ void SubmitDrawToVulkan(u32 opcode, const u32* body, u32 body_dwords, s32 captur
         return;
     }
     if (vertex_arena.size() < arena_bytes) {
+        const auto rt0 = std::chrono::steady_clock::now();
         vertex_arena.resize(arena_bytes);
+        const double rms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - rt0).count();
+        if (rms >= 0.25 && runtime::stutter_profiler::IsRecording()) {
+            runtime::stutter_profiler::RecordEvent(runtime::stutter_profiler::EventKind::kGeomResize, rms, arena_bytes, 0, 1, 0,
+                                                   "vertex_arena", 0);
+        }
     }
     size_t arena_used = 0;
     struct PendingVtxRing {
@@ -6114,8 +6250,11 @@ void SubmitDrawToVulkan(u32 opcode, const u32* body, u32 body_dwords, s32 captur
         const u8* data = nullptr;
         CachedGeometry* entry = nullptr;
         u64 used = 0;
+        const u64 declared_bytes = bindings[b].records > 0
+                                       ? std::min<u64>(32ull << 20, static_cast<u64>(bindings[b].records - 1) * bindings[b].stride + bindings[b].end)
+                                       : binding_needed[b];
         if (!ResolveGeometry(bindings[b].base, binding_bytes[b], binding_needed[b], skip, vertex_arena.data() + arena_used, &static_offset,
-                             &data, &used, &entry)) {
+                             &data, &used, &entry, declared_bytes)) {
             ++stats.unreadable;
             return;
         }
@@ -6839,7 +6978,11 @@ void FlushDma() {
     for (const DmaJob& job : g_dma_pending) {
         bytes += job.bytes;
     }
-    if (g_dma_pending.size() < 2 || bytes < (1u << 20)) {
+    const bool parallel_dma = !(g_dma_pending.size() < 2 || bytes < (1u << 20));
+    runtime::stutter_profiler::EventScope stutter_dma(runtime::stutter_profiler::EventKind::kDmaFlush, 0.25, bytes, 0,
+                                                      static_cast<u16>(std::min<size_t>(g_dma_pending.size(), 65535)),
+                                                      parallel_dma ? 1u : 0u, nullptr, 0);
+    if (!parallel_dma) {
         for (const DmaJob& job : g_dma_pending) {
             DmaRun(job);
         }
@@ -7335,6 +7478,8 @@ void ExtractShader(ShaderStage stage, const u32* regs) {
         }
     }
     const render::HitchClock hitch(render::HitchClock::kExtract); // caminho frio: shader num endereco novo
+    runtime::stutter_profiler::EventScope stutter_extract(runtime::stutter_profiler::EventKind::kShaderExtract, 0.25, address, 0,
+                                                          static_cast<u16>(stage), 0, nullptr, 0);
     if (g_shader_bad_addresses.count(address)) {
         return;
     }
@@ -7564,16 +7709,18 @@ void QueueLiveSnapshot(u64 vs_address, u64 ps_address, u64 signature, GamePairIn
     info->pending = true;
     info->why = "being recompiled in background";
     ++g_pairs_live_requested;
-    QueuePairJob({}); // garante a thread; o trabalho vazio e descartado abaixo
-    std::lock_guard lock(g_pair_mutex);
-    g_live_snapshots.push_back(std::move(live));
+    EnsurePairWorkers();
+    {
+        std::lock_guard lock(g_pair_mutex);
+        g_live_snapshots.push_back(std::move(live));
+    }
+    g_pair_cv.notify_all();
 }
 
-// Fase 56: par que nao existe (nem em disco nem no pacote AOT, ou o pacote errou o tipo de textura):
-// traduz AGORA, na thread de render, e o draw entra neste mesmo frame. Antes ia para segundo plano e o
-// objeto ficava de fora por 0,6 a 0,8 s (retrato -> lote de 400 ms -> ferramenta -> carga -> proximo
-// Submit). Orcamento por frame: passou, volta ao segundo plano.
-double g_live_sync_budget_ms = 400.0; // --live-sync-budget (0 = so em segundo plano)
+// Fase 56: par que nao existe (nem em disco nem no pacote AOT, ou o pacote errou o tipo de textura).
+// Default 0 ms = always recompile + build Vulkan GPL shader libraries on background PairWorker threads
+// (10 ms coalesce + parallel workers) to avoid 60-175 ms mid-gameplay freezes. Override with --live-sync-budget <ms>.
+double g_live_sync_budget_ms = 0.0;   // --live-sync-budget (0 = background only)
 double g_live_sync_frame_ms = 0;      // so a thread de render
 u64 g_live_sync_pairs = 0;
 
@@ -7611,6 +7758,8 @@ bool LiveCompileNow(u64 vs_address, u64 ps_address, u64 signature, GamePairInfo*
     info->pending = false;
     const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
     g_live_sync_frame_ms += ms;
+    runtime::stutter_profiler::RecordEvent(runtime::stutter_profiler::EventKind::kLiveCompile, ms, info->vs_hash, info->ps_hash,
+                                           0, 0, info->usable ? "ok" : "fail", 0);
     if (info->usable) {
         SaveWarmPair(*info);
         ++g_pairs_live_ok;
@@ -7963,11 +8112,13 @@ constexpr int kHitchKinds = render::HitchClock::kKinds;
 struct IntervalCost {
     double submit_ms = 0;          // todos os Submits (com e sem flip) da thread de render
     double submit_kind[kHitchKinds]{};
+    u32 submit_kind_count[kHitchKinds]{};
     double submit_lap[4]{};        // 0=state, 1=pair, 2=resources, 3=queue
     double submit_sub[5]{};        // 0=find_pair, 1=snapshot, 2=geometry, 3=constants, 4=textures
     double end_ms[5]{};            // leitura de volta, frame anterior, texturas pendentes, envio de texturas, DrawFrame
     double draw_frame[7]{};        // dentro do DrawFrame: pipelines, lock, fence, acquire, gravacao, submit, present
     double end_kind[kHitchKinds]{};
+    u32 end_kind_count[kHitchKinds]{};
     double gpu_ms = 0; // Fase 75: GPU do quadro que este intervalo esperou (o anterior)
     double gpu_sub[4]{};           // 0=uploads, 1=game_scene, 2=upscale_post, 3=present_ui
     double render_wait = 0; // Fase 76: a thread do jogo esperando a thread de render (antes do Submit)
@@ -7992,13 +8143,16 @@ std::chrono::steady_clock::time_point g_iv_start{}, g_minute_start{};
 u64 g_minute_worker_ns[kHitchKinds]{};
 
 // Le e zera as categorias da thread de render (elas tambem vao para o total da sessao).
-void TakeHitchKinds(double* into) {
+void TakeHitchKinds(double* into, u32* into_count = nullptr) {
     for (int k = 0; k < kHitchKinds; ++k) {
         const double ms = render::HitchClock::ns[k].exchange(0) / 1e6;
         const u32 n = render::HitchClock::count[k].exchange(0);
         g_hitch.kind_ms[k] += ms;
         g_hitch.kind_count[k] += n;
         into[k] += ms;
+        if (into_count) {
+            into_count[k] += n;
+        }
     }
 }
 
@@ -8055,7 +8209,7 @@ void PrintHitchMinute(const char* tag, double t, double span_s, const HitchMinut
 
 // No comeco de cada SubmitAndFlip: fecha o intervalo anterior.
 void CloseHitchInterval(std::chrono::steady_clock::time_point now) {
-    TakeHitchKinds(g_iv.submit_kind); // Submits sem flip e o que mais rodou na thread de render desde o fim do frame
+    TakeHitchKinds(g_iv.submit_kind, g_iv.submit_kind_count); // Submits sem flip e o que mais rodou na thread de render desde o fim do frame
     g_iv.submit_ms += g_submit_all_ns.exchange(0) / 1e6;
     g_iv.render_wait += g_render_wait_pending_ms; // Fase 76
     g_render_wait_pending_ms = 0;
@@ -8128,6 +8282,34 @@ void CloseHitchInterval(std::chrono::steady_clock::time_point now) {
         s_prev_tex_async = g_tex_sync_deferred;
         s_prev_pipes = cur_pipes;
         runtime::perf_profiler::PushFrame(sample);
+        {
+            static u64 s_prev_submits = 0, s_prev_ring_rej = 0, s_prev_cache_resets = 0;
+            static u64 s_prev_geom_def = 0, s_prev_recheck_def = 0;
+            runtime::stutter_profiler::FrameExtra ex{};
+            for (int k = 0; k < kHitchKinds; ++k) {
+                ex.hitch_count[k] = g_iv.submit_kind_count[k] + g_iv.end_kind_count[k];
+            }
+            const u64 cur_ring_rej = renderer.RingRejected();
+            ex.submits = static_cast<u32>(g_submits - s_prev_submits);
+            ex.ring_rejected = static_cast<u32>(cur_ring_rej - s_prev_ring_rej);
+            ex.static_resets = static_cast<u32>(g_vk_stats.cache_resets - s_prev_cache_resets);
+            ex.geom_deferred = static_cast<u32>(g_geometry_deferred - s_prev_geom_def);
+            ex.geom_rechecks_deferred = static_cast<u32>(g_geometry_rechecks_deferred - s_prev_recheck_def);
+            s_prev_submits = g_submits;
+            s_prev_ring_rej = cur_ring_rej;
+            s_prev_cache_resets = g_vk_stats.cache_resets;
+            s_prev_geom_def = g_geometry_deferred;
+            s_prev_recheck_def = g_geometry_rechecks_deferred;
+            // Only query locked backend counters on potential stutter frames (>= 10ms) to keep smooth frames lock-free.
+            if (interval >= 10.0) {
+                ex.statics_bytes = renderer.StaticBytes();
+                ex.active_targets = renderer.RenderTargets();
+                ex.active_pipelines = renderer.GamePipelines();
+                const auto hw = runtime::hwmon::Get();
+                if (hw.vram_mb > 0) ex.vram_used_mb = static_cast<u32>(hw.vram_mb);
+            }
+            runtime::stutter_profiler::PushFrame(sample, ex);
+        }
     } else {
         g_minute_start = now;
         for (int k = 0; k < kHitchKinds; ++k) {
@@ -8183,7 +8365,7 @@ void NoteFrameEnd(const double end_ms[5], const double draw_frame[7], double gpu
     for (int i = 0; i < 7; ++i) {
         g_iv.draw_frame[i] += draw_frame[i];
     }
-    TakeHitchKinds(g_iv.end_kind);
+    TakeHitchKinds(g_iv.end_kind, g_iv.end_kind_count);
 }
 
 void NoteFrameHitch(std::chrono::steady_clock::time_point submit_start) {
@@ -8198,6 +8380,7 @@ void NoteFrameHitch(std::chrono::steady_clock::time_point submit_start) {
         g_hitch.kind_ms[k] += kind_ms[k];
         g_hitch.kind_count[k] += kind_count[k];
         g_iv.submit_kind[k] += kind_ms[k]; // Fase 69
+        g_iv.submit_kind_count[k] += kind_count[k];
     }
     double lap_ms[4];
     const double ticks_per_ms = TicksPerNs() * 1e6; // Fase 59: os laps estao em ciclos
@@ -8428,7 +8611,15 @@ void RunFrameEnd(u32 buffer_index, bool parallel_mode = false, u64 pace_deadline
             DrainTextureResults(8.0); // Fase 39 (4.5: de volta ao orcamento da 4.4)
         }
         end_lap(3);
-        videoout::QueueStatsOverlay(); // Fase 65: contador de FPS / info por cima do quadro
+        {
+            const auto ov_t0 = std::chrono::steady_clock::now();
+            videoout::QueueStatsOverlay(); // Fase 65: contador de FPS / info por cima do quadro
+            const double ov_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - ov_t0).count();
+            if (ov_ms >= 1.0 && runtime::stutter_profiler::IsRecording()) {
+                runtime::stutter_profiler::RecordEvent(runtime::stutter_profiler::EventKind::kMutexWait, ov_ms, 0, 0, 0, 0,
+                                                       "QueueStatsOverlay", 1);
+            }
+        }
         {
             const RegionCacheScope cache;
             renderer.DrawFrame(videoout::BufferAddress(static_cast<int>(buffer_index)), pace_deadline_ns);

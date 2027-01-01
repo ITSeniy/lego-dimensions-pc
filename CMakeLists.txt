@@ -90,6 +90,7 @@ add_executable(lego_dimensions
     src/runtime/hwmon.cpp
     src/runtime/perf_profiler.cpp
     src/runtime/gpu_profiler.cpp
+    src/runtime/stutter_profiler.cpp
     src/runtime/discord_rpc.cpp
     src/hle/hle_log.cpp
     src/hle/hle_perf.cpp
@@ -278,4 +279,8 @@ if(BUILD_TESTING)
     target_compile_definitions(gpu_profiler_test PRIVATE _CRT_SECURE_NO_WARNINGS NOMINMAX WIN32_LEAN_AND_MEAN)
     target_include_directories(gpu_profiler_test PRIVATE src)
     add_test(NAME gpu_profiler_test COMMAND gpu_profiler_test)
+    add_executable(stutter_profiler_test tools/stutter_profiler_test.cpp src/runtime/stutter_profiler.cpp)
+    target_compile_definitions(stutter_profiler_test PRIVATE _CRT_SECURE_NO_WARNINGS NOMINMAX WIN32_LEAN_AND_MEAN)
+    target_include_directories(stutter_profiler_test PRIVATE src)
+    add_test(NAME stutter_profiler_test COMMAND stutter_profiler_test)
 endif()

@@ -119,9 +119,15 @@ void TrophyManager::GetUnlockState(uint32_t* flags, uint32_t* count) {
 }
 
 bool TrophyManager::UnlockTrophy(int trophy_id, int* platinum_id) {
-    std::lock_guard lock(m_mutex);
-    if (!RecordUnlock(trophy_id, platinum_id)) return false;
-    SaveTrophyXml();
+    SaveSnapshot snap;
+    {
+        std::lock_guard lock(m_mutex);
+        if (!RecordUnlock(trophy_id, platinum_id)) return false;
+        snap = CaptureSaveSnapshotLocked();
+    }
+    // Persist XML and trophies.dat off-thread without holding m_mutex so RenderThread never stalls
+    // on MOVEFILE_WRITE_THROUGH disk flushes when a trophy unlocks.
+    DispatchSaveAsync(std::move(snap));
     return true;
 }
 
@@ -168,6 +174,7 @@ bool TrophyManager::RecordUnlock(int trophy_id, int* platinum_id) {
         m_toast_queue.push_back(0);
         log::Tagged("TROPHY", "PLATINUM UNLOCKED!");
     }
+    m_toast_work_pending.store(true, std::memory_order_release);
 
     return true;
 }
@@ -343,38 +350,51 @@ void TrophyManager::CyclePopupStyle() {
 }
 
 void TrophyManager::Update(float delta_sec) {
-    std::lock_guard lock(m_mutex);
+    // Lock-free fast path on the 99.99% of frames with no active or queued trophy toast.
+    if (!m_toast_work_pending.load(std::memory_order_acquire)) {
+        return;
+    }
+    char play_sound_type = 0;
+    {
+        std::lock_guard lock(m_mutex);
 
-    if (m_active_toast.active) {
-        m_active_toast.time_remaining -= delta_sec;
-        if (m_active_toast.time_remaining <= 0.0f) {
-            m_active_toast.active = false;
-            m_toast_cooldown = 0.25f; // Small pause between consecutive toasts
-        }
-    } else if (m_toast_cooldown > 0.0f) {
-        m_toast_cooldown -= delta_sec;
-    } else if (!m_toast_queue.empty()) {
-        const int next_id = m_toast_queue.front();
-        m_toast_queue.pop_front();
+        if (m_active_toast.active) {
+            m_active_toast.time_remaining -= delta_sec;
+            if (m_active_toast.time_remaining <= 0.0f) {
+                m_active_toast.active = false;
+                m_toast_cooldown = 0.25f; // Small pause between consecutive toasts
+            }
+        } else if (m_toast_cooldown > 0.0f) {
+            m_toast_cooldown -= delta_sec;
+        } else if (!m_toast_queue.empty()) {
+            const int next_id = m_toast_queue.front();
+            m_toast_queue.pop_front();
 
-        const TrophyDef* def = FindDef(next_id);
-        if (def) {
-            m_active_toast.trophy_id = next_id;
-            m_active_toast.type = def->type;
-            m_active_toast.title = lang::Pt() ? def->name_pt : def->name_en;
-            m_active_toast.desc = lang::Pt() ? def->desc_pt : def->desc_en;
-            m_active_toast.popup_style = m_popup_style;
-            m_active_toast.total_duration = hle::trophy_popup::Duration(m_popup_style, def->type); // 3.0: o tempo de cada console
-            m_active_toast.time_remaining = m_active_toast.total_duration;
-            m_active_toast.active = true;
-            PlayTrophySound(def->type);
+            const TrophyDef* def = FindDef(next_id);
+            if (def) {
+                m_active_toast.trophy_id = next_id;
+                m_active_toast.type = def->type;
+                m_active_toast.title = lang::Pt() ? def->name_pt : def->name_en;
+                m_active_toast.desc = lang::Pt() ? def->desc_pt : def->desc_en;
+                m_active_toast.popup_style = m_popup_style;
+                m_active_toast.total_duration = hle::trophy_popup::Duration(m_popup_style, def->type); // 3.0: o tempo de cada console
+                m_active_toast.time_remaining = m_active_toast.total_duration;
+                m_active_toast.active = true;
+                play_sound_type = def->type;
+            }
         }
+        m_has_active_toast.store(m_active_toast.active, std::memory_order_release);
+        const bool more_work = m_active_toast.active || m_toast_cooldown > 0.0f || !m_toast_queue.empty();
+        m_toast_work_pending.store(more_work, std::memory_order_release);
+    }
+    if (play_sound_type != 0) {
+        // Dispatch sound filesystem checks / WinMM audio playback off the RenderThread.
+        std::thread([this, play_sound_type] { PlayTrophySound(play_sound_type); }).detach();
     }
 }
 
 bool TrophyManager::HasActiveToast() const {
-    std::lock_guard lock(m_mutex);
-    return m_active_toast.active;
+    return m_has_active_toast.load(std::memory_order_acquire);
 }
 
 ToastState TrophyManager::GetActiveToast() const {
@@ -383,19 +403,26 @@ ToastState TrophyManager::GetActiveToast() const {
 }
 
 void TrophyManager::ResetTrophies() {
-    std::lock_guard lock(m_mutex);
-    std::memset(m_flags, 0, sizeof(m_flags));
-    std::memset(m_timestamps, 0, sizeof(m_timestamps));
-    m_toast_queue.clear();
-    m_active_toast.active = false;
+    SaveSnapshot snap;
+    {
+        std::lock_guard lock(m_mutex);
+        std::memset(m_flags, 0, sizeof(m_flags));
+        std::memset(m_timestamps, 0, sizeof(m_timestamps));
+        m_toast_queue.clear();
+        m_active_toast.active = false;
+        m_toast_cooldown = 0.0f;
+        m_has_active_toast.store(false, std::memory_order_release);
+        m_toast_work_pending.store(false, std::memory_order_release);
 
-    // Respeita a redefinição explícita, mesmo se o jogador abrir o mesmo save.
-    m_retroactive_disabled = true;
-    auto marker = m_root_path / "assets" / "trophy" / ".retro_done";
-    std::ofstream m(marker, std::ios::trunc);
-    if (m) m << "reset\n";
+        // Respeita a redefinição explícita, mesmo se o jogador abrir o mesmo save.
+        m_retroactive_disabled = true;
+        auto marker = m_root_path / "assets" / "trophy" / ".retro_done";
+        std::ofstream m(marker, std::ios::trunc);
+        if (m) m << "reset\n";
 
-    SaveTrophyXml();
+        snap = CaptureSaveSnapshotLocked();
+    }
+    WriteSaveSnapshot(snap);
     log::Tagged("TROPHY", "All trophies reset to locked state.");
 }
 
@@ -459,7 +486,34 @@ void TrophyManager::LoadTrophyXml() {
     }
 }
 
-void TrophyManager::SaveTrophyXml() {
+TrophyManager::SaveSnapshot TrophyManager::CaptureSaveSnapshotLocked() {
+    SaveSnapshot snap{};
+    snap.gen = ++m_save_gen;
+    snap.xml_path = m_xml_path;
+    snap.root_path = m_root_path;
+    snap.saves_dir = m_saves_dir;
+    std::memcpy(snap.flags, m_flags, sizeof(snap.flags));
+    std::memcpy(snap.timestamps, m_timestamps, sizeof(snap.timestamps));
+    return snap;
+}
+
+void TrophyManager::DispatchSaveAsync(SaveSnapshot snap) {
+    std::thread([snap = std::move(snap)] {
+#ifdef _WIN32
+        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+#endif
+        WriteSaveSnapshot(snap);
+    }).detach();
+}
+
+void TrophyManager::WriteSaveSnapshot(const SaveSnapshot& snap) {
+    static std::mutex s_save_io_mutex;
+    static uint64_t s_written_gen = 0;
+    std::lock_guard io_lock(s_save_io_mutex);
+    if (snap.gen < s_written_gen) {
+        return; // A newer unlock snapshot was already persisted.
+    }
+
     auto atomic_replace = [](const std::filesystem::path& tmp, const std::filesystem::path& dst) {
 #ifdef _WIN32
         if (!MoveFileExW(tmp.c_str(), dst.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
@@ -472,7 +526,7 @@ void TrophyManager::SaveTrophyXml() {
 #endif
     };
 
-    std::filesystem::path xml_tmp = m_xml_path;
+    std::filesystem::path xml_tmp = snap.xml_path;
     xml_tmp += ".tmp";
     {
         std::ofstream out(xml_tmp, std::ios::binary | std::ios::trunc);
@@ -495,12 +549,12 @@ void TrophyManager::SaveTrophyXml() {
             const auto& d = defs[i];
             char id_str[16];
             std::snprintf(id_str, sizeof(id_str), "%03d", d.id);
-            const bool unlocked = IsUnlocked(d.id);
+            const bool unlocked = (d.id >= 0 && d.id < 128) && ((snap.flags[d.id / 32] & (1u << (d.id % 32))) != 0);
             const char* pid = d.id == 0 ? "-1" : "000";
 
             out << "\t<trophy id=\"" << id_str << "\" hidden=\"no\" ttype=\"" << d.type << "\" pid=\"" << pid << "\"";
             if (unlocked) {
-                out << " unlockstate=\"true\" timestamp=\"" << m_timestamps[d.id] << "\"";
+                out << " unlockstate=\"true\" timestamp=\"" << snap.timestamps[d.id] << "\"";
             }
             out << " />\n";
         }
@@ -508,12 +562,12 @@ void TrophyManager::SaveTrophyXml() {
         out.flush();
         if (!out.good()) return;
     }
-    atomic_replace(xml_tmp, m_xml_path);
+    atomic_replace(xml_tmp, snap.xml_path);
 
     // Write binary trophies.dat atomically to all locations
     uint32_t total_unlocked = 0;
     for (int i = 0; i < 4; ++i) {
-        uint32_t w = m_flags[i];
+        uint32_t w = snap.flags[i];
         while (w) {
             total_unlocked += (w & 1);
             w >>= 1;
@@ -521,9 +575,9 @@ void TrophyManager::SaveTrophyXml() {
     }
 
     const std::filesystem::path dat_paths[] = {
-        m_root_path / "assets" / "trophy" / "trophies.dat",
-        m_saves_dir / "trophies.dat",
-        m_root_path / "assets" / "savedata0" / "trophies.dat"
+        snap.root_path / "assets" / "trophy" / "trophies.dat",
+        snap.saves_dir / "trophies.dat",
+        snap.root_path / "assets" / "savedata0" / "trophies.dat"
     };
 
     for (const auto& p : dat_paths) {
@@ -536,8 +590,8 @@ void TrophyManager::SaveTrophyXml() {
             if (dat) {
                 dat.write("LDT1", 4);
                 dat.write(reinterpret_cast<const char*>(&total_unlocked), 4);
-                dat.write(reinterpret_cast<const char*>(m_flags), sizeof(m_flags));
-                dat.write(reinterpret_cast<const char*>(m_timestamps), sizeof(m_timestamps));
+                dat.write(reinterpret_cast<const char*>(snap.flags), sizeof(snap.flags));
+                dat.write(reinterpret_cast<const char*>(snap.timestamps), sizeof(snap.timestamps));
                 dat.flush();
                 ok = dat.good();
             }
@@ -546,6 +600,7 @@ void TrophyManager::SaveTrophyXml() {
             atomic_replace(tmp, p);
         }
     }
+    s_written_gen = snap.gen;
 }
 
 void TrophyManager::CheckRetroactiveSave(const std::filesystem::path& main_file) {
@@ -557,13 +612,17 @@ void TrophyManager::CheckRetroactiveSave(const std::filesystem::path& main_file)
     const auto progress = ReadSaveTrophies(main_file);
     if (!progress) return;
 
-    std::lock_guard lock(m_mutex);
-    if (m_retroactive_disabled) return;
     int unlocked = 0;
-    for (size_t id = 1; id < progress->size(); ++id) {
-        if (progress->test(id) && RecordUnlock(static_cast<int>(id), nullptr)) ++unlocked;
+    SaveSnapshot snap;
+    {
+        std::lock_guard lock(m_mutex);
+        if (m_retroactive_disabled) return;
+        for (size_t id = 1; id < progress->size(); ++id) {
+            if (progress->test(id) && RecordUnlock(static_cast<int>(id), nullptr)) ++unlocked;
+        }
+        if (unlocked) snap = CaptureSaveSnapshotLocked();
     }
-    if (unlocked) SaveTrophyXml();
+    if (unlocked) DispatchSaveAsync(std::move(snap));
     log::Tagged("TROPHY", "Save check: %s, %d new trophy(s)",
                 hle::fs::PathText(main_file.parent_path().filename()).c_str(), unlocked);
 }

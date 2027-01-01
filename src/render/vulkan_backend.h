@@ -12,6 +12,7 @@
 #include <vector>
 
 #include "common/types.h"
+#include "runtime/stutter_profiler.h"
 
 namespace render {
 
@@ -50,12 +51,17 @@ struct HitchClock {
 // Tenta sem esperar; so quando outra thread esta com ele a espera e cronometrada (HitchClock::kLock).
 class TimedLock {
 public:
-    explicit TimedLock(std::mutex& mutex) : lock_(mutex, std::try_to_lock) {
+    explicit TimedLock(std::mutex& mutex, const char* tag = nullptr) : lock_(mutex, std::try_to_lock), tag_(tag) {
         if (!lock_.owns_lock()) {
             const auto start = std::chrono::steady_clock::now();
             lock_.lock();
-            HitchClock::Add(HitchClock::kLock,
-                            std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - start).count());
+            const u64 elapsed =
+                static_cast<u64>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - start).count());
+            HitchClock::Add(HitchClock::kLock, elapsed);
+            if (elapsed >= 300'000ull && runtime::stutter_profiler::IsRecording()) {
+                runtime::stutter_profiler::RecordEvent(runtime::stutter_profiler::EventKind::kMutexWait, elapsed / 1e6, 0, 0, 0, 0,
+                                                       tag_ ? tag_ : "mutex", t_render_thread ? 0 : 2);
+            }
         }
     }
     TimedLock(const TimedLock&) = delete;
@@ -65,13 +71,19 @@ public:
         if (!lock_.try_lock()) {
             const auto start = std::chrono::steady_clock::now();
             lock_.lock();
-            HitchClock::Add(HitchClock::kLock,
-                            std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - start).count());
+            const u64 elapsed =
+                static_cast<u64>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - start).count());
+            HitchClock::Add(HitchClock::kLock, elapsed);
+            if (elapsed >= 300'000ull && runtime::stutter_profiler::IsRecording()) {
+                runtime::stutter_profiler::RecordEvent(runtime::stutter_profiler::EventKind::kMutexWait, elapsed / 1e6, 0, 0, 0, 0,
+                                                       tag_ ? tag_ : "mutex", t_render_thread ? 0 : 2);
+            }
         }
     }
 
 private:
     std::unique_lock<std::mutex> lock_;
+    const char* tag_ = nullptr;
 };
 
 // Um draw do jogo ja traduzido para o que o backend sabe desenhar (Fase 17): geometria com

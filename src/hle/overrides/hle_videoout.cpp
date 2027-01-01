@@ -17,6 +17,7 @@
 #include "runtime/mp_net.h"
 #include "runtime/perf_profiler.h"
 #include "runtime/gpu_profiler.h"
+#include "runtime/stutter_profiler.h"
 #include "render/vulkan_backend.h"
 #include "runtime/lang.h"
 #include "hle/trophy_manager.h"
@@ -389,6 +390,8 @@ std::atomic<bool> g_stats_overlay{false};
 std::atomic<bool> g_perf_profiler_open{false};
 std::atomic<bool> g_gpu_profiler_open{false};
 std::atomic<int> g_gpu_profiler_tab{0}; // 0=OVERVIEW, 1=PASSES, 2=SHADERS
+std::atomic<bool> g_stutter_profiler_open{false};
+std::atomic<int> g_stutter_profiler_tab{0}; // 0=SUMMARY, 1=RECENT, 2=CAUSES
 std::mutex g_perf_toast_mutex;
 std::string g_perf_toast_text;
 std::chrono::steady_clock::time_point g_perf_toast_until{};
@@ -3742,12 +3745,28 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) {
             const bool open = g_gpu_profiler_open.load(std::memory_order_relaxed);
             if (!open) {
                 g_perf_profiler_open.store(false, std::memory_order_relaxed);
+                g_stutter_profiler_open.store(false, std::memory_order_relaxed);
                 g_gpu_profiler_open.store(true, std::memory_order_relaxed);
                 runtime::gpu_profiler::SetEnabled(true);
                 runtime::hwmon::Start();
             } else {
                 const int next_tab = (g_gpu_profiler_tab.load(std::memory_order_relaxed) + 1) % 3;
                 g_gpu_profiler_tab.store(next_tab, std::memory_order_relaxed);
+            }
+            return 0;
+        }
+        if (wparam == VK_F12 && !(lparam & (1 << 30))) {
+            const bool open = g_stutter_profiler_open.load(std::memory_order_relaxed);
+            if (!open) {
+                g_perf_profiler_open.store(false, std::memory_order_relaxed);
+                if (g_gpu_profiler_open.exchange(false, std::memory_order_relaxed)) {
+                    runtime::gpu_profiler::SetEnabled(false);
+                }
+                g_stutter_profiler_open.store(true, std::memory_order_relaxed);
+                runtime::hwmon::Start();
+            } else {
+                const int next_tab = (g_stutter_profiler_tab.load(std::memory_order_relaxed) + 1) % 3;
+                g_stutter_profiler_tab.store(next_tab, std::memory_order_relaxed);
             }
             return 0;
         }
@@ -3817,6 +3836,7 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) {
                 const bool next = !g_gpu_profiler_open.load(std::memory_order_relaxed);
                 if (next) {
                     g_perf_profiler_open.store(false, std::memory_order_relaxed);
+                    g_stutter_profiler_open.store(false, std::memory_order_relaxed);
                     runtime::hwmon::Start();
                 }
                 g_gpu_profiler_open.store(next, std::memory_order_relaxed);
@@ -3844,9 +3864,11 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) {
                 g_perf_toast_until = std::chrono::steady_clock::now() + std::chrono::seconds(2);
             } else {
                 const bool next = !g_perf_profiler_open.load(std::memory_order_relaxed);
-                if (next && g_gpu_profiler_open.load(std::memory_order_relaxed)) {
-                    g_gpu_profiler_open.store(false, std::memory_order_relaxed);
-                    runtime::gpu_profiler::SetEnabled(false);
+                if (next) {
+                    if (g_gpu_profiler_open.exchange(false, std::memory_order_relaxed)) {
+                        runtime::gpu_profiler::SetEnabled(false);
+                    }
+                    g_stutter_profiler_open.store(false, std::memory_order_relaxed);
                 }
                 g_perf_profiler_open.store(next, std::memory_order_relaxed);
             }
@@ -4040,6 +4062,33 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) {
         }
         if (wparam == VK_F10 && !(lparam & (1 << 30))) {
             SetStatsOverlay(!g_stats_overlay);
+            return 0;
+        }
+        if (wparam == VK_F12 && !(lparam & (1 << 30))) {
+            const bool ctrl = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
+            const bool shift = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
+            if (ctrl) {
+                std::string saved_path;
+                const bool ok = runtime::stutter_profiler::SaveReport(&saved_path);
+                std::lock_guard lock(g_perf_toast_mutex);
+                g_perf_toast_text = ok ? ("SAVED " + saved_path) : "SAVE FAILED";
+                g_perf_toast_until = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+            } else if (shift) {
+                runtime::stutter_profiler::Reset();
+                std::lock_guard lock(g_perf_toast_mutex);
+                g_perf_toast_text = "STUTTER LOG RESET";
+                g_perf_toast_until = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+            } else {
+                const bool next = !g_stutter_profiler_open.load(std::memory_order_relaxed);
+                if (next) {
+                    g_perf_profiler_open.store(false, std::memory_order_relaxed);
+                    if (g_gpu_profiler_open.exchange(false, std::memory_order_relaxed)) {
+                        runtime::gpu_profiler::SetEnabled(false);
+                    }
+                    runtime::hwmon::Start();
+                }
+                g_stutter_profiler_open.store(next, std::memory_order_relaxed);
+            }
             return 0;
         }
         return DefWindowProcA(hwnd, msg, wparam, lparam);
@@ -4454,6 +4503,7 @@ void HandleSdlKeyDown(SDL_Window* win, const SDL_KeyboardEvent& kev) {
             const bool open = g_gpu_profiler_open.load(std::memory_order_relaxed);
             if (!open) {
                 g_perf_profiler_open.store(false, std::memory_order_relaxed);
+                g_stutter_profiler_open.store(false, std::memory_order_relaxed);
                 g_gpu_profiler_open.store(true, std::memory_order_relaxed);
                 runtime::gpu_profiler::SetEnabled(true);
                 runtime::hwmon::Start();
@@ -4476,6 +4526,7 @@ void HandleSdlKeyDown(SDL_Window* win, const SDL_KeyboardEvent& kev) {
             const bool next = !g_gpu_profiler_open.load(std::memory_order_relaxed);
             if (next) {
                 g_perf_profiler_open.store(false, std::memory_order_relaxed);
+                g_stutter_profiler_open.store(false, std::memory_order_relaxed);
                 runtime::hwmon::Start();
             }
             g_gpu_profiler_open.store(next, std::memory_order_relaxed);
@@ -4498,9 +4549,11 @@ void HandleSdlKeyDown(SDL_Window* win, const SDL_KeyboardEvent& kev) {
             g_perf_toast_until = std::chrono::steady_clock::now() + std::chrono::seconds(2);
         } else {
             const bool next = !g_perf_profiler_open.load(std::memory_order_relaxed);
-            if (next && g_gpu_profiler_open.load(std::memory_order_relaxed)) {
-                g_gpu_profiler_open.store(false, std::memory_order_relaxed);
-                runtime::gpu_profiler::SetEnabled(false);
+            if (next) {
+                if (g_gpu_profiler_open.exchange(false, std::memory_order_relaxed)) {
+                    runtime::gpu_profiler::SetEnabled(false);
+                }
+                g_stutter_profiler_open.store(false, std::memory_order_relaxed);
             }
             g_perf_profiler_open.store(next, std::memory_order_relaxed);
         }
@@ -4600,6 +4653,45 @@ void HandleSdlKeyDown(SDL_Window* win, const SDL_KeyboardEvent& kev) {
     }
     if (sc == SDL_SCANCODE_F11 && fresh) { SetFullscreen(win, !g_fullscreen); return; }
     if (sc == SDL_SCANCODE_F10 && fresh) { SetStatsOverlay(!g_stats_overlay); return; }
+    if (sc == SDL_SCANCODE_F12 && fresh) {
+        const SDL_Keymod mods = SDL_GetModState();
+        if (mods & SDL_KMOD_ALT) {
+            const bool open = g_stutter_profiler_open.load(std::memory_order_relaxed);
+            if (!open) {
+                g_perf_profiler_open.store(false, std::memory_order_relaxed);
+                if (g_gpu_profiler_open.exchange(false, std::memory_order_relaxed)) {
+                    runtime::gpu_profiler::SetEnabled(false);
+                }
+                g_stutter_profiler_open.store(true, std::memory_order_relaxed);
+                runtime::hwmon::Start();
+            } else {
+                const int next_tab = (g_stutter_profiler_tab.load(std::memory_order_relaxed) + 1) % 3;
+                g_stutter_profiler_tab.store(next_tab, std::memory_order_relaxed);
+            }
+        } else if (mods & SDL_KMOD_CTRL) {
+            std::string saved_path;
+            const bool ok = runtime::stutter_profiler::SaveReport(&saved_path);
+            std::lock_guard lock(g_perf_toast_mutex);
+            g_perf_toast_text = ok ? ("SAVED " + saved_path) : "SAVE FAILED";
+            g_perf_toast_until = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+        } else if (mods & SDL_KMOD_SHIFT) {
+            runtime::stutter_profiler::Reset();
+            std::lock_guard lock(g_perf_toast_mutex);
+            g_perf_toast_text = "STUTTER LOG RESET";
+            g_perf_toast_until = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+        } else {
+            const bool next = !g_stutter_profiler_open.load(std::memory_order_relaxed);
+            if (next) {
+                g_perf_profiler_open.store(false, std::memory_order_relaxed);
+                if (g_gpu_profiler_open.exchange(false, std::memory_order_relaxed)) {
+                    runtime::gpu_profiler::SetEnabled(false);
+                }
+                runtime::hwmon::Start();
+            }
+            g_stutter_profiler_open.store(next, std::memory_order_relaxed);
+        }
+        return;
+    }
 }
 
 void WindowThread() {
@@ -6136,10 +6228,22 @@ void SetStatsOverlay(bool enabled) {
 void SetGpuProfilerOpen(bool enabled) {
     if (enabled) {
         g_perf_profiler_open.store(false, std::memory_order_relaxed);
+        g_stutter_profiler_open.store(false, std::memory_order_relaxed);
         runtime::hwmon::Start();
     }
     g_gpu_profiler_open.store(enabled, std::memory_order_relaxed);
     runtime::gpu_profiler::SetEnabled(enabled);
+}
+
+void SetStutterProfilerOpen(bool enabled) {
+    if (enabled) {
+        g_perf_profiler_open.store(false, std::memory_order_relaxed);
+        if (g_gpu_profiler_open.exchange(false, std::memory_order_relaxed)) {
+            runtime::gpu_profiler::SetEnabled(false);
+        }
+        runtime::hwmon::Start();
+    }
+    g_stutter_profiler_open.store(enabled, std::memory_order_relaxed);
 }
 
 namespace {
@@ -6355,7 +6459,8 @@ void QueueStatsOverlay() {
         s_welcome_since = now;
     }
     const bool show_welcome = s_welcome_done && now - s_welcome_since < std::chrono::seconds(12);
-    if (!g_stats_overlay.load() && !g_perf_profiler_open.load() && !g_gpu_profiler_open.load() && !g_video_menu_open.load() && !g_image_menu_open.load() &&
+    if (!g_stats_overlay.load() && !g_perf_profiler_open.load() && !g_gpu_profiler_open.load() && !g_stutter_profiler_open.load() &&
+        !g_video_menu_open.load() && !g_image_menu_open.load() &&
         !g_achievements_overlay_open.load() && !g_logs_overlay_open.load() && !has_toast &&
         tags.empty() && !g_mp_panel_open.load() && !g_mp_chat_typing && !show_refused && !show_chat && !show_welcome
 #ifndef _WIN32
@@ -7215,6 +7320,222 @@ void QueueStatsOverlay() {
             }
         } // if (need_rebuild)
         vertices.insert(vertices.end(), s_gpu_verts.begin(), s_gpu_verts.end());
+    }
+    if (g_stutter_profiler_open.load(std::memory_order_relaxed)) {
+        // Stutter Hunter HUD (F12): 3 tabs via Alt+F12 (SUMMARY, RECENT, CAUSES), refreshed at 10 Hz.
+        static std::vector<LoadingVertex> s_stut_verts;
+        static auto s_stut_time = std::chrono::steady_clock::time_point{};
+        static decltype(client.right) s_stut_w = 0, s_stut_h = 0;
+        static int s_stut_prev_tab = -1;
+        static std::string s_stut_prev_toast;
+
+        std::string toast;
+        {
+            std::lock_guard lock(g_perf_toast_mutex);
+            if (now < g_perf_toast_until && !g_perf_toast_text.empty()) {
+                toast = g_perf_toast_text;
+            }
+        }
+        const int tab = g_stutter_profiler_tab.load(std::memory_order_relaxed);
+        const auto snap_now = std::chrono::steady_clock::now();
+        const bool need_rebuild = s_stut_verts.empty() || s_stut_w != client.right || s_stut_h != client.bottom ||
+                                  tab != s_stut_prev_tab || toast != s_stut_prev_toast ||
+                                  std::chrono::duration<double, std::milli>(snap_now - s_stut_time).count() >= 100.0;
+        if (need_rebuild) {
+            s_stut_time = snap_now;
+            s_stut_w = client.right;
+            s_stut_h = client.bottom;
+            s_stut_prev_tab = tab;
+            s_stut_prev_toast = toast;
+            s_stut_verts.clear();
+            OverlayCanvas sc{s_stut_verts, static_cast<float>(client.right), static_cast<float>(client.bottom)};
+            auto text = [&](const std::string& t, float tx, float ty, float px, u32 col) {
+                sc.Glyphs(t, tx, ty, px, col);
+                return tx + TextWidth(t, px);
+            };
+            auto write_r = [&](const std::string& t, float right_x, float ry, float px, u32 col) {
+                text(t, right_x - TextWidth(t, px), ry, px, col);
+            };
+
+            const auto snap = runtime::stutter_profiler::GetSnapshot();
+            const float s = std::clamp(static_cast<float>(client.bottom) / 1080.0f, 0.72f, 1.55f);
+            const float pw = std::min(660.0f * s, static_cast<float>(client.right) - 24.0f * s);
+            const float px1 = static_cast<float>(client.right) - 12.0f * s;
+            const float px0 = px1 - pw;
+            const float py0 = 12.0f * s;
+            const float panel_h = 540.0f * s;
+            const float py1 = std::min(py0 + panel_h, static_cast<float>(client.bottom) - 10.0f * s);
+
+            const float f_hdr = 1.60f * s;
+            const float f_sec = 1.22f * s;
+            const float f_row = 1.18f * s;
+            const float f_sm = 1.04f * s;
+
+            // Amber/crimson border to distinguish from F6 (cyan) and F7 (blue).
+            sc.Rect(px0 - 1.5f * s, py0 - 1.5f * s, px1 + 1.5f * s, py1 + 1.5f * s, Rgba(210, 124, 52, 240));
+            sc.Rect(px0, py0, px1, py1, Rgba(16, 12, 14, 234));
+
+            const u32 col_white = Rgba(246, 244, 240);
+            const u32 col_dim = Rgba(162, 152, 156);
+            const u32 col_sec = Rgba(255, 178, 72);
+            const u32 col_ok = Rgba(86, 224, 126);
+            const u32 col_micro = Rgba(255, 222, 92);
+            const u32 col_mod = Rgba(255, 156, 62);
+            const u32 col_sev = Rgba(255, 86, 86);
+            const u32 col_frz = Rgba(255, 58, 178);
+
+            auto sev_col = [&](runtime::stutter_profiler::Severity sv) -> u32 {
+                using S = runtime::stutter_profiler::Severity;
+                if (sv == S::kFreeze) return col_frz;
+                if (sv == S::kSevere) return col_sev;
+                if (sv == S::kModerate) return col_mod;
+                if (sv == S::kMicro) return col_micro;
+                return col_ok;
+            };
+
+            const float lx = px0 + 12.0f * s;
+            const float rx = px1 - 12.0f * s;
+            float y = py0 + 9.0f * s;
+
+            const char* const tab_names[3] = {"SUMMARY", "RECENT", "CAUSES"};
+            char hdr[96];
+            const u64 mins = static_cast<u64>(snap.session_sec) / 60ull;
+            const u64 secs = static_cast<u64>(snap.session_sec) % 60ull;
+            std::snprintf(hdr, sizeof(hdr), "STUTTER HUNTER [%s]  %02llu:%02llu", tab_names[std::clamp(tab, 0, 2)],
+                          static_cast<unsigned long long>(mins), static_cast<unsigned long long>(secs));
+            text(hdr, lx, y, f_hdr, col_white);
+            if (!toast.empty()) {
+                write_r(toast, rx, y + 2.0f * s, f_sm, col_ok);
+            } else {
+                write_r("ALT+F12 TAB | SHIFT RST | CTRL SAVE", rx, y + 2.0f * s, f_sm, col_dim);
+            }
+            y += 22.0f * s;
+
+            char buf[224];
+            std::snprintf(buf, sizeof(buf), "FPS %.0f | BASE %.1fms | 1%% %.0f | 0.1%% %.0f | MAX %.1fms",
+                          snap.avg_fps, snap.baseline_ms, snap.low1_fps, snap.low01_fps, snap.max_ms);
+            text(buf, lx, y, f_row, col_white);
+            y += 17.0f * s;
+
+            const u32 st_col = snap.freeze_count > 0 ? col_frz : snap.severe_count > 0 ? col_sev : snap.total_stutters > 0 ? col_mod : col_ok;
+            std::snprintf(buf, sizeof(buf), "STUTTERS: %u (%.1f/m) | MICRO:%u  MOD:%u  SEV:%u  FRZ:%u | LOST:%.0fms",
+                          snap.total_stutters, snap.stutters_per_min, snap.micro_count, snap.mod_count, snap.severe_count,
+                          snap.freeze_count, snap.total_spike_ms);
+            text(buf, lx, y, f_sm, st_col);
+            y += 17.0f * s;
+
+            // Live frame-time strip (last 180 frames, color-coded by stutter severity)
+            const float gx0 = lx, gx1 = rx, gy0 = y, gh = 48.0f * s, gy1 = gy0 + gh;
+            sc.Rect(gx0, gy0, gx1, gy1, Rgba(24, 18, 22, 220));
+            const float scale_ms = 50.0f;
+            const float y16 = gy1 - gh * (16.67f / scale_ms);
+            const float y33 = gy1 - gh * (33.33f / scale_ms);
+            sc.Rect(gx0, y16, gx1, y16 + 1.0f, Rgba(80, 140, 80, 110));
+            sc.Rect(gx0, y33, gx1, y33 + 1.0f, Rgba(190, 90, 60, 120));
+            const float gw = gx1 - gx0;
+            const float bw = gw / static_cast<float>(runtime::stutter_profiler::kTimelineStripBins);
+            for (u32 i = 0; i < snap.strip_count; ++i) {
+                const auto& b = snap.strip[i];
+                const float bx0 = gx0 + (runtime::stutter_profiler::kTimelineStripBins - snap.strip_count + i) * bw;
+                const float h_px = std::clamp(b.max_ms / scale_ms, 0.02f, 1.0f) * gh;
+                sc.Rect(bx0, gy1 - h_px, bx0 + std::max(1.0f, bw - 0.5f), gy1, sev_col(b.worst_sev));
+            }
+            y = gy1 + 10.0f * s;
+
+            if (tab == 0) {
+                // TAB 0: SUMMARY — Top root causes + latest 8 stutters
+                text("TOP ROOT CAUSES (BY SPIKE TIME LOST)", lx, y, f_sec, col_sec);
+                y += 16.0f * s;
+                const u32 nc = std::min<u32>(snap.active_causes, 6);
+                if (nc == 0) {
+                    text("No stutters recorded yet — keep playing, press Ctrl+F12 to save!", lx, y, f_sm, col_ok);
+                    y += 16.0f * s;
+                } else {
+                    for (u32 i = 0; i < nc; ++i) {
+                        const auto& cs = snap.causes[i];
+                        const double share = snap.total_stutters ? (100.0 * cs.count / snap.total_stutters) : 0.0;
+                        std::snprintf(buf, sizeof(buf), "%-15s %4ux (%4.1f%%) | lost %6.0fms | avg +%4.1fms | max %5.1fms",
+                                      runtime::stutter_profiler::kRootCauseNames[static_cast<int>(cs.cause)], cs.count, share,
+                                      cs.total_spike_ms, cs.avg_ms, cs.max_ms);
+                        text(buf, lx, y, f_sm, i == 0 ? col_sev : col_white);
+                        y += 15.0f * s;
+                    }
+                }
+                y += 6.0f * s;
+                text("LATEST STUTTERS", lx, y, f_sec, col_sec);
+                y += 16.0f * s;
+                const u32 rn = std::min<u32>(snap.recent_count, 10);
+                for (u32 i = 0; i < rn && y + 14.0f * s < py1 - 14.0f * s; ++i) {
+                    const auto& r = snap.recent[i];
+                    const u64 rm = static_cast<u64>(r.session_sec) / 60ull;
+                    const u64 rs = static_cast<u64>(r.session_sec) % 60ull;
+                    std::string ev = r.event_count > 0 ? runtime::stutter_profiler::FormatEvent(r.events[0]) : "";
+                    if (ev.size() > 38) ev.resize(38);
+                    std::snprintf(buf, sizeof(buf), "%02llu:%02llu %5.1fms %-6s %-13s %s",
+                                  static_cast<unsigned long long>(rm), static_cast<unsigned long long>(rs),
+                                  r.sample.total_ms, runtime::stutter_profiler::kSeverityNames[static_cast<int>(r.severity)],
+                                  runtime::stutter_profiler::kRootCauseNames[static_cast<int>(r.cause)], ev.c_str());
+                    text(buf, lx, y, f_sm, sev_col(r.severity));
+                    y += 15.0f * s;
+                }
+            } else if (tab == 1) {
+                // TAB 1: RECENT — detailed last 16 stutters
+                text("RECENT STUTTERS (NEWEST FIRST)", lx, y, f_sec, col_sec);
+                y += 16.0f * s;
+                for (u32 i = 0; i < snap.recent_count && y + 26.0f * s < py1 - 14.0f * s; ++i) {
+                    const auto& r = snap.recent[i];
+                    const u64 rm = static_cast<u64>(r.session_sec) / 60ull;
+                    const u64 rs = static_cast<u64>(r.session_sec) % 60ull;
+                    std::snprintf(buf, sizeof(buf), "#%-3u %02llu:%02llu %5.1fms (+%4.1f) [%-6s] %-14s sub=%.1f rec=%.1f gpu=%.1f",
+                                  r.seq, static_cast<unsigned long long>(rm), static_cast<unsigned long long>(rs),
+                                  r.sample.total_ms, r.spike_ms,
+                                  runtime::stutter_profiler::kSeverityNames[static_cast<int>(r.severity)],
+                                  runtime::stutter_profiler::kRootCauseNames[static_cast<int>(r.cause)],
+                                  r.sample.submit_ms, r.sample.draw_frame[4], r.sample.gpu_ms);
+                    text(buf, lx, y, f_sm, sev_col(r.severity));
+                    y += 13.5f * s;
+                    if (r.event_count > 0) {
+                        std::string ev = "  > " + runtime::stutter_profiler::FormatEvent(r.events[0]);
+                        if (ev.size() > 86) ev.resize(86);
+                        text(ev, lx, y, f_sm * 0.92f, col_dim);
+                        y += 12.5f * s;
+                    }
+                }
+            } else {
+                // TAB 2: CAUSES & BURSTS
+                text("ALL ACTIVE CAUSES", lx, y, f_sec, col_sec);
+                y += 16.0f * s;
+                for (u32 i = 0; i < snap.active_causes && i < 10; ++i) {
+                    const auto& cs = snap.causes[i];
+                    const double share = snap.total_stutters ? (100.0 * cs.count / snap.total_stutters) : 0.0;
+                    std::snprintf(buf, sizeof(buf), "%-15s %4ux (%4.1f%%) | lost %6.0fms | avg +%4.1fms | max %5.1fms",
+                                  runtime::stutter_profiler::kRootCauseNames[static_cast<int>(cs.cause)], cs.count, share,
+                                  cs.total_spike_ms, cs.avg_ms, cs.max_ms);
+                    text(buf, lx, y, f_sm, col_white);
+                    y += 15.0f * s;
+                }
+                y += 6.0f * s;
+                text("RECENT STUTTER BURSTS / EPISODES", lx, y, f_sec, col_sec);
+                y += 16.0f * s;
+                for (u32 i = 0; i < snap.recent_burst_count && y + 14.0f * s < py1 - 14.0f * s; ++i) {
+                    const auto& b = snap.recent_bursts[i];
+                    const u64 bm = static_cast<u64>(b.start_sec) / 60ull;
+                    const u64 bs = static_cast<u64>(b.start_sec) % 60ull;
+                    std::snprintf(buf, sizeof(buf), "B#%-3u %02llu:%02llu | %2ux | lost %5.0fms | peak %5.1fms | %-14s",
+                                  b.id, static_cast<unsigned long long>(bm), static_cast<unsigned long long>(bs),
+                                  b.stutter_count, b.total_spike_ms, b.peak_ms,
+                                  runtime::stutter_profiler::kRootCauseNames[static_cast<int>(b.primary_cause)]);
+                    text(buf, lx, y, f_sm, col_mod);
+                    y += 15.0f * s;
+                }
+            }
+
+            std::snprintf(buf, sizeof(buf), "STORED %u/%d STUTTERS | BURSTS %u | FRAMES %llu | CTRL+F12 FULL REPORT",
+                          snap.stored_count, runtime::stutter_profiler::kMaxStoredStutters, snap.burst_count,
+                          static_cast<unsigned long long>(snap.total_frames));
+            text(buf, lx, py1 - 16.0f * s, f_sm * 0.94f, col_dim);
+        }
+        vertices.insert(vertices.end(), s_stut_verts.begin(), s_stut_verts.end());
     }
     auto draw_tabs = [&](float bx0, float by0, float bw, float s, bool image_active) {
         const float ty0 = by0 + 10.0f * s;

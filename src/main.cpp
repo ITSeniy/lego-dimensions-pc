@@ -38,6 +38,7 @@
 #include "loader/elf_pie_loader.h"
 #include "common/game_region.h"
 #include "common/cutscene_patch.h"
+#include "common/high_fps_patch.h"
 #include "common/toypad_process.h"
 #include "patcher/fs_tls_patcher.h"
 #include "runtime/lang.h"
@@ -159,6 +160,98 @@ bool PatchCutsceneEdlSmoothness(const loader::ElfPieLoader& elf, u64* patched_va
         *patched_va = vaddrs[seg_idx] + seg_off;
     }
     return true;
+}
+
+void PatchHighFpsStability(const loader::ElfPieLoader& elf) {
+    auto env_enabled = [](const char* name) {
+        const char* v = std::getenv(name);
+        return !v || v[0] != '0';
+    };
+    const bool want_dt_ema = env_enabled("LD_FPS_DT_EMA_FIX");
+    const bool want_dyno = env_enabled("LD_FPS_DYNO_FIX");
+    const bool want_mash = env_enabled("LD_FPS_MASH_FIX");
+    if (!want_dt_ema && !want_dyno && !want_mash) {
+        return;
+    }
+
+    std::vector<std::span<uint8_t>> code;
+    std::vector<u64> vaddrs;
+    for (const auto& segment : elf.segments()) {
+        if ((segment.flags & 1) && segment.vaddr <= elf.image_size() && segment.filesz <= elf.image_size() - segment.vaddr) {
+            code.emplace_back(elf.base() + segment.vaddr, static_cast<size_t>(segment.filesz));
+            vaddrs.push_back(segment.vaddr);
+        }
+    }
+    auto site_va = [&](const high_fps_patch::PatchSite& s) -> u64 {
+        return s.segment < vaddrs.size() ? vaddrs[s.segment] + s.offset : s.offset;
+    };
+
+    if (want_dt_ema) {
+        high_fps_patch::DtEmaResult ema{};
+        if (high_fps_patch::ApplyDtEmaFix(code, &ema)) {
+            if (ema.count == 2) {
+                std::printf("High-FPS  : main-loop dt EMA fix applied (eboot+0x%" PRIx64 ", eboot+0x%" PRIx64 ")\n",
+                            site_va(ema.sites[0]), site_va(ema.sites[1]));
+            } else {
+                std::printf("High-FPS  : main-loop dt EMA fix applied (eboot+0x%" PRIx64 ")\n",
+                            site_va(ema.sites[0]));
+            }
+        } else {
+            std::printf("High-FPS  : WARNING: main-loop dt EMA pattern not found (different eboot?)\n");
+        }
+    }
+
+    if (!want_dyno && !want_mash) {
+        return;
+    }
+
+    constexpr size_t kTrampolineBytes = 4096;
+    const u64 near_base = elf.base_address() + loader::ElfPieLoader::kReserveSize;
+    u8* page = nullptr;
+    for (u64 gap = 0; !page && gap < 0x4000000; gap += 0x10000) {
+        page = static_cast<u8*>(platform::AllocPages(reinterpret_cast<void*>(near_base + gap), kTrampolineBytes, false));
+    }
+    if (!page) {
+        std::printf("High-FPS  : WARNING: could not allocate near trampoline page for Dyno/ButtonMash fixes\n");
+        return;
+    }
+    high_fps_patch::TrampolinePool pool{page, kTrampolineBytes, 0};
+
+    if (want_dyno) {
+        high_fps_patch::DynoOptions opts{};
+        opts.contact_bias = env_enabled("LD_FPS_DYNO_CONTACT");
+        opts.joint_bias = env_enabled("LD_FPS_DYNO_JOINT");
+        opts.soft_bias = env_enabled("LD_FPS_DYNO_SOFT");
+        opts.min_dt_floor = env_enabled("LD_FPS_DYNO_MINDT");
+        const auto dyno = high_fps_patch::ApplyDynoHighFpsFix(code, pool, opts);
+        if (dyno.any()) {
+            std::printf("High-FPS  : Dyno physics fix applied (contact=%s joint=%s soft=%s min_dt=%s)\n",
+                        dyno.contact_bias ? "ok" : opts.contact_bias ? "miss" : "off",
+                        dyno.joint_bias ? "ok" : opts.joint_bias ? "miss" : "off",
+                        dyno.soft_bias ? "ok" : opts.soft_bias ? "miss" : "off",
+                        dyno.min_dt_floor ? "ok" : opts.min_dt_floor ? "miss" : "off");
+        } else if (opts.contact_bias || opts.joint_bias || opts.soft_bias || opts.min_dt_floor) {
+            std::printf("High-FPS  : WARNING: Dyno physics patterns not found (different eboot?)\n");
+        }
+    }
+
+    if (want_mash) {
+        high_fps_patch::PatchSite site{};
+        if (high_fps_patch::ApplyButtonMashFix(code, pool, &site)) {
+            std::printf("High-FPS  : ButtonMash dt-scaled decay fix applied (eboot+0x%" PRIx64 ")\n", site_va(site));
+        } else {
+            std::printf("High-FPS  : WARNING: ButtonMash decay pattern not found (different eboot?)\n");
+        }
+    }
+
+    if (pool.used > 0) {
+        if (!platform::ProtectPages(page, kTrampolineBytes, true, false, true)) {
+            std::printf("High-FPS  : WARNING: ProtectPages(RX) failed for trampoline page\n");
+        }
+        platform::FlushICache(page, kTrampolineBytes);
+    } else {
+        platform::FreePages(page, kTrampolineBytes);
+    }
 }
 
 std::filesystem::path FindPatchDir(const std::filesystem::path& app0) {
@@ -2094,6 +2187,9 @@ int main(int argc, char** argv) {
                 std::printf("Cutscenes : WARNING: EDL interpolation pattern not found (different eboot?)\n");
             }
         }
+        // 60+/Unlocked FPS stability patches (dt EMA, Dyno Baumgarte + min-dt, ButtonMash decay).
+        // Toggle individually with LD_FPS_DT_EMA_FIX=0, LD_FPS_DYNO_FIX=0, LD_FPS_MASH_FIX=0.
+        PatchHighFpsStability(elf);
         // 4.4.49: opcoes graficas no menu do jogo, pausa sem historico do TAA, distancia e profundidade de campo.
         // LD_NATIVE_MENU=0 deixa o eboot sem esses remendos.
         if (const char* native = std::getenv("LD_NATIVE_MENU"); !native || native[0] != '0') {

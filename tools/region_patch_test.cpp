@@ -1,4 +1,5 @@
 #include "common/cutscene_patch.h"
+#include "common/high_fps_patch.h"
 #include "common/game_region.h"
 #include <iostream>
 #include <chrono>
@@ -150,6 +151,191 @@ int main() {
             const auto dup_before = dup;
             std::array<std::span<uint8_t>, 1> dup_segs{std::span(dup)};
             check(!cutscene_patch::ApplyEdlSmoothnessFix(dup_segs) && dup == dup_before);
+        }
+
+        // High-FPS stability patches (Fix #2: dt EMA, Fix #3: Dyno Baumgarte & min-dt, Fix #4: ButtonMash decay)
+        {
+            // --- Fix #2: Main-loop dt EMA ---
+            constexpr std::array<uint8_t, 4> ema_head{0xC5, 0xF8, 0x2E, 0x05};
+            constexpr std::array<uint8_t, 30> ema_mid{
+                0x76, 0x0B,
+                0xC4, 0xC1, 0x7A, 0x11, 0x85, 0x98, 0x05, 0x00, 0x00,
+                0xEB, 0x22,
+                0xC4, 0xC1, 0x7A, 0x10, 0x8D, 0x98, 0x05, 0x00, 0x00,
+                0xC5, 0xFA, 0x5C, 0xD1,
+                0xC5, 0xEA, 0x59, 0x15,
+            };
+            constexpr std::array<uint8_t, 13> ema_tail{
+                0xC5, 0xF2, 0x58, 0xCA,
+                0xC4, 0xC1, 0x7A, 0x11, 0x8D, 0x98, 0x05, 0x00, 0x00,
+            };
+            auto place_ema = [&](std::vector<uint8_t>& buf, size_t at, size_t c1_at, uint32_t c1, size_t c2_at, uint32_t c2) {
+                std::memcpy(buf.data() + at, ema_head.data(), ema_head.size());
+                const int32_t d1 = static_cast<int32_t>(static_cast<int64_t>(c1_at) - static_cast<int64_t>(at + 8));
+                std::memcpy(buf.data() + at + 4, &d1, sizeof(d1));
+                std::memcpy(buf.data() + at + 8, ema_mid.data(), ema_mid.size());
+                const int32_t d2 = static_cast<int32_t>(static_cast<int64_t>(c2_at) - static_cast<int64_t>(at + 42));
+                std::memcpy(buf.data() + at + 38, &d2, sizeof(d2));
+                std::memcpy(buf.data() + at + 42, ema_tail.data(), ema_tail.size());
+                std::memcpy(buf.data() + c1_at, &c1, sizeof(c1));
+                std::memcpy(buf.data() + c2_at, &c2, sizeof(c2));
+            };
+
+            std::vector<uint8_t> buf(384, 0xCC);
+            std::array<std::span<uint8_t>, 1> segs{std::span(buf)};
+            check(!high_fps_patch::ApplyDtEmaFix(segs));
+
+            // Wrong constant (0.5f instead of 0.2f) -> rejected, untouched
+            place_ema(buf, 16, 300, 0x3DCCCCCDu, 304, 0x3F000000u);
+            const auto wrong_ema = buf;
+            check(!high_fps_patch::ApplyDtEmaFix(segs) && buf == wrong_ema);
+
+            // Two valid inlined copies (as in CUSA01176) -> both patched to 90 90
+            place_ema(buf, 16, 300, 0x3DCCCCCDu, 304, 0x3E4CCCCDu);
+            place_ema(buf, 96, 300, 0x3DCCCCCDu, 304, 0x3E4CCCCDu);
+            high_fps_patch::DtEmaResult ema_res{};
+            check(high_fps_patch::ApplyDtEmaFix(segs, &ema_res));
+            check(ema_res.count == 2 && ema_res.sites[0].offset == 24 && ema_res.sites[1].offset == 104);
+            check(buf[24] == 0x90 && buf[25] == 0x90 && buf[104] == 0x90 && buf[105] == 0x90);
+            // Idempotent: second call finds no unpatched copy
+            const auto ema_after = buf;
+            check(!high_fps_patch::ApplyDtEmaFix(segs) && buf == ema_after);
+
+            // Three matches -> rejected as ambiguous, untouched
+            std::vector<uint8_t> tri(384, 0xCC);
+            place_ema(tri, 16, 300, 0x3DCCCCCDu, 304, 0x3E4CCCCDu);
+            place_ema(tri, 96, 300, 0x3DCCCCCDu, 304, 0x3E4CCCCDu);
+            place_ema(tri, 176, 300, 0x3DCCCCCDu, 304, 0x3E4CCCCDu);
+            const auto tri_before = tri;
+            std::array<std::span<uint8_t>, 1> tri_segs{std::span(tri)};
+            check(!high_fps_patch::ApplyDtEmaFix(tri_segs) && tri == tri_before);
+
+            // --- Fix #3 (Dyno) & Fix #4 (ButtonMash) ---
+            std::vector<uint8_t> code(512, 0xCC);
+            std::vector<uint8_t> tramp(512, 0x00);
+            std::array<std::span<uint8_t>, 1> csegs{std::span(code)};
+            high_fps_patch::TrampolinePool pool{tramp.data(), tramp.size(), 0};
+
+            // Empty buffer -> nothing matched, pool untouched
+            check(!high_fps_patch::ApplyDynoHighFpsFix(csegs, pool).any() && pool.used == 0);
+            check(!high_fps_patch::ApplyButtonMashFix(csegs, pool) && pool.used == 0);
+
+            // Place all 4 Dyno sites + ButtonMash site
+            constexpr std::array<uint8_t, 32> dyno_contact{
+                0xC5, 0xFA, 0x11, 0x4C, 0x30, 0x80,
+                0xC5, 0xFA, 0x59, 0x4C, 0x30, 0xD8,
+                0xC5, 0xFA, 0x11, 0x4C, 0x30, 0xD8,
+                0xC5, 0xF2, 0x5C, 0xCF,
+                0xC5, 0xF2, 0x59, 0xC8,
+                0xC5, 0xFA, 0x11, 0x4C, 0x30, 0xD4,
+            };
+            constexpr std::array<uint8_t, 29> dyno_joint{
+                0xC5, 0xFA, 0x10, 0x4D, 0x98,
+                0xC5, 0xF2, 0x59, 0x83, 0xBC, 0x00, 0x00, 0x00,
+                0xC5, 0xFA, 0x5C, 0xC3,
+                0xC5, 0xFA, 0x59, 0xC1,
+                0xC5, 0xFA, 0x11, 0x83, 0xB8, 0x00, 0x00, 0x00,
+            };
+            constexpr std::array<uint8_t, 21> dyno_soft{
+                0xC5, 0xEA, 0x5C, 0xD3,
+                0xC5, 0xF2, 0x59, 0xC8,
+                0xC5, 0xF2, 0x5C, 0xCA,
+                0xC5, 0xF2, 0x59, 0xC8,
+                0xC5, 0xFA, 0x11, 0x48, 0x28,
+            };
+            constexpr std::array<uint8_t, 55> mash_pat{
+                0xC4, 0xC1, 0x7A, 0x5C, 0x84, 0x24, 0xE8, 0x00, 0x00, 0x00,
+                0xC4, 0xC1, 0x7A, 0x11, 0x84, 0x24, 0x08, 0x01, 0x00, 0x00,
+                0x83, 0xFB, 0x01, 0x75, 0x47, 0x45, 0x84, 0xFF, 0x75, 0x35,
+                0xC4, 0xC1, 0x7A, 0x10, 0x8C, 0x24, 0xD4, 0x00, 0x00, 0x00,
+                0xC5, 0xF8, 0x57, 0xC0, 0xC5, 0xF8, 0x2E, 0xC8, 0x76, 0x2E,
+                0xC5, 0xF2, 0x5C, 0x4D, 0xC4, // dt at [rbp - 0x3c]
+            };
+            std::memcpy(code.data() + 16, dyno_contact.data(), dyno_contact.size());
+            std::memcpy(code.data() + 64, dyno_joint.data(), dyno_joint.size());
+            std::memcpy(code.data() + 112, dyno_soft.data(), dyno_soft.size());
+            // Place Dyno min-dt pattern at 160 with constants 0.1f @460 and 0.001f @464
+            {
+                constexpr std::array<uint8_t, 4> h{0xC5, 0xFA, 0x10, 0x0D};
+                constexpr std::array<uint8_t, 10> m{0xC5, 0xF8, 0x2E, 0xC1, 0x77, 0x16, 0xC5, 0xFA, 0x10, 0x0D};
+                constexpr std::array<uint8_t, 19> t{
+                    0xC5, 0xF8, 0x2E, 0xC8, 0xC5, 0xF8, 0x28, 0xC8, 0x76, 0x04,
+                    0xC5, 0xF0, 0x57, 0xC9, 0xC5, 0xFA, 0x11, 0x4D, 0xAC,
+                };
+                const size_t at = 160;
+                std::memcpy(code.data() + at, h.data(), h.size());
+                const int32_t d1 = static_cast<int32_t>(460 - static_cast<int64_t>(at + 8));
+                std::memcpy(code.data() + at + 4, &d1, sizeof(d1));
+                std::memcpy(code.data() + at + 8, m.data(), m.size());
+                const int32_t d2 = static_cast<int32_t>(464 - static_cast<int64_t>(at + 22));
+                std::memcpy(code.data() + at + 18, &d2, sizeof(d2));
+                std::memcpy(code.data() + at + 22, t.data(), t.size());
+                const uint32_t c01 = 0x3DCCCCCDu, c0001 = 0x3A83126Fu;
+                std::memcpy(code.data() + 460, &c01, 4);
+                std::memcpy(code.data() + 464, &c0001, 4);
+            }
+            std::memcpy(code.data() + 240, mash_pat.data(), mash_pat.size());
+
+            auto follow_jmp = [](const uint8_t* at) -> const uint8_t* {
+                check(at[0] == 0xE9);
+                int32_t rel = 0;
+                std::memcpy(&rel, at + 1, sizeof(rel));
+                return at + 5 + rel;
+            };
+
+            const auto dyno_res = high_fps_patch::ApplyDynoHighFpsFix(csegs, pool);
+            check(dyno_res.contact_bias && dyno_res.joint_bias && dyno_res.soft_bias && dyno_res.min_dt_floor);
+            check(dyno_res.contact_site.offset == 22 && dyno_res.joint_site.offset == 69);
+            check(dyno_res.soft_site.offset == 116 && dyno_res.min_dt_site.offset == 174);
+            // Verify each call-site jmp lands inside trampoline pool and returns to the exact next instruction
+            {
+                const uint8_t* t_contact = follow_jmp(code.data() + 22);
+                check(code[27] == 0x90);
+                check(follow_jmp(t_contact + 49) == code.data() + 28);
+                check(follow_jmp(t_contact + 60) == code.data() + 28);
+                uint32_t c30 = 0;
+                std::memcpy(&c30, t_contact + 68, 4);
+                check(c30 == 0x41F00000u);
+
+                const uint8_t* t_joint = follow_jmp(code.data() + 69);
+                check(code[74] == 0x90 && code[75] == 0x90 && code[76] == 0x90);
+                check(follow_jmp(t_joint + 25) == code.data() + 77);
+                check(follow_jmp(t_joint + 38) == code.data() + 77);
+                std::memcpy(&c30, t_joint + 44, 4);
+                check(c30 == 0x41F00000u);
+
+                const uint8_t* t_soft = follow_jmp(code.data() + 116);
+                check(code[121] == 0x90 && code[122] == 0x90 && code[123] == 0x90);
+                check(follow_jmp(t_soft + 16) == code.data() + 124);
+                std::memcpy(&c30, t_soft + 24, 4);
+                check(c30 == 0x41F00000u);
+
+                const uint8_t* t_mindt = follow_jmp(code.data() + 174);
+                check(code[179] == 0x90 && code[180] == 0x90 && code[181] == 0x90);
+                check(follow_jmp(t_mindt + 8) == code.data() + 182);
+                uint32_t c_floor = 0;
+                std::memcpy(&c_floor, t_mindt + 16, 4);
+                check(c_floor == 0x38D1B717u);
+            }
+
+            high_fps_patch::PatchSite mash_site{};
+            check(high_fps_patch::ApplyButtonMashFix(csegs, pool, &mash_site));
+            check(mash_site.offset == 240);
+            {
+                const uint8_t* t_mash = follow_jmp(code.data() + 240);
+                for (size_t i = 245; i < 250; ++i) check(code[i] == 0x90);
+                check(t_mash[4] == 0xC4); // extracted [rbp - 0x3c] displacement
+                check(follow_jmp(t_mash + 35) == code.data() + 250);
+                uint32_t c30 = 0, c1 = 0;
+                std::memcpy(&c30, t_mash + 40, 4);
+                std::memcpy(&c1, t_mash + 44, 4);
+                check(c30 == 0x41F00000u && c1 == 0x3F800000u);
+            }
+            // Idempotent re-run finds no unpatched sites
+            const size_t used_before = pool.used;
+            check(!high_fps_patch::ApplyDynoHighFpsFix(csegs, pool).any());
+            check(!high_fps_patch::ApplyButtonMashFix(csegs, pool));
+            check(pool.used == used_before);
         }
 
         std::filesystem::remove_all(root);

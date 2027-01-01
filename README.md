@@ -28,7 +28,7 @@ It is **not** a PS4 emulator: the game binary runs natively on x64, PS4 system l
 - **Discord Rich Presence:** built-in, zero-dependency IPC (Windows Named Pipe / Linux Unix socket) showing your current world/level/arena (100% base + Year 1/2 DLC), active Toy Pad figures, online multiplayer room count, and trophy progress, with live toggle in `F1` / Launcher.
 - **Keyboard Remapping, Mouse Look & QoL:** customizable `[keys]` bindings in `launcher.ini`, live `MOUSE LOOK` (`OFF` / `HOLD RMB` / `ALWAYS`) & `MOUSE SENSITIVITY` in `F1`, `QUIT TO DESKTOP` in `F1`, and an automatic crash-report dialog with pre-filled GitHub Issue link + session log highlight.
 - **Built-in Profilers:** **F6** GPU pass/bandwidth profiler, **F7** CPU/frame-pipeline profiler, and **F12** forensic Stutter Hunter profiler.
-- **Stability & Quality-of-Life:** fixes for `Ngs2WatchThread` crash, boot `MEM1_out_of_memory` crash, black streaming textures, accurate 30/60 FPS pacing, Latin American Spanish (`es-mx`), save sorting, trophy merging, and GitHub updater rate-limit resilience.
+- **Stability & Quality-of-Life:** fixes for rhythmic NGS2 SFX cutouts (#55), `Ngs2WatchThread` crash, boot `MEM1_out_of_memory` crash, black streaming textures, accurate 30/60 FPS pacing, Latin American Spanish (`es-mx`), save sorting, trophy merging, and GitHub updater rate-limit resilience.
 
 See [CHANGELOG.md](CHANGELOG.md) for the full release history.
 

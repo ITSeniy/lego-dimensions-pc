@@ -141,6 +141,26 @@ bool PatchCutsceneSkip(const loader::ElfPieLoader& elf) {
     return cutscene_patch::Apply(code);
 }
 
+bool PatchCutsceneEdlSmoothness(const loader::ElfPieLoader& elf, u64* patched_va = nullptr) {
+    std::vector<std::span<uint8_t>> code;
+    std::vector<u64> vaddrs;
+    for (const auto& segment : elf.segments()) {
+        if ((segment.flags & 1) && segment.vaddr <= elf.image_size() && segment.filesz <= elf.image_size() - segment.vaddr) {
+            code.emplace_back(elf.base() + segment.vaddr, static_cast<size_t>(segment.filesz));
+            vaddrs.push_back(segment.vaddr);
+        }
+    }
+    u64 seg_off = 0;
+    size_t seg_idx = 0;
+    if (!cutscene_patch::ApplyEdlSmoothnessFix(code, &seg_off, &seg_idx)) {
+        return false;
+    }
+    if (patched_va && seg_idx < vaddrs.size()) {
+        *patched_va = vaddrs[seg_idx] + seg_off;
+    }
+    return true;
+}
+
 std::filesystem::path FindPatchDir(const std::filesystem::path& app0) {
     return game_region::FindPatch(app0);
 }
@@ -2064,6 +2084,16 @@ int main(int argc, char** argv) {
                                                                     : "WARNING: different eboot, skip mod not applied");
     }
     if (!selftest) {
+        // Fix TT Games NuCutscene EDL bug that quantizes cutscenes to 30 FPS mid-sequence at 60+/Unlocked FPS.
+        // LD_CUTSCENE_EDL_FIX=0 disables the patch for A/B testing.
+        if (const char* edl_fix = std::getenv("LD_CUTSCENE_EDL_FIX"); !edl_fix || edl_fix[0] != '0') {
+            u64 patched_va = 0;
+            if (PatchCutsceneEdlSmoothness(elf, &patched_va)) {
+                std::printf("Cutscenes : EDL 60+ FPS interpolation fix applied (eboot+0x%" PRIx64 ")\n", patched_va);
+            } else {
+                std::printf("Cutscenes : WARNING: EDL interpolation pattern not found (different eboot?)\n");
+            }
+        }
         // 4.4.49: opcoes graficas no menu do jogo, pausa sem historico do TAA, distancia e profundidade de campo.
         // LD_NATIVE_MENU=0 deixa o eboot sem esses remendos.
         if (const char* native = std::getenv("LD_NATIVE_MENU"); !native || native[0] != '0') {

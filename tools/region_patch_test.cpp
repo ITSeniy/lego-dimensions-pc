@@ -104,6 +104,54 @@ int main() {
         const auto split_before=split;
         std::array<std::span<uint8_t>,2> split_segments{std::span(split).first(3),std::span(split).subspan(3)};
         check(!cutscene_patch::Apply(split_segments) && split==split_before);
+
+        // EDL 60+ FPS cutscene smoothness patch (vaddss xmm1, xmm1 -> xmm4, [rip+disp32] == -1.0f)
+        {
+            constexpr std::array<uint8_t, 16> edl_head{
+                0xC5, 0xE2, 0x5C, 0xC0, 0xC5, 0xFA, 0x59, 0xC2,
+                0xC5, 0xCA, 0x58, 0xC0, 0xC5, 0xF2, 0x58, 0x0D,
+            };
+            constexpr std::array<uint8_t, 21> edl_tail{
+                0x48, 0x89, 0xFB, 0xC5, 0xF8, 0x2E, 0xC1, 0x76, 0x0C,
+                0xC5, 0xFA, 0x2C, 0xC8, 0xC5, 0xF8, 0x57, 0xC0, 0xC5, 0xFA, 0x2A, 0xC1,
+            };
+            auto place_pattern = [&](std::vector<uint8_t>& buf, size_t at, size_t const_at, uint32_t const_bits) {
+                std::memcpy(buf.data() + at, edl_head.data(), edl_head.size());
+                const int32_t disp = static_cast<int32_t>(static_cast<int64_t>(const_at) - static_cast<int64_t>(at + 20));
+                std::memcpy(buf.data() + at + 16, &disp, sizeof(disp));
+                std::memcpy(buf.data() + at + 20, edl_tail.data(), edl_tail.size());
+                std::memcpy(buf.data() + const_at, &const_bits, sizeof(const_bits));
+            };
+
+            // No match -> false
+            std::vector<uint8_t> buf(128, 0x90);
+            std::array<std::span<uint8_t>, 1> segs{std::span(buf)};
+            check(!cutscene_patch::ApplyEdlSmoothnessFix(segs));
+
+            // Wrong RIP-relative constant (not -1.0f) -> rejected, untouched
+            place_pattern(buf, 16, 96, 0x3F800000u); // +1.0f instead of -1.0f
+            const auto wrong_before = buf;
+            check(!cutscene_patch::ApplyEdlSmoothnessFix(segs) && buf == wrong_before);
+
+            // Unique valid match -> patches 0xF2 -> 0xDA and reports vaddss offset (16 + 12 = 28)
+            place_pattern(buf, 16, 96, 0xBF800000u); // -1.0f
+            uint64_t patched_off = 0;
+            check(cutscene_patch::ApplyEdlSmoothnessFix(segs, &patched_off));
+            check(patched_off == 28);
+            check(buf[16 + 13] == 0xDA);
+            // Already patched -> second call finds no original pattern and leaves bytes intact
+            const auto after_patch = buf;
+            check(!cutscene_patch::ApplyEdlSmoothnessFix(segs) && buf == after_patch);
+
+            // Ambiguous (two matches) -> rejected, untouched
+            std::vector<uint8_t> dup(256, 0x90);
+            place_pattern(dup, 16, 200, 0xBF800000u);
+            place_pattern(dup, 80, 200, 0xBF800000u);
+            const auto dup_before = dup;
+            std::array<std::span<uint8_t>, 1> dup_segs{std::span(dup)};
+            check(!cutscene_patch::ApplyEdlSmoothnessFix(dup_segs) && dup == dup_before);
+        }
+
         std::filesystem::remove_all(root);
         std::cout<<"Region discovery and cutscene patch checks passed\n";
         return 0;

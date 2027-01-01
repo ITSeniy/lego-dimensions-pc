@@ -41,6 +41,7 @@
 
 #include "common/platform.h"
 #include "hle/hle_perf.h"
+#include "hle/ngs2_voice_state.h"
 #include "hle/overrides/hle_override.h"
 #include "runtime/crash_handler.h"
 
@@ -92,17 +93,16 @@ struct Rack;
 //                             (bytes enviados - isto) <= limiar (eboot+0x812172, 0x812842)
 // Sem dispositivo de som, o tempo de cada voz e um relogio virtual: amostras = tempo real
 // decorrido * sampleRate * pitch, consumidas dos blocos de waveform na ordem em que chegaram.
-constexpr u32 kStateInUse = 0x01, kStatePlaying = 0x02, kStatePaused = 0x04, kStateEmpty = 0x20;
+using hle::ngs2::kBlocksFlagAdd;
+using hle::ngs2::kBlocksFlagContinue;
+using hle::ngs2::kStateEmpty;
+using hle::ngs2::kStateInUse;
+using hle::ngs2::kStatePaused;
+using hle::ngs2::kStatePlaying;
+using hle::ngs2::MixBlock;
 constexpr u32 kParamPatch = 0x05, kParamEvent = 0x06;
 constexpr u32 kParamSamplerSetup = 0x10000000, kParamSamplerBlocks = 0x10000001, kParamSamplerPitch = 0x10000005;
 constexpr u32 kEventPlay = 0, kEventStop = 1, kEventStopImm = 2, kEventKill = 3, kEventPause = 4, kEventResume = 5;
-
-struct WaveBlock {
-    u64 data_size = 0;
-    u64 samples = 0;  // por passada
-    u64 passes = 1;   // 1 + numRepeats; 0 = repete para sempre
-    u64 position = 0; // amostras ja tocadas neste bloco (todas as passadas)
-};
 
 struct SamplerState {
     u32 state_flags;
@@ -116,59 +116,17 @@ struct SamplerState {
 };
 static_assert(sizeof(SamplerState) == 0x30);
 
-// ---- audio de verdade (Fase 24) --------------------------------------------------------------
+// ---- audio + unified voice state (Phase 24 + Issue #55 fix) ---------------------------------
 // Cada bloco de waveform e decodificado para float no momento em que o jogo o envia (PCM de 16
-// bits ou VAG / ADPCM do PlayStation) e entra na fila de mixagem da voz. sceNgs2SystemRender
-// mistura as vozes que estao tocando no buffer que o jogo pede, e o jogo entrega esse buffer a
-// sceAudioOutOutput, que o manda para o dispositivo de som. O relogio virtual das fases
-// anteriores continua mandando no ESTADO das vozes (o que o jogo consulta); a fila de mixagem so
-// decide o que se ouve.
-struct MixBlock {
-    std::vector<float> pcm; // intercalado, `channels` por quadro
-    u64 frames = 0;
-    u64 passes = 1; // 0 = repete para sempre
-    u64 done = 0;
-};
-
-struct Voice {
+// bits ou VAG / ADPCM do PlayStation) e entra na fila unificada da voz (`mix`).
+// sceNgs2SystemRender avanca tanto a mixagem quanto o estado (`decoded_samples`, `decoded_bytes`,
+// `state_flags`) em sincronia exata por bloco de 256 amostras, respeitando `flags` (CONTINUE/ADD)
+// do SceNgs2SamplerWaveformBlocksParam para encerrar vozes finitas imediatamente sem segurar
+// slots por 500 ms nem cortar sons curtos antes do ultimo sample ser mixado.
+struct Voice : hle::ngs2::SamplerVoiceState {
     u32 magic = kVoiceMagic;
-    Rack* rack;
-    u32 index;
-
-    std::deque<MixBlock> mix;
-    double mix_position = 0.0;  // quadro (fracionario) dentro da passada atual do primeiro bloco
-    bool mix_active = false;    // recebeu PLAY e ainda nao recebeu STOP
-    bool mix_exit_loop = false; // EXIT_LOOP: o bloco em repeticao termina na passada atual
-    float gain_left[8] = {}, gain_right[8] = {}; // por canal de entrada
-    float port_volume = 1.0f;
-    float vag_history[8][4] = {}; // HEVAG: 4 amostras de historico por canal
-    float mix_prev[8] = {}; // ultima amostra do bloco anterior (interpolacao atravessando blocos)
-
-    bool in_use = false;
-    bool playing = false;
-    bool paused = false;
-    u32 waveform_type = 0;
-    u32 channels = 2;
-    u32 sample_rate = 48000;
-    float pitch = 1.0f;
-    std::deque<WaveBlock> blocks;
-    u64 decoded_samples = 0;
-    u64 decoded_bytes = 0;
-    u64 total_samples = 0; // total declarado de um stream (0 = som de um bloco so)
-    double fraction = 0.0;
-    std::chrono::steady_clock::time_point clock{};      // ultimo avanco
-    std::chrono::steady_clock::time_point play_start{}; // ultimo PLAY
-    std::chrono::steady_clock::time_point last_log{};
-    u32 last_logged_flags = 0xFFFFFFFF;
-    u64 queries = 0;
-    // Alimentacao continua (Fase 13): quantas vezes o jogo mandou blocos desde o ultimo SETUP,
-    // e o estado "fila seca" - a voz segue PLAYING|EMPTY por um tempo de tolerancia.
-    u32 block_submissions = 0;
-    bool starving = false;
-    bool finished_dry = false; // terminou por falta de dados (nao por STOP): novos blocos a retomam
-    std::chrono::steady_clock::time_point starve_since{};
-    std::chrono::steady_clock::time_point last_block{};
-    std::chrono::steady_clock::time_point last_query{};
+    Rack* rack = nullptr;
+    u32 index = 0;
 };
 
 // Todas as vozes ja criadas, para o relatorio do watchdog de cutscene.
@@ -252,18 +210,24 @@ HLE_IMPL(int, sceNgs2RackCreateWithAllocator, System* system, u32 rack_id, const
 HLE_OVERRIDE(sceNgs2RackCreateWithAllocator);
 
 extern std::mutex g_voice_mutex; // definido mais abaixo (estado das vozes, compartilhado entre threads)
+extern std::set<Voice*> g_active;
 
 inline bool LooksCanonicalAudioPtr(const void* p) {
     const u64 a = reinterpret_cast<u64>(p);
     return a >= 0x10000 && a < 0x0000800000000000ULL;
 }
 
-bool HasHandleMagic(const void* obj, u32 expected) {
+template <typename T>
+bool HasHandleMagic(const T* obj, u32 expected) {
     if (!LooksCanonicalAudioPtr(obj)) {
         return false;
     }
+    const u32* magic_ptr = &obj->magic;
+    if (!LooksCanonicalAudioPtr(magic_ptr)) {
+        return false;
+    }
     u32 magic = 0;
-    return platform::GuardedRead(obj, &magic) && magic == expected;
+    return platform::GuardedRead(magic_ptr, &magic) && magic == expected;
 }
 
 HLE_IMPL(int, sceNgs2RackDestroy, Rack* rack, ContextBufferInfo* info) {
@@ -283,9 +247,12 @@ HLE_IMPL(int, sceNgs2RackDestroy, Rack* rack, ContextBufferInfo* info) {
         std::lock_guard lock(g_voice_mutex);
         voice->magic = 0;
         voice->in_use = voice->playing = voice->paused = false;
+        voice->mix_active = false;
+        voice->expect_more_blocks = false;
+        voice->starving = false;
         voice->finished_dry = false;
-        voice->mix.clear();
-        voice->blocks.clear();
+        hle::ngs2::ResetMixQueue(*voice);
+        g_active.erase(voice);
     }
     rack->voices.clear();
     rack->magic = 0; // tombstone: chamadas atrasadas ganham INVALID_HANDLE em vez de memoria liberada
@@ -367,11 +334,7 @@ bool GuestCopy(void* dst, const void* src, u64 bytes) {
 }
 
 void ResetMix(Voice& voice) {
-    voice.mix.clear();
-    voice.mix_position = 0.0;
-    voice.mix_exit_loop = false;
-    std::memset(voice.vag_history, 0, sizeof(voice.vag_history));
-    std::memset(voice.mix_prev, 0, sizeof(voice.mix_prev));
+    hle::ngs2::ResetMixQueue(voice);
 }
 
 // Fase 30: gravacao da saida final em WAV (--audio-dump ARQUIVO), para medir a qualidade.
@@ -484,78 +447,36 @@ bool DecodeBlock(Voice& voice, const u8* data, u64 size, MixBlock* out) {
     }
 }
 
-// Mistura `frames` quadros estereo de todas as vozes do sampler que estao tocando.
-// Chamado com g_voice_mutex.
+void VoiceLog(Voice& voice, const char* what);
+
+// Mistura e avanca `frames` quadros estereo de todas as vozes do sampler em sincronia exata
+// com o estado (`decoded_samples`, `decoded_bytes`, `state_flags`). Chamado com g_voice_mutex.
 void MixVoices(const std::vector<Voice*>& voices, float* left, float* right, u32 frames, u32 output_rate) {
+    const auto now = std::chrono::steady_clock::now();
     u64 mixed = 0;
     for (Voice* pointer : voices) {
         Voice& voice = *pointer;
-        if (!voice.mix_active || voice.paused || voice.mix.empty() || voice.rack->rack_id != 0x1000) {
+        if (voice.magic != kVoiceMagic || !voice.in_use || !voice.playing || voice.paused ||
+            voice.rack->rack_id != 0x1000) {
             continue;
         }
-        const double step = static_cast<double>(voice.sample_rate) * voice.pitch / output_rate;
-        const u32 channels = std::clamp<u32>(voice.channels, 1, 8);
-        bool any = false;
-        for (u32 i = 0; i < frames; ++i) {
-            while (!voice.mix.empty()) {
-                MixBlock& block = voice.mix.front();
-                if (block.frames && voice.mix_position < static_cast<double>(block.frames)) {
-                    break;
-                }
-                if (block.frames) {
-                    voice.mix_position -= static_cast<double>(block.frames);
-                    ++block.done;
-                }
-                if (!block.frames || (block.passes ? block.done >= block.passes : voice.mix_exit_loop)) {
-                    for (u32 c = 0; c < channels && block.frames; ++c) {
-                        voice.mix_prev[c] = block.pcm[(block.frames - 1) * channels + c];
-                    }
-                    voice.mix.pop_front();
-                    voice.mix_exit_loop = false;
-                    if (voice.mix_position < 0.0 || voice.mix.empty()) {
-                        voice.mix_position = std::max(0.0, voice.mix_position);
-                    }
-                }
-            }
-            if (voice.mix.empty()) {
-                voice.mix_position = 0.0;
-                break;
-            }
-            const MixBlock& block = voice.mix.front();
-            const u64 index = static_cast<u64>(voice.mix_position);
-            const float t = static_cast<float>(voice.mix_position - static_cast<double>(index));
-            // Fase 30: interpolacao cubica (Hermite de 4 pontos) que atravessa a emenda entre blocos.
-            // Antes era linear e repetia a ultima amostra de cada bloco: um degrau a cada emenda.
-            const bool looping = !(block.passes ? block.done + 1 >= block.passes : voice.mix_exit_loop);
-            const MixBlock* following = looping ? &block : voice.mix.size() > 1 ? &voice.mix[1] : nullptr;
-            auto at = [&](s64 k, u32 c) -> float {
-                if (k < 0) {
-                    return block.done ? block.pcm[(block.frames - 1) * channels + c] : voice.mix_prev[c];
-                }
-                if (static_cast<u64>(k) < block.frames) {
-                    return block.pcm[static_cast<u64>(k) * channels + c];
-                }
-                const u64 beyond = static_cast<u64>(k) - block.frames;
-                if (following && beyond < following->frames) {
-                    return following->pcm[beyond * channels + c];
-                }
-                return block.pcm[(block.frames - 1) * channels + c];
-            };
-            float l = 0.0f, r = 0.0f;
-            for (u32 c = 0; c < channels; ++c) {
-                const s64 k = static_cast<s64>(index);
-                const float y0 = at(k - 1, c), y1 = at(k, c), y2 = at(k + 1, c), y3 = at(k + 2, c);
-                const float c1 = 0.5f * (y2 - y0), c2 = y0 - 2.5f * y1 + 2.0f * y2 - 0.5f * y3, c3 = 0.5f * (y3 - y0) + 1.5f * (y1 - y2);
-                const float sample = ((c3 * t + c2) * t + c1) * t + y1;
-                l += sample * voice.gain_left[c];
-                r += sample * voice.gain_right[c];
-            }
-            left[i] += l * voice.port_volume;
-            right[i] += r * voice.port_volume;
-            voice.mix_position += step;
-            any = true;
+        const hle::ngs2::StepResult step =
+            hle::ngs2::StepSamplerVoice(voice, left, right, frames, output_rate, now);
+        mixed += step.mixed_any;
+        if (step.entered_starve) {
+            ++g_voice_stats.starved;
+            ++g_voice_stats.underruns;
         }
-        mixed += any;
+        if (step.outcome == hle::ngs2::StepOutcome::FinishedEndOfData) {
+            ++g_voice_stats.finished;
+            g_active.erase(&voice);
+            VoiceLog(voice, "END OF DATA");
+        } else if (step.outcome == hle::ngs2::StepOutcome::FinishedStarvedOut) {
+            ++g_voice_stats.starved_out;
+            ++g_voice_stats.finished;
+            g_active.erase(&voice);
+            VoiceLog(voice, "END (queue empty beyond tolerance)");
+        }
     }
     g_audio_stats.voices_mixed_max = std::max(g_audio_stats.voices_mixed_max, mixed);
 }
@@ -763,21 +684,8 @@ u64 GuessSamples(const Voice& voice, u64 data_size) {
     }
 }
 
-// Quanto tempo uma voz alimentada aos poucos pode ficar com a fila vazia antes de terminar.
-constexpr auto kStarveGrace = std::chrono::milliseconds(500);
-
 u32 StateFlags(const Voice& voice) {
-    if (!voice.in_use) {
-        return 0;
-    }
-    u32 flags = kStateInUse;
-    if (voice.playing) {
-        flags |= voice.paused ? kStatePaused : kStatePlaying;
-    }
-    if (voice.rack->rack_id == 0x1000 && voice.blocks.empty()) {
-        flags |= kStateEmpty;
-    }
-    return flags;
+    return hle::ngs2::ComputeSamplerStateFlags(voice, voice.rack->rack_id == 0x1000);
 }
 
 const char* FlagsText(u32 flags, char* buffer, size_t size) {
@@ -801,82 +709,18 @@ void VoiceLog(Voice& voice, const char* what) {
     log::Tagged("NGS2_VOICE", "t=%.2fs rack 0x%x voice %u %s: state=0x%02x %s, played %.2fs (%" PRIu64 " samples, %" PRIu64
                 " bytes; stream of %" PRIu64 " samples), queued blocks %zu, type 0x%x %u Hz x%u pitch %.2f",
                 AudioSeconds(), voice.rack->rack_id, voice.index, what, flags, FlagsText(flags, text, sizeof(text)), played,
-                voice.decoded_samples, voice.decoded_bytes, voice.total_samples, voice.blocks.size(), voice.waveform_type,
+                voice.decoded_samples, voice.decoded_bytes, voice.total_samples, voice.mix.size(), voice.waveform_type,
                 voice.sample_rate,
                 voice.channels, voice.pitch);
 }
 
 void Finish(Voice& voice, const char* why) {
     voice.in_use = voice.playing = voice.paused = false;
-    voice.blocks.clear();
+    voice.mix_active = false;
+    voice.expect_more_blocks = false;
+    ResetMix(voice);
     g_active.erase(&voice);
     VoiceLog(voice, why);
-}
-
-// Avanca o relogio virtual da voz ate agora. Chamado com g_voice_mutex.
-void Advance(Voice& voice) {
-    const auto now = std::chrono::steady_clock::now();
-    const double dt = std::chrono::duration<double>(now - voice.clock).count();
-    voice.clock = now;
-    if (!voice.in_use || !voice.playing || voice.paused || voice.rack->rack_id != 0x1000) {
-        return;
-    }
-    const double exact = dt * voice.sample_rate * voice.pitch + voice.fraction;
-    u64 budget = static_cast<u64>(exact);
-    voice.fraction = exact - static_cast<double>(budget);
-    bool consumed = false;
-    while (budget && !voice.blocks.empty()) {
-        WaveBlock& block = voice.blocks.front();
-        if (!block.samples) {
-            voice.blocks.pop_front();
-            continue;
-        }
-        const u64 total = block.passes ? block.samples * block.passes : ~0ull;
-        const u64 take = std::min(budget, total - block.position);
-        const u64 bytes_before = block.data_size * (block.position % block.samples) / block.samples +
-                                 block.data_size * (block.position / block.samples);
-        block.position += take;
-        const u64 bytes_after = block.data_size * (block.position % block.samples) / block.samples +
-                                block.data_size * (block.position / block.samples);
-        voice.decoded_samples += take;
-        voice.decoded_bytes += bytes_after - bytes_before;
-        budget -= take;
-        consumed = true;
-        if (block.position >= total) {
-            voice.blocks.pop_front();
-        }
-    }
-    if (voice.blocks.empty() && (consumed || budget)) {
-        if (voice.total_samples && voice.decoded_samples < voice.total_samples) {
-            // Stream: o jogo declarou mais amostras do que ja enviou. Faltou dado (underrun); a
-            // voz continua tocando, vazia, e o relogio dela para ate chegar o proximo bloco.
-            if (consumed) {
-                ++g_voice_stats.underruns;
-            }
-            voice.fraction = 0.0;
-            return;
-        }
-        // Voz alimentada aos poucos (o jogo ja mandou blocos mais de uma vez desde o SETUP):
-        // a fila secar entre duas remessas nao e o fim do som. A voz continua PLAYING|EMPTY,
-        // com o relogio parado, e so termina se nenhum bloco chegar dentro da tolerancia.
-        if (voice.block_submissions >= 2) {
-            voice.fraction = 0.0;
-            if (!voice.starving) {
-                voice.starving = true;
-                voice.starve_since = now;
-                ++g_voice_stats.starved;
-                return;
-            }
-            if (now - voice.starve_since < kStarveGrace) {
-                return;
-            }
-            ++g_voice_stats.starved_out;
-        }
-        ++g_voice_stats.finished;
-        Finish(voice, voice.starving ? "END (queue empty beyond tolerance)" : "END OF DATA");
-        voice.starving = false;
-        voice.finished_dry = true;
-    }
 }
 
 // Primeiras ocorrencias de cada parametro do sampler, em hexadecimal (para conferir o layout).
@@ -919,7 +763,8 @@ void ApplyParam(Voice& voice, const u8* param, u16 size, u32 id) {
             voice.in_use = voice.playing = true;
             voice.paused = false;
             voice.starving = voice.finished_dry = false;
-            voice.clock = voice.play_start = std::chrono::steady_clock::now();
+            voice.mix_exit_loop = false;
+            voice.play_start = std::chrono::steady_clock::now();
             voice.mix_active = true;
             g_active.insert(&voice);
             g_voice_stats.max_active = std::max<u64>(g_voice_stats.max_active, g_active.size());
@@ -933,7 +778,8 @@ void ApplyParam(Voice& voice, const u8* param, u16 size, u32 id) {
         case kEventKill:
             ++g_voice_stats.stops;
             voice.starving = voice.finished_dry = false;
-            voice.mix_active = false; // STOP corta o som; "fim dos dados" do relogio virtual nao
+            voice.expect_more_blocks = false;
+            voice.mix_active = false;
             ResetMix(voice);
             if (voice.in_use) {
                 if (voice.rack->rack_id == 0x1000) {
@@ -965,11 +811,10 @@ void ApplyParam(Voice& voice, const u8* param, u16 size, u32 id) {
         voice.in_use = true;
         voice.playing = voice.paused = false;
         voice.pitch = 1.0f;
-        voice.blocks.clear();
         voice.decoded_samples = voice.decoded_bytes = 0;
         voice.total_samples = 0;
-        voice.fraction = 0.0;
         voice.block_submissions = 0;
+        voice.expect_more_blocks = false;
         voice.starving = voice.finished_dry = false;
         voice.mix_active = false;
         ResetMix(voice);
@@ -977,64 +822,86 @@ void ApplyParam(Voice& voice, const u8* param, u16 size, u32 id) {
     } else if (id == 0x10000004) { // EXIT_LOOP do sampler
         voice.mix_exit_loop = true;
     } else if (id == kParamSamplerBlocks && size >= 0x20) {
+        const u32 block_flags = ParamField<u32>(param, 16);
+        const bool continue_stream = (block_flags & kBlocksFlagContinue) != 0;
+        const bool append_blocks = (block_flags & kBlocksFlagAdd) != 0;
         const u32 count = ParamField<u32>(param, 20);
         const u8* blocks = ParamField<const u8*>(param, 24);
         const u8* wave_data = ParamField<const u8*>(param, 8);
+        if (!append_blocks) {
+            ResetMix(voice);
+        }
+        voice.expect_more_blocks = continue_stream;
+        const u32 channels = std::clamp<u32>(voice.channels, 1, 8);
         for (u32 i = 0; blocks && i < count && i < 64; ++i) {
             // {dataOffset, dataSize, numRepeats, numSkipSamples, numSamples, reserved, userData}
             const u8* b = blocks + i * 0x20;
-            WaveBlock block;
-            block.data_size = ParamField<u32>(b, 4);
+            const u32 data_offset = ParamField<u32>(b, 0);
+            const u64 data_size = ParamField<u32>(b, 4);
             const u32 repeats = ParamField<u32>(b, 8);
-            block.passes = repeats >= 0x7FFFFFFF ? 0 : static_cast<u64>(repeats) + 1;
-            // numSamples: em som curto e o tamanho do bloco; em stream o jogo poe ali o TOTAL do
-            // stream (ex.: 0x7916fd para blocos de 16 KB), entao o bloco vale o que cabe nos bytes.
+            const u64 skip_samples = ParamField<u32>(b, 12);
             const u64 declared = ParamField<u32>(b, 16);
-            const u64 by_size = GuessSamples(voice, block.data_size);
+            const u64 passes = repeats >= 0x7FFFFFFF ? 0 : static_cast<u64>(repeats) + 1;
+            const u64 by_size = GuessSamples(voice, data_size);
+            u64 block_frames = by_size;
             if (declared && (declared <= by_size || !by_size)) {
-                block.samples = declared;
+                block_frames = declared;
             } else {
-                block.samples = by_size;
                 ++g_voice_stats.samples_guessed;
                 voice.total_samples = std::max(voice.total_samples, declared);
             }
             ++g_voice_stats.blocks;
-            g_voice_stats.block_bytes += block.data_size;
-            voice.blocks.push_back(block);
-            if (g_audio_enabled && voice.rack->rack_id == 0x1000 && block.data_size && block.data_size <= (64u << 20)) {
+            g_voice_stats.block_bytes += data_size;
+
+            MixBlock mix;
+            mix.data_size = data_size;
+            mix.frames = block_frames;
+            mix.passes = passes;
+
+            if (g_audio_enabled && voice.rack->rack_id == 0x1000 && data_size && data_size <= (64u << 20)) {
                 static thread_local std::vector<u8> copy;
-                copy.resize(block.data_size);
-                const u8* bytes = copy.data();
-                MixBlock mix;
-                mix.passes = block.passes;
-                if (!wave_data || !GuestCopy(copy.data(), wave_data + ParamField<u32>(b, 0), block.data_size)) {
+                copy.resize(static_cast<size_t>(data_size));
+                if (!wave_data || !GuestCopy(copy.data(), wave_data + data_offset, data_size)) {
                     ++g_audio_stats.blocks_unreadable;
-                } else if (!DecodeBlock(voice, bytes, block.data_size, &mix)) {
+                } else if (!DecodeBlock(voice, copy.data(), data_size, &mix)) {
                     ++g_audio_stats.formats_unknown;
-                } else if (mix.frames) {
+                    mix.frames = block_frames;
+                    mix.pcm.clear();
+                } else {
+                    if (declared && declared < mix.frames) {
+                        mix.frames = declared;
+                        mix.pcm.resize(static_cast<size_t>(declared * channels));
+                    }
                     ++g_audio_stats.blocks_decoded;
                     g_audio_stats.frames_decoded += mix.frames;
-                    voice.mix.push_back(std::move(mix));
-                    if (voice.finished_dry) {
-                        voice.mix_active = true;
+                }
+            }
+            if (skip_samples && skip_samples < mix.frames) {
+                if (!mix.pcm.empty()) {
+                    const size_t erase_floats = static_cast<size_t>(skip_samples * channels);
+                    if (erase_floats < mix.pcm.size()) {
+                        mix.pcm.erase(mix.pcm.begin(), mix.pcm.begin() + static_cast<std::ptrdiff_t>(erase_floats));
                     }
                 }
+                mix.frames -= skip_samples;
+            }
+            if (mix.frames || mix.data_size) {
+                voice.mix.push_back(std::move(mix));
             }
         }
         voice.in_use = true;
         ++voice.block_submissions;
         voice.last_block = std::chrono::steady_clock::now();
-        if (voice.starving && !voice.blocks.empty()) {
-            voice.starving = false; // chegou dado: o relogio volta a andar daqui
-            voice.clock = voice.last_block;
+        if (voice.starving && !voice.mix.empty()) {
+            voice.starving = false;
         }
-        if (voice.finished_dry && !voice.blocks.empty()) {
-            // A voz tinha terminado por falta de dados e o jogo continuou alimentando o mesmo
-            // handle, sem novo SETUP nem PLAY: ela volta a tocar.
+        if (voice.finished_dry && !voice.mix.empty()) {
+            // A voz tinha terminado por falta de dados (timeout de stream) e o jogo continuou
+            // alimentando o mesmo handle, sem novo SETUP nem PLAY: ela volta a tocar.
             voice.finished_dry = false;
             voice.playing = true;
             voice.paused = false;
-            voice.clock = voice.last_block;
+            voice.mix_active = true;
             g_active.insert(&voice);
             ++g_voice_stats.revived;
             VoiceLog(voice, "RESUMED (new blocks after queue ran dry)");
@@ -1114,7 +981,6 @@ HLE_IMPL(int, sceNgs2VoiceControl, Voice* voice, const void* param_list) {
     if (voice->magic != kVoiceMagic) {
         return kNgs2ErrorInvalidHandle;
     }
-    Advance(*voice);
     const u8* param = static_cast<const u8*>(param_list);
     for (int guard = 0; param && guard < 64; ++guard) {
         const u16 size = ParamField<u16>(param, 0);
@@ -1150,7 +1016,6 @@ HLE_IMPL(int, sceNgs2VoiceGetState, Voice* voice, void* state, u64 state_size) {
     ++g_voice_stats.queries;
     ++voice->queries;
     voice->last_query = std::chrono::steady_clock::now();
-    Advance(*voice);
     SamplerState out{};
     out.state_flags = StateFlags(*voice);
     out.num_decoded_samples = voice->decoded_samples;
@@ -1180,16 +1045,18 @@ HLE_IMPL(int, sceNgs2SystemRender, System* system, const RenderBufferInfo* buffe
             std::memset(buffers[i].buffer, 0, buffers[i].buffer_size); // silencio
         }
     }
-    // Fase 24: mistura as vozes no primeiro buffer (float de 32 bits ou PCM de 16, N canais; o
-    // som vai nos dois primeiros canais, esquerda e direita).
-    if (g_audio_enabled && buffers && buffer_count && buffers[0].buffer && buffers[0].num_channels >= 1 && buffers[0].num_channels <= 8 &&
+    // Fase 24 + Issue #55: avanca todas as vozes do sampler em sincronia exata com o render de
+    // 256 amostras (e mistura no primeiro buffer quando o audio esta habilitado).
+    if (buffers && buffer_count && buffers[0].buffer && buffers[0].num_channels >= 1 && buffers[0].num_channels <= 8 &&
         (buffers[0].waveform_type == 0x18 || buffers[0].waveform_type == 0x12)) {
         const u32 channels = buffers[0].num_channels;
         const u32 sample_bytes = buffers[0].waveform_type == 0x18 ? 4 : 2;
         const u32 frames = static_cast<u32>(std::min<u64>(buffers[0].buffer_size / (sample_bytes * channels), 4096));
         static thread_local std::vector<float> left, right;
-        left.assign(frames, 0.0f);
-        right.assign(frames, 0.0f);
+        if (g_audio_enabled) {
+            left.assign(frames, 0.0f);
+            right.assign(frames, 0.0f);
+        }
         std::vector<Voice*> voices;
         {
             std::lock_guard registry(g_registry_mutex);
@@ -1197,30 +1064,34 @@ HLE_IMPL(int, sceNgs2SystemRender, System* system, const RenderBufferInfo* buffe
         }
         {
             std::lock_guard lock(g_voice_mutex);
-            MixVoices(voices, left.data(), right.data(), frames, 48000);
+            MixVoices(voices, g_audio_enabled ? left.data() : nullptr, g_audio_enabled ? right.data() : nullptr, frames, 48000);
             ++g_audio_stats.renders;
-            g_audio_stats.frames_mixed += frames;
-            for (u32 i = 0; i < frames; ++i) {
-                // ganho geral + limitador suave (varias vozes somadas passam de 1,0)
-                left[i] = SoftLimit(left[i] * kMasterGain);
-                right[i] = SoftLimit(right[i] * kMasterGain);
-                g_audio_stats.peak = std::max<double>(g_audio_stats.peak, std::max(std::fabs(left[i]), std::fabs(right[i])));
-                g_audio_stats.energy += static_cast<double>(left[i]) * left[i] + static_cast<double>(right[i]) * right[i];
+            if (g_audio_enabled) {
+                g_audio_stats.frames_mixed += frames;
+                for (u32 i = 0; i < frames; ++i) {
+                    // ganho geral + limitador suave (varias vozes somadas passam de 1,0)
+                    left[i] = SoftLimit(left[i] * kMasterGain);
+                    right[i] = SoftLimit(right[i] * kMasterGain);
+                    g_audio_stats.peak = std::max<double>(g_audio_stats.peak, std::max(std::fabs(left[i]), std::fabs(right[i])));
+                    g_audio_stats.energy += static_cast<double>(left[i]) * left[i] + static_cast<double>(right[i]) * right[i];
+                }
             }
         }
-        for (u32 i = 0; i < frames; ++i) {
-            const float l = left[i], r = channels >= 2 ? right[i] : 0.0f;
-            if (sample_bytes == 4) {
-                float* out = static_cast<float*>(buffers[0].buffer) + static_cast<size_t>(i) * channels;
-                out[0] = channels >= 2 ? l : (left[i] + right[i]) * 0.5f;
-                if (channels >= 2) {
-                    out[1] = r;
-                }
-            } else {
-                s16* out = static_cast<s16*>(buffers[0].buffer) + static_cast<size_t>(i) * channels;
-                out[0] = static_cast<s16>((channels >= 2 ? l : (left[i] + right[i]) * 0.5f) * 32767.0f);
-                if (channels >= 2) {
-                    out[1] = static_cast<s16>(r * 32767.0f);
+        if (g_audio_enabled) {
+            for (u32 i = 0; i < frames; ++i) {
+                const float l = left[i], r = channels >= 2 ? right[i] : 0.0f;
+                if (sample_bytes == 4) {
+                    float* out = static_cast<float*>(buffers[0].buffer) + static_cast<size_t>(i) * channels;
+                    out[0] = channels >= 2 ? l : (left[i] + right[i]) * 0.5f;
+                    if (channels >= 2) {
+                        out[1] = r;
+                    }
+                } else {
+                    s16* out = static_cast<s16*>(buffers[0].buffer) + static_cast<size_t>(i) * channels;
+                    out[0] = static_cast<s16>((channels >= 2 ? l : (left[i] + right[i]) * 0.5f) * 32767.0f);
+                    if (channels >= 2) {
+                        out[1] = static_cast<s16>(r * 32767.0f);
+                    }
                 }
             }
         }
@@ -1328,7 +1199,8 @@ HLE_IMPL(int, sceAudioOutOutput, int handle, const void* buffer) {
     // Fase 30: o relogio do jogo e o da placa de som nao andam iguais. Antes, quando a fila passava
     // de 20 buffers, o buffer era jogado fora (148 cortes de 5 ms numa sessao de 6 minutos). Agora a
     // thread de audio do jogo espera a placa consumir, como no console.
-    for (u32 waited = 0; waited < 200; ++waited) {
+    u32 waited = 0;
+    for (; waited < 200; ++waited) {
         {
             std::lock_guard device(g_device_mutex);
 #ifdef _WIN32
@@ -1340,6 +1212,12 @@ HLE_IMPL(int, sceAudioOutOutput, int handle, const void* buffer) {
             }
         }
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    if (waited > 0) {
+        std::lock_guard lock(g_ports_mutex);
+        if (auto it = g_ports.find(handle); it != g_ports.end()) {
+            it->second.next_deadline = std::chrono::steady_clock::now();
+        }
     }
     return static_cast<int>(samples);
 }
@@ -1461,7 +1339,7 @@ void PrintNgs2VoiceReport() {
             std::printf(" of %.2fs (stream)", total);
         }
         std::printf("; queue %zu block(s)%s; %u batch(es), last %.1fs ago; last query %.1fs ago (%llu); type 0x%x %u Hz x%u\n",
-                    v->blocks.size(), v->starving ? " [QUEUE EMPTY, waiting for data]" : "", v->block_submissions, ago(v->last_block),
+                    v->mix.size(), v->starving ? " [QUEUE EMPTY, waiting for data]" : "", v->block_submissions, ago(v->last_block),
                     ago(v->last_query), static_cast<unsigned long long>(v->queries), v->waveform_type, v->sample_rate, v->channels);
     }
     if (!shown) {
@@ -1491,7 +1369,7 @@ void PrintNgs2Stats() {
                 static_cast<unsigned long long>(st.blocks), st.block_bytes / 1048576.0,
                 static_cast<unsigned long long>(st.samples_guessed), static_cast<unsigned long long>(st.underruns));
     std::printf("             continuous feed: %llu time(s) the queue ran dry with the voice kept PLAYING, %llu ended after exceeding "
-                "the 0.5 s tolerance, %llu resumed after new blocks arrived after ending\n",
+                "the 2.0 s tolerance, %llu resumed after new blocks arrived after ending\n",
                 static_cast<unsigned long long>(st.starved), static_cast<unsigned long long>(st.starved_out),
                 static_cast<unsigned long long>(st.revived));
     std::printf("             %llu generic parameter(s) received by already-finished sampler voices (ignored: do not return to INUSE)\n",

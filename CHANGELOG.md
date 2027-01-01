@@ -9,9 +9,15 @@ All notable changes to **LEGO Dimensions PC Enhanced** (community fork of `vasco
 - **3-stage pipelined renderer & CPU GNM Submit optimizations:** Game Thread → Async Submit Thread → Render Thread with 2 frames in flight, compact `vertex_arena` & traversal hitch elimination, expanded ring buffers (512 / 256 / 1024 MiB), vertex/index/CB deduplication, DMA range cache invalidation, and async DCB/CCB snapshotting — yielding **+35–94% FPS** in CPU-bound open-world scenes and major stutter reductions.
 - **Live settings without restart:** Render Scale (`50%–200%`), Window Resolution, Target Upscale Resolution, Anisotropic Filtering, Upscaler, and Anti-Aliasing apply immediately.
 - **Accurate 30 / 60 FPS frame pacing:** fixed 60/30 FPS cap ignoring `blank_frequency=900`.
+- **Major stutter elimination pass:**
+  - Moved live shader compilation to background workers by default (`g_live_sync_budget_ms = 0`, 10 ms batch coalesce), eliminating 60–175 ms mid-gameplay compile freezes.
+  - Switched `LoadIconSheets()` to lazy on-demand `fread` loading (cutting ~70 ms startup `TEX_WAIT` stall down to ~6 ms).
+  - Bounded `WaitFrameTextures()` inline worker help (`<= 256 KB` with `>= 2 ms` deadline headroom), restored 2× geometric growth + 8 MiB/frame promotion cap for `g.statics`, fixed `WaitFramePipelines()` to inspect current-frame `draw_queue_game` with a 4 ms burst wait cap, and moved `TrophyManager` XML/`trophies.dat` disk flushes + sound playback off `m_mutex`/RenderThread with atomic fast-paths (eliminating 14–47 ms trophy unlock stalls).
+- **Smooth 60+/Unlocked FPS cutscenes (TT Games EDL engine bug fix):** patched a register typo (`vaddss xmm1, xmm1` → `vaddss xmm1, xmm4`) in `NuCutscene`'s EDL evaluator (`eboot+0x00C71EF0` in `CUSA01176`, region-safe pattern match, `LD_CUTSCENE_EDL_FIX=0` to toggle), fixing 30 FPS stepping across 171 of 181 EDL cutscenes.
 - **Built-in profilers:**
   - **F6 GPU Profiler:** per-pass GPU timing, draw/triangle/bandwidth breakdown (`Shift+F6` reset, `Ctrl+F6` dump).
   - **F7 CPU & Frame-Pipeline Profiler:** full CPU/GPU bottleneck breakdown and hitch diagnostics (`Shift+F7` reset, `Ctrl+F7` dump).
+  - **F12 Stutter Hunter Profiler:** always-on low-overhead session stutter recorder with 64-bin percentiles (1% / 0.1% / 0.01% Low), 18-category root-cause classifier, burst clustering, and forensic report export (`Alt+F12` tabs, `Shift+F12` reset, `Ctrl+F12` dump, `--stutter-profiler` / `--stutter-autosave`).
 
 ### Upscalers, DLSS 4, HDR & Native-Resolution UI
 - **Dynamic NVIDIA DLSS 4 & DLAA:** loads user-supplied `nvngx_dlss.dll` from `build\`; auto-selects CNN Preset E on RTX 20/30 and Transformer on RTX 40/50. Added DLSS 4 / DLAA options to both the in-game menu and `LegoDimensionsLauncher`.

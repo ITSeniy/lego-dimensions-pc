@@ -44,6 +44,7 @@ IN-GAME HOTKEYS
   - F7                          CPU & frame-pipeline profiler (Shift+F7 reset, Ctrl+F7 save log)
   - F10                         FPS, frametime & hardware telemetry counter
   - F11                         Toggle fullscreen / windowed
+  - F12                         Stutter Hunter HUD (Alt+F12 tabs, Shift+F12 reset, Ctrl+F12 save)
 
 UPSCALERS & NVIDIA DLSS 4 / DLAA
   - Supported: NVIDIA DLSS 4 / DLAA, AMD FSR 1 / 3 / 4, Intel XeSS 3.0, TAA x16, Spatial AA.

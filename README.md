@@ -16,7 +16,8 @@ It is **not** a PS4 emulator: the game binary runs natively on x64, PS4 system l
 - **Native Linux x86-64 Port:** full native Linux build (SDL3 + Vulkan 1.3, FFmpeg video, hidraw physical ToyPad, native Qt6 `LegoDimensionsLauncher` & `LegoToypad` with Quick-Swap IPC, and Unix-socket Discord Rich Presence) — no Wine or Proton required.
 - **Major GPU & CPU Performance Gains (2.3× Faster GPU, +35–110% FPS):**
   - **GPU (`DEVICE_LOCAL` VRAM & Precise Barriers):** moved static/storage/vertex/index buffers from PCIe System RAM into `DEVICE_LOCAL` VRAM (`VRAM-direct` on ReBAR/UMA or batched `VRAM-staged` copies) and replaced `ALL_COMMANDS` barriers with precise stage/access masks — cutting GPU frame time from **9.12 ms → 3.94 ms (2.3× faster)** at native `3440×1440` (**G-Buffer 6.2×**, **Depth Prepass 8.6×**, **Shadows 11.1×** faster, **~109 → 228 FPS**, **+110%** in GPU-bound scenes).
-  - **CPU (3-Stage Pipelined Renderer):** Game → Async Submit → Render Thread (2 frames in flight), GNM Submit/traversal optimizations, and ring-buffer deduplication for **+35–94% FPS** in CPU-heavy scenes and dramatically reduced stutters.
+  - **CPU (3-Stage Pipelined Renderer & Stutter Elimination):** Game → Async Submit → Render Thread (2 frames in flight), GNM Submit/traversal optimizations, background live-shader compilation, lazy icon loading, bounded texture/pipeline waits, and async trophy writes/audio for **+35–94% FPS** in CPU-heavy scenes and near-zero stutters.
+- **Smooth 60+/Unlocked FPS Cutscenes (TT Games EDL Fix):** patches TT Games' own `NuCutscene` EDL 30 FPS quantization bug (`xmm1` vs `xmm4`), making 171 of 181 EDL cutscenes run smoothly at 60 / Unlocked FPS.
 - **Live Settings (No Restart):** Render Scale (`50%–200%`), Window Resolution, Target Upscale Resolution, Anisotropic Filtering, Upscaler, and Anti-Aliasing apply immediately in-game.
 - **NVIDIA DLSS 4 / DLAA & Native-Res UI:**
   - Dynamic **NVIDIA DLSS 4 / DLAA** (auto-selects CNN Preset E on RTX 20/30 and Transformer on RTX 40/50), plus **AMD FSR 1 / 3 / 4**, **Intel XeSS 3.0**, and **TAA x16**.
@@ -26,7 +27,7 @@ It is **not** a PS4 emulator: the game binary runs natively on x64, PS4 system l
 - **Native LegoToypad Integration:** bundled updated [`LegoToypad`](https://github.com/ITSeniy/LegoToypad) with zero focus-loss IPC, non-blocking TCP listener, and unified gamepad controls (**short tap `SELECT/BACK`** → Quick-Swap HUD; **hold ≥ 350 ms** → Full Catalog).
 - **Discord Rich Presence:** built-in, zero-dependency IPC (Windows Named Pipe / Linux Unix socket) showing your current world/level/arena (100% base + Year 1/2 DLC), active Toy Pad figures, online multiplayer room count, and trophy progress, with live toggle in `F1` / Launcher.
 - **Keyboard Remapping, Mouse Look & QoL:** customizable `[keys]` bindings in `launcher.ini`, live `MOUSE LOOK` (`OFF` / `HOLD RMB` / `ALWAYS`) & `MOUSE SENSITIVITY` in `F1`, `QUIT TO DESKTOP` in `F1`, and an automatic crash-report dialog with pre-filled GitHub Issue link + session log highlight.
-- **Built-in Profilers:** **F6** GPU pass/bandwidth profiler and **F7** CPU/frame-pipeline profiler.
+- **Built-in Profilers:** **F6** GPU pass/bandwidth profiler, **F7** CPU/frame-pipeline profiler, and **F12** forensic Stutter Hunter profiler.
 - **Stability & Quality-of-Life:** fixes for `Ngs2WatchThread` crash, boot `MEM1_out_of_memory` crash, black streaming textures, accurate 30/60 FPS pacing, Latin American Spanish (`es-mx`), save sorting, trophy merging, and GitHub updater rate-limit resilience.
 
 See [CHANGELOG.md](CHANGELOG.md) for the full release history.
@@ -95,6 +96,7 @@ Grab `LEGO_Dimensions_PC_Setup.exe` (installer) or `LEGO_Dimensions_PC_Portable.
 | `F7` | CPU & frame-pipeline profiler (`Shift+F7` reset, `Ctrl+F7` save log) |
 | `F10` | Compact FPS, frametime & hardware telemetry overlay |
 | `F11` | Toggle fullscreen / windowed |
+| `F12` | Forensic Stutter Hunter HUD (`Alt+F12` tabs, `Shift+F12` reset, `Ctrl+F12` save report) |
 
 ---
 
